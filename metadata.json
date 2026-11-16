@@ -1,0 +1,6 @@
+{
+  "name": "AutoApply",
+  "description": "Local-first desktop application that discovers jobs, tailors resumes and cover letters per role, automates applications, and tracks outcomes.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,0 +1,966 @@
+import { z } from 'zod';
+import {
+  IPC_CONTRACT,
+  SaveManualDocumentsInputSchema,
+  type IpcChannel,
+  type IpcInput,
+  type IpcOutput,
+  type WorkspaceStats,
+} from '@autoapply/shared';
+import { applicationsTable, jobsTable } from './db/schema';
+import { createLlmProvider } from './llm';
+import type { CoreRuntime } from './runtime';
+import { draftProjectFromGitHub, fetchGitHubRepos } from './vault/githubImporter';
+import { parseResumeWithLlm } from './vault/resumeParser';
+
+export class IpcValidationError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'IpcValidationError';
+  }
+}
+
+export async function dispatchIpc<C extends IpcChannel>(
+  runtime: CoreRuntime,
+  channel: C,
+  rawInput?: unknown
+): Promise<IpcOutput<C>> {
+  const contract = IPC_CONTRACT[channel];
+  if (!contract) {
+    throw new IpcValidationError(`Unknown IPC channel: ${String(channel)}`);
+  }
+
+  const parsedInput = contract.input.safeParse(rawInput);
+  if (!parsedInput.success) {
+    const details = parsedInput.error.issues
+      .map((i) => `${i.path.join('.') || 'input'}: ${i.message}`)
+      .join('; ');
+    runtime.logger.warn('ipc', `Validation failed on ${channel}`, { details });
+    throw new IpcValidationError(`Invalid payload for ${channel}: ${details}`);
+  }
+
+  const input = parsedInput.data as IpcInput<C>;
+  let result: unknown;
+
+  switch (channel) {
+    case 'settings:get': {
+      result = {
+        settings: runtime.settingsStore.getSettings(),
+        secrets: runtime.settingsStore.getSecretStatus(),
+      };
+      break;
+    }
+
+    case 'settings:update': {
+      const patch = input as IpcInput<'settings:update'>;
+      const settings = runtime.settingsStore.updateSettings(patch);
+      if (typeof patch.runInBackgroundTray === 'boolean') {
+        runtime.onTrayBackgroundChange?.(patch.runInBackgroundTray);
+      }
+      if (typeof patch.launchAtLogin === 'boolean') {
+        runtime.onLaunchAtLoginChange?.(patch.launchAtLogin);
+      }
+      if (
+        patch.matchEligibilityThreshold !== undefined ||
+        patch.matchBorderlineThreshold !== undefined
+      ) {
+        runtime.matchingEngine.markAllMatchesStale();
+      }
+      if (
+        patch.schedulerEnabled !== undefined ||
+        patch.fastPollMinutes !== undefined ||
+        patch.aggregatorPollMinutes !== undefined ||
+        patch.browserPollMinutes !== undefined
+      ) {
+        if (settings.schedulerEnabled) {
+          runtime.scheduler.restart();
+        } else {
+          runtime.scheduler.stop();
+        }
+      }
+      if (patch.inboxPollEnabled !== undefined || patch.inboxPollMinutes !== undefined) {
+        if (settings.inboxPollEnabled) {
+          runtime.inboxTracker.restartPolling();
+        } else {
+          runtime.inboxTracker.stopPolling();
+        }
+      }
+      runtime.rateLimiter.recordAudit({
+        actionType: 'settings_update',
+        target: 'app_settings',
+        status: 'succeeded',
+        details: { updatedKeys: Object.keys(patch) },
+      });
+      result = {
+        settings,
+        secrets: runtime.settingsStore.getSecretStatus(),
+      };
+      break;
+    }
+
+    case 'settings:setSecret': {
+      const payload = input as IpcInput<'settings:setSecret'>;
+      runtime.settingsStore.setSecret(payload.key, payload.value);
+      result = runtime.settingsStore.getSecretStatus();
+      break;
+    }
+
+    case 'llm:testConnection': {
+      const payload = input as IpcInput<'llm:testConnection'>;
+      const settings = runtime.settingsStore.getSettings();
+      const provider = createLlmProvider(payload.provider, runtime.settingsStore, {
+        logger: runtime.logger,
+        ollamaBaseUrlOverride: payload.ollamaBaseUrl,
+        modelOverride: payload.model,
+      });
+
+      const testResult = await runtime.rateLimiter.guardExternalAction(
+        {
+          actionType: 'llm_test_connection',
+          target: `${payload.provider}:${payload.model ?? 'default'}`,
+          limits: {
+            maxPerMinute: Math.max(10, settings.maxExternalActionsPerMinute * 3),
+            maxPerDay: Math.max(100, settings.maxExternalActionsPerDay * 5),
+          },
+        },
+        () => provider.testConnection()
+      );
+
+      runtime.logger.log(
+        testResult.ok ? 'info' : 'warn',
+        'llm',
+        `Test connection for ${payload.provider}: ${testResult.message}`,
+        {
+          provider: payload.provider,
+          model: testResult.model,
+          ok: testResult.ok,
+          latencyMs: testResult.latencyMs,
+        }
+      );
+
+      result = testResult;
+      break;
+    }
+
+    case 'llm:generate': {
+      const payload = input as IpcInput<'llm:generate'>;
+      const settings = runtime.settingsStore.getSettings();
+      const providerId = payload.provider ?? settings.activeProvider;
+      const provider = createLlmProvider(providerId, runtime.settingsStore, {
+        logger: runtime.logger,
+      });
+
+      const schema = payload.jsonSchemaDescription
+        ? z.record(z.string(), z.unknown())
+        : undefined;
+
+      result = await runtime.rateLimiter.guardExternalAction(
+        {
+          actionType: 'llm_generate',
+          target: providerId,
+          limits: {
+            maxPerMinute: Math.max(15, settings.maxExternalActionsPerMinute * 4),
+            maxPerDay: Math.max(200, settings.maxExternalActionsPerDay * 10),
+          },
+        },
+        () =>
+          provider.generate(payload.prompt, schema, {
+            systemInstruction: payload.systemInstruction,
+          })
+      );
+      break;
+    }
+
+    case 'llm:embed': {
+      const payload = input as IpcInput<'llm:embed'>;
+      const settings = runtime.settingsStore.getSettings();
+      const providerId = payload.provider ?? settings.activeProvider;
+      const provider = createLlmProvider(providerId, runtime.settingsStore, {
+        logger: runtime.logger,
+      });
+
+      result = await runtime.rateLimiter.guardExternalAction(
+        {
+          actionType: 'llm_embed',
+          target: providerId,
+          limits: {
+            maxPerMinute: Math.max(20, settings.maxExternalActionsPerMinute * 5),
+            maxPerDay: Math.max(300, settings.maxExternalActionsPerDay * 10),
+          },
+        },
+        () => provider.embed(payload.text)
+      );
+      break;
+    }
+
+    case 'logs:list': {
+      const query = (input as IpcInput<'logs:list'>) ?? { level: 'all', search: '', limit: 200 };
+      result = {
+        entries: runtime.logger.query(query),
+        logFilePath: runtime.logger.getFilePath(),
+      };
+      break;
+    }
+
+    case 'logs:clear': {
+      runtime.logger.clear();
+      result = { ok: true };
+      break;
+    }
+
+    case 'audit:list': {
+      const query = (input as IpcInput<'audit:list'>) ?? { limit: 50 };
+      result = {
+        entries: runtime.rateLimiter.listAuditLogs(query.limit),
+      };
+      break;
+    }
+
+    case 'db:stats': {
+      const jobs = runtime.dbCtx.db.select().from(jobsTable).all();
+      const apps = runtime.dbCtx.db.select().from(applicationsTable).all();
+      const projects = runtime.projectVault.listProjects();
+      const skills = runtime.profileVault.listSkills();
+      const answers = runtime.profileVault.listAnswerBank();
+      const reviewQueueJobs = jobs.filter((j) => j.status === 'review_queue').length;
+
+      const stats: WorkspaceStats = {
+        jobsCount: jobs.filter((j) => j.status !== 'closed').length,
+        eligibleJobsCount: jobs.filter((j) => j.status === 'eligible').length,
+        newJobsCount: jobs.filter((j) => j.isNew === 1 && j.status !== 'closed').length,
+        applicationsCount: apps.length,
+        reviewQueueCount: reviewQueueJobs,
+        projectsCount: projects.length,
+        skillsCount: skills.length,
+        answerBankCount: answers.length,
+        embeddingsCount: runtime.embeddings.countEmbeddings(),
+        auditEventsCount: runtime.rateLimiter.countAuditLogs(),
+        logEntriesCount: runtime.logger.count(),
+        dbPath: runtime.dbCtx.dbPath,
+        logFilePath: runtime.logger.getFilePath(),
+        schemaVersion: '0006_phase7_autopilot',
+      };
+      result = stats;
+      break;
+    }
+
+    case 'app:setTrayBackground': {
+      const payload = input as IpcInput<'app:setTrayBackground'>;
+      runtime.settingsStore.updateSettings({ runInBackgroundTray: payload.enabled });
+      runtime.onTrayBackgroundChange?.(payload.enabled);
+      result = { enabled: payload.enabled };
+      break;
+    }
+
+    case 'app:getPlatformInfo': {
+      result = runtime.getPlatformInfo();
+      break;
+    }
+
+    // Phase 1 handlers
+    case 'profile:get': {
+      result = runtime.profileVault.getProfile();
+      break;
+    }
+
+    case 'profile:save': {
+      result = runtime.profileVault.saveProfile(input);
+      runtime.matchingEngine.markAllMatchesStale();
+      break;
+    }
+
+    case 'skills:list': {
+      result = { skills: runtime.profileVault.listSkills() };
+      break;
+    }
+
+    case 'skills:upsert': {
+      result = await runtime.profileVault.upsertSkill(input);
+      runtime.matchingEngine.markAllMatchesStale();
+      break;
+    }
+
+    case 'skills:delete': {
+      const payload = input as IpcInput<'skills:delete'>;
+      runtime.profileVault.deleteSkill(payload.id);
+      runtime.matchingEngine.markAllMatchesStale();
+      result = { ok: true };
+      break;
+    }
+
+    case 'resume:parse': {
+      const payload = input as IpcInput<'resume:parse'>;
+      const settings = runtime.settingsStore.getSettings();
+      const provider = createLlmProvider(settings.activeProvider, runtime.settingsStore, {
+        logger: runtime.logger,
+      });
+
+      result = await runtime.rateLimiter.guardExternalAction(
+        {
+          actionType: 'resume_parse',
+          target: `${settings.activeProvider}:${payload.fileName}`,
+          limits: {
+            maxPerMinute: Math.max(10, settings.maxExternalActionsPerMinute * 2),
+            maxPerDay: Math.max(100, settings.maxExternalActionsPerDay * 4),
+          },
+        },
+        () =>
+          parseResumeWithLlm({
+            fileName: payload.fileName,
+            mimeType: payload.mimeType,
+            base64Content: payload.base64Content,
+            provider,
+            logger: runtime.logger,
+          })
+      );
+      break;
+    }
+
+    case 'projects:list': {
+      result = {
+        projects: runtime.projectVault.listProjects(input as IpcInput<'projects:list'>),
+      };
+      break;
+    }
+
+    case 'projects:create': {
+      result = await runtime.projectVault.createProject(input);
+      runtime.matchingEngine.markAllMatchesStale();
+      break;
+    }
+
+    case 'projects:update': {
+      const payload = input as IpcInput<'projects:update'>;
+      result = await runtime.projectVault.updateProject(payload.id, payload.patch);
+      runtime.matchingEngine.markAllMatchesStale();
+      break;
+    }
+
+    case 'projects:delete': {
+      const payload = input as IpcInput<'projects:delete'>;
+      runtime.projectVault.deleteProject(payload.id);
+      runtime.matchingEngine.markAllMatchesStale();
+      result = { ok: true };
+      break;
+    }
+
+    case 'github:listRepos': {
+      const payload = input as IpcInput<'github:listRepos'>;
+      const settings = runtime.settingsStore.getSettings();
+      const repos = await runtime.rateLimiter.guardExternalAction(
+        {
+          actionType: 'github_fetch',
+          target: `github.com/users/${payload.username}`,
+          limits: {
+            maxPerMinute: Math.max(10, settings.maxExternalActionsPerMinute * 3),
+            maxPerDay: Math.max(100, settings.maxExternalActionsPerDay * 5),
+          },
+        },
+        () => fetchGitHubRepos(payload.username)
+      );
+      result = { repos };
+      break;
+    }
+
+    case 'github:draftProject': {
+      const payload = input as IpcInput<'github:draftProject'>;
+      const settings = runtime.settingsStore.getSettings();
+      const provider = createLlmProvider(settings.activeProvider, runtime.settingsStore, {
+        logger: runtime.logger,
+      });
+
+      result = await runtime.rateLimiter.guardExternalAction(
+        {
+          actionType: 'github_fetch',
+          target: `github.com/${payload.username}/${payload.repoName}`,
+          limits: {
+            maxPerMinute: Math.max(10, settings.maxExternalActionsPerMinute * 3),
+            maxPerDay: Math.max(100, settings.maxExternalActionsPerDay * 5),
+          },
+        },
+        () =>
+          draftProjectFromGitHub({
+            username: payload.username,
+            repoName: payload.repoName,
+            provider,
+            logger: runtime.logger,
+          })
+      );
+      break;
+    }
+
+    case 'embeddings:search': {
+      const payload = input as IpcInput<'embeddings:search'>;
+      const results = await runtime.embeddings.search({
+        query: payload.query,
+        entityType: payload.entityType,
+        limit: payload.limit,
+      });
+      result = { results };
+      break;
+    }
+
+    case 'embeddings:reindexAll': {
+      const projects = runtime.projectVault.listProjects();
+      const skills = runtime.profileVault.listSkills();
+      for (const proj of projects) {
+        await runtime.embeddings.upsertEntityEmbedding(
+          'project',
+          proj.id,
+          [
+            proj.title,
+            proj.oneLineSummary,
+            proj.role,
+            proj.problem,
+            proj.solution,
+            proj.detailedDescription,
+            proj.techStackTags.join(' '),
+            proj.domainTags.join(' '),
+            proj.metricsImpact.join(' '),
+          ]
+            .filter(Boolean)
+            .join(' | ')
+        );
+      }
+      for (const skill of skills) {
+        await runtime.embeddings.upsertEntityEmbedding(
+          'skill',
+          skill.id,
+          `${skill.name} (${skill.category}, ${skill.years} years experience)`
+        );
+      }
+      runtime.matchingEngine.markAllMatchesStale();
+      result = {
+        indexedProjects: projects.length,
+        indexedSkills: skills.length,
+      };
+      break;
+    }
+
+    case 'answerBank:list': {
+      result = {
+        entries: runtime.profileVault.listAnswerBank(
+          input as IpcInput<'answerBank:list'>
+        ),
+      };
+      break;
+    }
+
+    case 'answerBank:create': {
+      result = runtime.profileVault.createAnswer(input);
+      break;
+    }
+
+    case 'answerBank:update': {
+      const payload = input as IpcInput<'answerBank:update'>;
+      result = runtime.profileVault.updateAnswer(payload.id, payload.patch);
+      break;
+    }
+
+    case 'answerBank:delete': {
+      const payload = input as IpcInput<'answerBank:delete'>;
+      runtime.profileVault.deleteAnswer(payload.id);
+      result = { ok: true };
+      break;
+    }
+
+    // Phase 2: Job Discovery Engine
+    case 'jobs:list': {
+      result = {
+        jobs: runtime.discoveryService.listJobs(input as IpcInput<'jobs:list'>),
+      };
+      break;
+    }
+
+    case 'jobs:createManual': {
+      result = await runtime.discoveryService.createManualJob(
+        input as IpcInput<'jobs:createManual'>
+      );
+      break;
+    }
+
+    case 'jobs:markSeen': {
+      const payload = (input as IpcInput<'jobs:markSeen'>) ?? {};
+      runtime.discoveryService.markJobsSeen(payload);
+      result = { ok: true };
+      break;
+    }
+
+    case 'jobs:checkFreshness': {
+      const payload = input as IpcInput<'jobs:checkFreshness'>;
+      result = await runtime.discoveryService.checkJobFreshness(payload.jobId);
+      break;
+    }
+
+    case 'jobs:setStatus': {
+      const payload = input as IpcInput<'jobs:setStatus'>;
+      result = runtime.discoveryService.setJobStatus(payload.jobId, payload.status);
+      break;
+    }
+
+    case 'discovery:listConnectors': {
+      result = { connectors: runtime.discoveryService.listConnectors() };
+      break;
+    }
+
+    case 'discovery:toggleConnector': {
+      const payload = input as IpcInput<'discovery:toggleConnector'>;
+      result = runtime.discoveryService.toggleConnector(payload.id, payload.enabled);
+      break;
+    }
+
+    case 'discovery:syncNow': {
+      result = await runtime.discoveryService.syncNow(
+        input as IpcInput<'discovery:syncNow'>
+      );
+      break;
+    }
+
+    case 'discovery:ingestAlert': {
+      result = await runtime.discoveryService.ingestAlert(
+        input as IpcInput<'discovery:ingestAlert'>
+      );
+      break;
+    }
+
+    case 'companies:list': {
+      result = { companies: runtime.discoveryService.listCompanies() };
+      break;
+    }
+
+    case 'companies:upsert': {
+      result = runtime.discoveryService.upsertCompany(
+        input as IpcInput<'companies:upsert'>
+      );
+      break;
+    }
+
+    case 'companies:toggle': {
+      const payload = input as IpcInput<'companies:toggle'>;
+      result = runtime.discoveryService.toggleCompany(payload.id, payload.enabled);
+      break;
+    }
+
+    case 'companies:delete': {
+      const payload = input as IpcInput<'companies:delete'>;
+      runtime.discoveryService.deleteCompany(payload.id);
+      result = { ok: true };
+      break;
+    }
+
+    case 'companies:autoDiscover': {
+      const payload = input as IpcInput<'companies:autoDiscover'>;
+      result = {
+        detected: await runtime.discoveryService.autoDiscoverCompanies(payload.queryOrUrl),
+      };
+      break;
+    }
+
+    case 'companies:seedOpenBoards': {
+      result = { companies: runtime.discoveryService.seedOpenBoards() };
+      break;
+    }
+
+    case 'watchers:list': {
+      result = { watchers: runtime.discoveryService.listWatchers() };
+      break;
+    }
+
+    case 'watchers:create': {
+      result = runtime.discoveryService.createWatcher(
+        input as IpcInput<'watchers:create'>
+      );
+      break;
+    }
+
+    case 'watchers:delete': {
+      const payload = input as IpcInput<'watchers:delete'>;
+      runtime.discoveryService.deleteWatcher(payload.id);
+      result = { ok: true };
+      break;
+    }
+
+    case 'watchers:runNow': {
+      const payload = input as IpcInput<'watchers:runNow'>;
+      result = await runtime.discoveryService.runWatcherNow(payload.id);
+      break;
+    }
+
+    // Phase 3: Matching Engine
+    case 'matching:scoreJob': {
+      const payload = input as IpcInput<'matching:scoreJob'>;
+      result = await runtime.matchingEngine.scoreJob(payload.jobId, {
+        force: payload.force,
+      });
+      break;
+    }
+
+    case 'matching:rescoreAll': {
+      const payload = (input as IpcInput<'matching:rescoreAll'>) ?? {};
+      result = await runtime.matchingEngine.rescoreAll({
+        onlyStaleOrUnscored: payload.onlyStaleOrUnscored,
+      });
+      break;
+    }
+
+    case 'matching:getMatch': {
+      const payload = input as IpcInput<'matching:getMatch'>;
+      result = { match: runtime.matchingEngine.getCachedMatch(payload.jobId) };
+      break;
+    }
+
+    // Phase 4: Tailored Document Generator
+    case 'documents:listForJob': {
+      const payload = input as IpcInput<'documents:listForJob'>;
+      result = { versions: runtime.documentGenerator.listForJob(payload.jobId) };
+      break;
+    }
+
+    case 'documents:listRecent': {
+      const payload = (input as IpcInput<'documents:listRecent'>) ?? {};
+      result = {
+        summaries: runtime.documentGenerator.listRecent(payload.limit, payload.priorityJobId),
+      };
+      break;
+    }
+
+    case 'documents:generate': {
+      const payload = input as IpcInput<'documents:generate'>;
+      result = await runtime.documentGenerator.generateForJob(payload);
+      break;
+    }
+
+    case 'documents:saveManualEdit': {
+      const payload = SaveManualDocumentsInputSchema.parse(input);
+      result = await runtime.documentGenerator.saveManualEdit(payload);
+      break;
+    }
+
+    case 'documents:approveVersion': {
+      const payload = input as IpcInput<'documents:approveVersion'>;
+      result = runtime.documentGenerator.approveVersion(payload.versionId);
+      break;
+    }
+
+    case 'documents:getPdfBase64': {
+      const payload = input as IpcInput<'documents:getPdfBase64'>;
+      result = runtime.documentGenerator.getPdfBase64(payload.versionId, payload.docType);
+      break;
+    }
+
+    case 'documents:renderPreviewHtml': {
+      const payload = input as IpcInput<'documents:renderPreviewHtml'>;
+      result = runtime.documentGenerator.renderPreviewHtml(payload.versionId, payload.templateId);
+      break;
+    }
+
+    // Phase 5: Apply Engine
+    case 'apply:listQueue': {
+      const payload = (input as IpcInput<'apply:listQueue'>) ?? {};
+      result = runtime.applyEngine.listQueue(payload);
+      break;
+    }
+
+    case 'apply:enqueue': {
+      const payload = contract.input.parse(input) as {
+        jobId: number;
+        documentVersionId?: number;
+        mode?: 'auto' | 'review_first' | 'manual';
+        dryRun?: boolean;
+        priority: number;
+      };
+      result = runtime.applyEngine.enqueue(payload);
+      break;
+    }
+
+    case 'apply:processNext': {
+      const payload = (contract.input.parse(input) ?? {}) as {
+        queueItemId?: number;
+        bypassWorkingHours?: boolean;
+        ignoreDelay?: boolean;
+      };
+      result = await runtime.applyEngine.processNext(payload);
+      break;
+    }
+
+    case 'apply:runQueue': {
+      const payload = (contract.input.parse(input) ?? {}) as {
+        maxItems?: number;
+        bypassWorkingHours?: boolean;
+        ignoreDelay?: boolean;
+      };
+      result = await runtime.applyEngine.runQueue(payload);
+      break;
+    }
+
+    case 'apply:submitHumanResponse': {
+      const payload = contract.input.parse(input) as {
+        queueItemId: number;
+        answer?: string;
+        confirmSubmitted?: boolean;
+        approveAutoSubmit?: boolean;
+        saveToAnswerBank: boolean;
+        category?: 'notice_period' | 'why_company' | 'strengths' | 'visa_status' | 'salary' | 'behavioral' | 'custom';
+      };
+      result = await runtime.applyEngine.submitHumanResponse(payload);
+      break;
+    }
+
+    case 'apply:retry': {
+      const payload = input as IpcInput<'apply:retry'>;
+      result = runtime.applyEngine.retry(payload.queueItemId);
+      break;
+    }
+
+    case 'apply:cancel': {
+      const payload = input as IpcInput<'apply:cancel'>;
+      result = runtime.applyEngine.cancel(payload.queueItemId);
+      break;
+    }
+
+    case 'apply:setKillSwitch': {
+      const payload = input as IpcInput<'apply:setKillSwitch'>;
+      result = runtime.applyEngine.setKillSwitch(payload.active);
+      break;
+    }
+
+    case 'apply:getScreenshotBase64': {
+      const payload = input as IpcInput<'apply:getScreenshotBase64'>;
+      result = runtime.applyEngine.getScreenshotBase64(payload.imagePath);
+      break;
+    }
+
+    case 'apply:listApplications': {
+      const payload = (input as IpcInput<'apply:listApplications'>) ?? {};
+      result = { applications: runtime.applyEngine.listApplications(payload.limit) };
+      break;
+    }
+
+    case 'apply:testSmtp': {
+      result = await runtime.applyEngine.testSmtpConfiguration();
+      break;
+    }
+
+    // Phase 6: Inbox Tracker, Kanban Board, Timeline & Analytics
+    case 'inbox:syncNow': {
+      const payload = (contract.input.parse(input) ?? {}) as {
+        provider?: 'auto' | 'gmail_oauth' | 'imap';
+        accessToken?: string;
+        triggerAutoGhost?: boolean;
+      };
+      result = await runtime.inboxTracker.syncNow(payload);
+      break;
+    }
+
+    case 'inbox:ingestEmail': {
+      const payload = contract.input.parse(input) as {
+        externalMessageId?: string;
+        threadId?: string | null;
+        provider?: 'gmail_oauth' | 'imap' | 'manual';
+        fromName?: string;
+        fromEmail: string;
+        toEmail?: string;
+        subject: string;
+        snippet?: string;
+        bodyText: string;
+        receivedAt?: string;
+      };
+      const ingested = await runtime.inboxTracker.ingestMessage(payload);
+      result = ingested.email;
+      break;
+    }
+
+    case 'inbox:listEmails': {
+      const payload = (contract.input.parse(input) ?? {}) as {
+        classification?: 'acknowledgment' | 'interview_invite' | 'assessment' | 'recruiter_reply' | 'rejection' | 'offer' | 'other' | 'all';
+        applicationId?: number;
+        linkedOnly?: boolean;
+        search?: string;
+        limit?: number;
+      };
+      result = { emails: runtime.inboxTracker.listEmails(payload) };
+      break;
+    }
+
+    case 'inbox:linkEmail': {
+      const payload = input as IpcInput<'inbox:linkEmail'>;
+      result = runtime.inboxTracker.linkEmailToApp(payload.emailId, payload.applicationId);
+      break;
+    }
+
+    case 'inbox:sendReply': {
+      const payload = input as IpcInput<'inbox:sendReply'>;
+      result = await runtime.inboxTracker.sendReply(payload);
+      break;
+    }
+
+    case 'inbox:createCalendarEvent': {
+      const payload = input as IpcInput<'inbox:createCalendarEvent'>;
+      result = await runtime.inboxTracker.createCalendarEvent(payload);
+      break;
+    }
+
+    case 'inbox:exportIcs': {
+      const payload = input as IpcInput<'inbox:exportIcs'>;
+      result = runtime.inboxTracker.exportIcs(payload);
+      break;
+    }
+
+    case 'inbox:testImap': {
+      result = await runtime.inboxTracker.testImapConfiguration();
+      break;
+    }
+
+    case 'applications:listBoard': {
+      const payload = (contract.input.parse(input) ?? {}) as {
+        status?: string;
+        source?: string;
+        search?: string;
+        limit?: number;
+      };
+      result = { applications: runtime.inboxTracker.listBoard(payload) };
+      break;
+    }
+
+    case 'applications:updateStatus': {
+      const payload = input as IpcInput<'applications:updateStatus'>;
+      result = runtime.inboxTracker.updateApplicationStatus(
+        payload.applicationId,
+        payload.status,
+        payload.note
+      );
+      break;
+    }
+
+    case 'applications:getTimeline': {
+      const payload = input as IpcInput<'applications:getTimeline'>;
+      result = runtime.inboxTracker.getTimeline(payload.applicationId);
+      break;
+    }
+
+    case 'applications:addNote': {
+      const payload = input as IpcInput<'applications:addNote'>;
+      result = runtime.inboxTracker.addNote(
+        payload.applicationId,
+        payload.title,
+        payload.description
+      );
+      break;
+    }
+
+    case 'applications:markGhostedNow': {
+      const payload = (input as IpcInput<'applications:markGhostedNow'>) ?? {};
+      result = runtime.inboxTracker.markGhostedApplications(payload.afterDays);
+      break;
+    }
+
+    case 'analytics:getWeekly': {
+      const payload = (contract.input.parse(input) ?? {}) as { weeks?: number };
+      result = runtime.inboxTracker.getWeeklyAnalytics(payload.weeks);
+      break;
+    }
+
+    // Phase 7: Autopilot, Dashboard, Review Queue & Backup
+    case 'autopilot:getStatus': {
+      result = runtime.autopilot.getStatus();
+      break;
+    }
+
+    case 'autopilot:start': {
+      const payload = (contract.input.parse(input) ?? {}) as { runCycleImmediately?: boolean };
+      result = await runtime.autopilot.start(payload);
+      break;
+    }
+
+    case 'autopilot:pause': {
+      const payload = (contract.input.parse(input) ?? {}) as { reason?: string };
+      result = runtime.autopilot.pause(payload.reason);
+      break;
+    }
+
+    case 'autopilot:resume': {
+      const payload = (contract.input.parse(input) ?? {}) as { runCycleImmediately?: boolean };
+      result = await runtime.autopilot.resume(payload);
+      break;
+    }
+
+    case 'autopilot:stop': {
+      result = runtime.autopilot.stop();
+      break;
+    }
+
+    case 'autopilot:runCycleNow': {
+      const payload = (contract.input.parse(input) ?? {}) as {
+        includeDiscovery?: boolean;
+        includeTracking?: boolean;
+        maxTasks?: number;
+      };
+      result = await runtime.autopilot.runCycleNow(payload);
+      break;
+    }
+
+    case 'autopilot:listTasks': {
+      const payload = (contract.input.parse(input) ?? {}) as {
+        status?: string;
+        stage?: string;
+        limit?: number;
+      };
+      result = { tasks: runtime.autopilot.listTasks(payload) };
+      break;
+    }
+
+    case 'autopilot:retryTask': {
+      const payload = input as IpcInput<'autopilot:retryTask'>;
+      result = runtime.autopilot.retryTask(payload.taskId);
+      break;
+    }
+
+    case 'autopilot:cancelTask': {
+      const payload = input as IpcInput<'autopilot:cancelTask'>;
+      result = runtime.autopilot.cancelTask(payload.taskId);
+      break;
+    }
+
+    case 'dashboard:getSummary': {
+      result = runtime.autopilot.getDashboardSummary();
+      break;
+    }
+
+    case 'reviewQueue:listPackages': {
+      result = { items: runtime.autopilot.listReviewPackages() };
+      break;
+    }
+
+    case 'reviewQueue:approvePackage': {
+      const payload = contract.input.parse(input) as {
+        jobId: number;
+        queueItemId?: number;
+        enqueueApply?: boolean;
+      };
+      result = await runtime.autopilot.approveReviewPackage(payload);
+      break;
+    }
+
+    case 'reviewQueue:saveEdit': {
+      const payload = SaveManualDocumentsInputSchema.parse(input);
+      result = await runtime.autopilot.saveReviewEdit(payload);
+      break;
+    }
+
+    case 'reviewQueue:skipPackage': {
+      const payload = contract.input.parse(input) as {
+        jobId: number;
+        queueItemId?: number;
+      };
+      result = runtime.autopilot.skipReviewPackage(payload);
+      break;
+    }
+
+    case 'backup:exportZip': {
+      result = await runtime.backup.exportBackupZip();
+      break;
+    }
+  }
+
+  return contract.output.parse(result) as IpcOutput<C>;
+}
