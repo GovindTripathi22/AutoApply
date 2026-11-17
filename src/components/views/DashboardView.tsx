@@ -223,6 +223,7 @@ export function DashboardView({
               </span>
               <span
                 data-testid="autopilot-state-badge"
+                data-loaded={snapshot ? 'true' : 'false'}
                 className={cn(
                   'px-2.5 py-0.5 rounded-full text-xs font-semibold uppercase tracking-wide',
                   apState === 'running'
