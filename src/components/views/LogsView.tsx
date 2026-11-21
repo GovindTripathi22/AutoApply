@@ -51,9 +51,9 @@ export function LogsView() {
     <div className="space-y-6">
       <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
         <div>
-          <h1 className="text-2xl font-bold tracking-tight">System Logs</h1>
-          <p className="text-xs font-mono text-[var(--muted-foreground)] mt-1 truncate max-w-2xl">
-            Local file: {logFilePath || './data/logs/autoapply.log'}
+          <h1 className="text-2xl font-bold tracking-tight">Activity Log</h1>
+          <p className="text-xs text-[var(--muted-foreground)] mt-1 truncate max-w-2xl">
+            Recent background actions saved locally in {logFilePath || './data/logs/autoapply.log'}
           </p>
         </div>
         <div className="flex items-center gap-2 shrink-0">
@@ -72,7 +72,7 @@ export function LogsView() {
         <CardHeader className="pb-3">
           <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
             <CardTitle className="text-sm font-medium">
-              Structured Event Stream ({entries.length})
+              Recent Events ({entries.length})
             </CardTitle>
 
             <div className="flex flex-wrap items-center gap-3">

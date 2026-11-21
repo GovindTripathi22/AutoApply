@@ -21,6 +21,7 @@ import { JobsView } from '@/components/views/JobsView';
 import { ApplicationsView } from '@/components/views/ApplicationsView';
 import { ReviewQueueView } from '@/components/views/ReviewQueueView';
 import { InboxView } from '@/components/views/InboxView';
+import { FounderOutreachView } from '@/components/views/FounderOutreachView';
 import { Button } from '@/components/ui/button';
 
 export default function App() {
@@ -44,10 +45,25 @@ export default function App() {
   const [error, setError] = useState<string | null>(null);
   const [wizardOpen, setWizardOpen] = useState(false);
   const [tailorJobId, setTailorJobId] = useState<number | null>(null);
+  const [outreachTargetId, setOutreachTargetId] = useState<number | null>(null);
+  const [profileInitialTab, setProfileInitialTab] = useState<
+    'details' | 'resume-import' | 'answer-bank'
+  >('details');
 
   const handleOpenTailorStudio = useCallback((jobId: number) => {
     setTailorJobId(jobId);
     setActiveSection('applications');
+  }, []);
+
+  const handleMessageFounderForJob = useCallback(async (jobId: number) => {
+    const rec = await ipcClient.invoke('outreach:createForJob', { jobId });
+    setOutreachTargetId(rec.id);
+    setActiveSection('outreach');
+  }, []);
+
+  const handleOpenResumeImport = useCallback(() => {
+    setProfileInitialTab('resume-import');
+    setActiveSection('profile');
   }, []);
 
   const refreshStatsAndAudit = useCallback(async () => {
@@ -117,15 +133,19 @@ export default function App() {
     await handleUpdateSettings({ theme: nextTheme });
   };
 
-  const activeLabel = NAV_ITEMS.find((i) => i.id === activeSection)?.label ?? 'Dashboard';
+  const activeLabel = NAV_ITEMS.find((i) => i.id === activeSection)?.label ?? 'Home';
 
   return (
     <div className="min-h-screen flex bg-[var(--background)] text-[var(--foreground)]">
       <Sidebar
         activeSection={activeSection}
-        onSelect={setActiveSection}
+        onSelect={(section) => {
+          if (section === 'profile') setProfileInitialTab('details');
+          setActiveSection(section);
+        }}
         activeProvider={settings.activeProvider}
-        trayEnabled={settings.runInBackgroundTray}
+        eligibleJobsCount={stats?.eligibleJobsCount ?? 0}
+        reviewQueueCount={stats?.reviewQueueCount ?? 0}
         mobileOpen={mobileMenuOpen}
         onCloseMobile={() => setMobileMenuOpen(false)}
       />
@@ -165,13 +185,23 @@ export default function App() {
                 <Moon className="h-4 w-4" />
               )}
             </Button>
-            {activeSection !== 'settings' && (
+            {activeSection !== 'jobs' ? (
               <Button
                 variant="outline"
                 size="sm"
-                onClick={() => setActiveSection('settings')}
+                onClick={() => setActiveSection('jobs')}
+                className="whitespace-nowrap shrink-0"
               >
-                LLM Settings
+                Eligible Jobs
+              </Button>
+            ) : (
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() => setActiveSection('profile')}
+                className="whitespace-nowrap shrink-0"
+              >
+                My Preferences
               </Button>
             )}
           </div>
@@ -180,7 +210,7 @@ export default function App() {
         <main className="flex-1 p-5 sm:p-8 max-w-[1200px] w-full mx-auto">
           {error && (
             <div className="mb-6 rounded-md border border-red-200 dark:border-red-900 bg-red-50 dark:bg-red-950/30 px-4 py-3 text-sm text-red-700 dark:text-red-300">
-              Runtime error: {error}
+              Something went wrong: {error}
             </div>
           )}
 
@@ -202,12 +232,23 @@ export default function App() {
               platformInfo={platformInfo}
               onNavigate={setActiveSection}
               onOpenOnboarding={() => setWizardOpen(true)}
+              onOpenResumeImport={handleOpenResumeImport}
               onRefreshWorkspace={refreshStatsAndAudit}
             />
           ) : activeSection === 'jobs' ? (
             <JobsView
               onRefreshStats={refreshStatsAndAudit}
               onTailorJob={handleOpenTailorStudio}
+              onMessageFounder={handleMessageFounderForJob}
+              onNavigateToProfile={() => {
+                setProfileInitialTab('details');
+                setActiveSection('profile');
+              }}
+            />
+          ) : activeSection === 'outreach' ? (
+            <FounderOutreachView
+              initialOutreachId={outreachTargetId}
+              onRefreshStats={refreshStatsAndAudit}
             />
           ) : activeSection === 'applications' ? (
             <ApplicationsView
@@ -223,7 +264,11 @@ export default function App() {
               onTailorJob={handleOpenTailorStudio}
             />
           ) : activeSection === 'profile' ? (
-            <ProfileView onRefreshStats={refreshStatsAndAudit} />
+            <ProfileView
+              initialTab={profileInitialTab}
+              onRefreshStats={refreshStatsAndAudit}
+              onGoToDashboard={() => setActiveSection('dashboard')}
+            />
           ) : activeSection === 'projects' ? (
             <ProjectsView onRefreshStats={refreshStatsAndAudit} />
           ) : activeSection === 'settings' ? (
@@ -248,6 +293,7 @@ export default function App() {
         open={wizardOpen}
         settings={settings}
         onUpdateSettings={handleUpdateSettings}
+        onOpenResumeImport={handleOpenResumeImport}
         onClose={() => setWizardOpen(false)}
       />
     </div>

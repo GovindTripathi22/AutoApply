@@ -11,6 +11,7 @@ export * from './retry';
 export * from './ollama';
 export * from './gemini';
 export * from './groq';
+export * from './slmService';
 
 export function createLlmProvider(
   providerId: LlmProviderId,

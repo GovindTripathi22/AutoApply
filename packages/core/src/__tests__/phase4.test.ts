@@ -619,7 +619,7 @@ describe('Phase 4 Tailored Document Generator', () => {
     })).toContain('Re: Senior TypeScript Engineer');
 
     const stats = await dispatchIpc(runtime, 'db:stats');
-    expect(stats.schemaVersion).toBe('0006_phase7_autopilot');
+    expect(stats.schemaVersion).toBe('0007_outreach_and_platforms');
     expect(stats.applicationsCount).toBe(2);
 
     runtime.dbCtx.close();

@@ -16,7 +16,9 @@ export * from './matching/matchingService';
 export * from './documents';
 export * from './apply';
 export * from './inbox';
+export * from './outreach';
 export * from './autopilot';
 export * from './backup';
 export * from './runtime';
 export * from './ipcHandler';
+

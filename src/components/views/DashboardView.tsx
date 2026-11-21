@@ -5,11 +5,14 @@ import {
   AlertTriangle,
   ArrowRight,
   CheckCircle2,
+  Cpu,
+  FileUp,
   Loader2,
   Pause,
   Play,
   RefreshCw,
   RotateCcw,
+  Send,
   ShieldCheck,
   Square,
   Zap,
@@ -17,13 +20,17 @@ import {
 import type {
   AppSettings,
   AuditLogRecord,
+  AutonomousApplyStatus,
   DashboardSnapshot,
   NavSection,
   PlatformInfo,
   SecretStatus,
+  SetupReadiness,
+  SlmStatus,
   WorkspaceStats,
 } from '@autoapply/shared';
 import { ipcClient } from '@/lib/ipcClient';
+import { PlatformConnectionsCard } from '@/components/PlatformConnectionsCard';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { cn } from '@/lib/utils';
@@ -36,6 +43,7 @@ interface DashboardViewProps {
   platformInfo: PlatformInfo | null;
   onNavigate: (section: NavSection) => void;
   onOpenOnboarding: () => void;
+  onOpenResumeImport?: () => void;
   onRefreshWorkspace?: () => Promise<void>;
 }
 
@@ -55,16 +63,29 @@ export function DashboardView({
   platformInfo,
   onNavigate,
   onOpenOnboarding,
+  onOpenResumeImport,
   onRefreshWorkspace,
 }: DashboardViewProps) {
   const [snapshot, setSnapshot] = useState<DashboardSnapshot | null>(null);
+  const [setupStatus, setSetupStatus] = useState<SetupReadiness | null>(null);
+  const [autoStatus, setAutoStatus] = useState<AutonomousApplyStatus | null>(null);
+  const [slmStatus, setSlmStatus] = useState<SlmStatus | null>(null);
+  const [togglingAuto, setTogglingAuto] = useState(false);
   const [busyAction, setBusyAction] = useState<'start' | 'pause' | 'resume' | 'stop' | 'cycle' | null>(null);
   const [actionMsg, setActionMsg] = useState<string | null>(null);
 
   const loadSnapshot = useCallback(async () => {
     try {
-      const res = await ipcClient.invoke('dashboard:getSummary');
+      const [res, setupRes, autoRes, slmRes] = await Promise.all([
+        ipcClient.invoke('dashboard:getSummary'),
+        ipcClient.invoke('setup:getStatus'),
+        ipcClient.invoke('apply:getAutonomousStatus'),
+        ipcClient.invoke('slm:getStatus'),
+      ]);
       setSnapshot(res);
+      setSetupStatus(setupRes);
+      setAutoStatus(autoRes);
+      setSlmStatus(slmRes);
     } catch {
       // Keep previous snapshot on transient read failure
     }
@@ -72,15 +93,37 @@ export function DashboardView({
 
   useEffect(() => {
     void loadSnapshot();
-  }, [loadSnapshot, stats?.jobsCount, stats?.applicationsCount]);
+  }, [loadSnapshot, stats?.jobsCount, stats?.applicationsCount, stats?.skillsCount]);
 
   useEffect(() => {
-    if (snapshot?.autopilot.state !== 'running') return;
+    if (snapshot?.autopilot.state !== 'running' && !autoStatus?.running) return;
     const timer = setInterval(() => {
       void loadSnapshot();
-    }, 4000);
+    }, autoStatus?.running ? 1500 : 4000);
     return () => clearInterval(timer);
-  }, [snapshot?.autopilot.state, loadSnapshot]);
+  }, [snapshot?.autopilot.state, autoStatus?.running, loadSnapshot]);
+
+  const handleToggleAutonomousApply = async () => {
+    setTogglingAuto(true);
+    setActionMsg(null);
+    try {
+      if (autoStatus?.running) {
+        const next = await ipcClient.invoke('apply:stopAutonomous');
+        setAutoStatus(next);
+        setActionMsg(next.lastMessage || 'Autonomous Auto-Apply stopped.');
+      } else {
+        const next = await ipcClient.invoke('apply:startAutonomous', {});
+        setAutoStatus(next);
+        setActionMsg(next.lastMessage || 'Autonomous Auto-Apply started.');
+      }
+      await loadSnapshot();
+      await onRefreshWorkspace?.();
+    } catch (err) {
+      setActionMsg(err instanceof Error ? err.message : String(err));
+    } finally {
+      setTogglingAuto(false);
+    }
+  };
 
   const handleAutopilotAction = async (
     action: 'start' | 'pause' | 'resume' | 'stop' | 'cycle'
@@ -89,8 +132,17 @@ export function DashboardView({
     setActionMsg(null);
     try {
       if (action === 'start') {
-        await ipcClient.invoke('autopilot:start', { runCycleImmediately: true });
-        setActionMsg('Autopilot started and initial pipeline cycle completed.');
+        await ipcClient.invoke('autopilot:start', { runCycleImmediately: false });
+        setActionMsg('Auto applying started — running discovery, tailoring, and apply checks in the background.');
+        void ipcClient
+          .invoke('autopilot:runCycleNow', {
+            includeDiscovery: true,
+            includeTracking: true,
+            maxTasks: 12,
+          })
+          .then(() => loadSnapshot())
+          .then(() => onRefreshWorkspace?.())
+          .catch(() => {});
       } else if (action === 'pause') {
         await ipcClient.invoke('autopilot:pause', { reason: 'Paused from Dashboard' });
         setActionMsg('Autopilot paused. Queued tasks are preserved.');
@@ -130,24 +182,24 @@ export function DashboardView({
 
   const kpis = [
     {
-      label: 'Found Today',
-      value: todayStats.jobsDiscoveredToday,
-      sub: `${stats?.jobsCount ?? 0} active · ${stats?.eligibleJobsCount ?? 0} eligible`,
+      label: 'Eligible Jobs Ready',
+      value: stats?.eligibleJobsCount ?? 0,
+      sub: `${todayStats.jobsDiscoveredToday} found today · ${stats?.jobsCount ?? 0} total`,
     },
     {
-      label: 'Tailored Today',
-      value: todayStats.tailoredToday,
-      sub: `${stats?.applicationsCount ?? 0} tracked application(s)`,
+      label: 'Needs Your Review',
+      value: stats?.reviewQueueCount ?? 0,
+      sub: `${todayStats.tailoredToday} ${todayStats.tailoredToday === 1 ? 'resume' : 'resumes'} prepared today`,
     },
     {
       label: 'Applied Today',
       value: todayStats.appliedToday,
-      sub: settings.applyDryRun ? 'Dry-run mode active' : 'Rate-limited & audited',
+      sub: settings.applyDryRun ? 'Test mode (safe preview)' : 'Submitted safely',
     },
     {
-      label: 'Responses Today',
-      value: todayStats.responsesToday,
-      sub: `${todayStats.interviewsTotal} active interview(s) · ${stats?.reviewQueueCount ?? 0} to review`,
+      label: 'Interviews',
+      value: todayStats.interviewsTotal,
+      sub: `${todayStats.responsesToday} ${todayStats.responsesToday === 1 ? 'reply' : 'replies'} today`,
     },
   ];
 
@@ -156,102 +208,291 @@ export function DashboardView({
     ...(snapshot?.responseFunnel.map((s) => s.count) ?? [1])
   );
 
-  const checks = [
+  const apStateLabel =
+    apState === 'running'
+      ? 'Running automatically'
+      : apState === 'paused'
+        ? 'Paused'
+        : apState === 'stopped'
+          ? 'Stopped'
+          : 'Ready to start';
+
+  const quickSteps = [
     {
-      label: 'Autopilot Durable Queue',
-      detail: `${apState.toUpperCase()} · ${snapshot?.autopilot.queuedCount ?? 0} queued · concurrency ${settings.autopilotConcurrency}`,
-      ready: apState === 'running',
+      num: '1',
+      title: 'Set Your Preferences',
+      desc: 'Add your resume, target roles, location, and salary floor.',
+      actionLabel: 'My Profile',
+      section: 'profile' as NavSection,
+      done: (stats?.skillsCount ?? 0) > 0,
     },
     {
-      label: 'Job Discovery & Matching',
-      detail: `Scheduler ${settings.schedulerEnabled ? `${settings.fastPollMinutes}m/${settings.aggregatorPollMinutes}m` : 'standby'} · Cutoff ≥${settings.matchEligibilityThreshold}`,
-      ready: settings.schedulerEnabled,
+      num: '2',
+      title: 'Browse Genuine Eligible Jobs',
+      desc: 'See only verified jobs that match your rules and skills.',
+      actionLabel: `View Eligible (${stats?.eligibleJobsCount ?? 0})`,
+      section: 'jobs' as NavSection,
+      done: (stats?.eligibleJobsCount ?? 0) > 0,
     },
     {
-      label: 'Apply Engine & Safety Rails',
-      detail: settings.applyKillSwitch
-        ? 'Kill Switch Active'
-        : settings.applyDryRun
-          ? 'Dry-Run Mode Active'
-          : `Default review-first (${settings.applyMinDelaySec}–${settings.applyMaxDelaySec}s delay)`,
-      ready: !settings.applyKillSwitch,
-    },
-    {
-      label: 'Inbox Tracker & Auto-Ghost',
-      detail: `Poll ${settings.inboxPollEnabled ? `every ${settings.inboxPollMinutes}m` : 'paused'} · Ghost ${settings.autoGhostAfterDays}d`,
-      ready: settings.inboxPollEnabled,
-    },
-    {
-      label: 'SQLite + Drizzle + Vault',
-      detail: `Schema ${stats?.schemaVersion ?? '0006_phase7_autopilot'} · ${secrets.encryptionBackend} · ${platformInfo?.runtime ?? 'desktop'}`,
-      ready: Boolean(stats),
+      num: '3',
+      title: 'Approve & Apply',
+      desc: 'Inspect tailored resumes side-by-side before sending.',
+      actionLabel: `Review Queue (${stats?.reviewQueueCount ?? 0})`,
+      section: 'review-queue' as NavSection,
+      done: (stats?.applicationsCount ?? 0) > 0,
     },
   ];
+
+  const platformProblems = (snapshot?.platformHealth ?? []).filter((p) => p.health !== 'healthy');
 
   return (
     <div className="space-y-6">
       <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
         <div>
-          <h1 className="text-2xl font-bold tracking-tight">Autopilot Mission Control</h1>
+          <h1 className="text-2xl font-bold tracking-tight">Your Job Search Home</h1>
           <p className="text-sm text-[var(--muted-foreground)] mt-1">
-            End-to-end durable automation: Discover → Match → Tailor → ATS Check → Apply → Track.
+            AutoApply finds genuine jobs you qualify for, prepares a tailored resume, and tracks every reply.
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2 shrink-0">
           <Button variant="outline" size="sm" onClick={onOpenOnboarding}>
             <RotateCcw className="h-3.5 w-3.5" />
-            Setup Wizard
+            Setup Guide
           </Button>
-          <Button variant="outline" size="sm" onClick={() => onNavigate('review-queue')}>
-            Review Queue ({stats?.reviewQueueCount ?? 0})
-          </Button>
-          <Button variant="outline" size="sm" onClick={() => onNavigate('jobs')}>
-            Jobs Feed
+          <Button variant="accent" size="sm" onClick={() => onNavigate('jobs')}>
+            Browse Eligible Jobs
             <ArrowRight className="h-3.5 w-3.5" />
           </Button>
         </div>
       </div>
 
+      {/* Setup Readiness & Autonomous Auto-Apply Gate */}
+      <Card className={cn('overflow-hidden', autoStatus?.running && 'google-ai-glow')}>
+        {autoStatus?.running && <div className="h-1 w-full google-aurora-bar" />}
+        <CardContent className="p-5 space-y-4">
+          <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+            <div className="space-y-1">
+              <div className="flex flex-wrap items-center gap-2">
+                {autoStatus?.running ? (
+                  <span className="google-live-pulse h-2.5 w-2.5 rounded-full bg-emerald-500 text-emerald-500 shrink-0" />
+                ) : setupStatus?.readyForAutoApply ? (
+                  <CheckCircle2 className="h-4 w-4 text-emerald-500 shrink-0" />
+                ) : (
+                  <AlertCircle className="h-4 w-4 text-amber-500 shrink-0" />
+                )}
+                <h2 className="text-base font-semibold">
+                  {autoStatus?.running
+                    ? 'Auto-Apply is applying one by one'
+                    : setupStatus?.readyForAutoApply
+                      ? 'Everything is set up — ready to auto apply'
+                      : 'Complete setup to unlock auto applying'}
+                </h2>
+              </div>
+              <p className="text-xs text-[var(--muted-foreground)]">
+                {autoStatus?.running
+                  ? autoStatus.currentJobTitle
+                    ? `${autoStatus.currentStep === 'tailoring' ? 'Tailoring' : 'Applying'}: ${autoStatus.currentJobTitle}${autoStatus.currentCompany ? ` at ${autoStatus.currentCompany}` : ''} (${autoStatus.processedCount}/${autoStatus.totalEligible} done · ${autoStatus.appliedCount} applied)`
+                    : autoStatus.lastMessage
+                  : setupStatus?.readyForAutoApply
+                    ? `${setupStatus.eligibleJobsCount} eligible job(s) ready · ${setupStatus.skillsCount} skills · ${setupStatus.projectsCount} projects · ${setupStatus.platformsConnectedCount} platform(s) connected`
+                    : setupStatus?.missingSteps.join(' · ') || 'Upload your resume to auto-fill your profile and preferences.'}
+              </p>
+              {slmStatus && (
+                <div className="inline-flex items-center gap-1.5 text-[11px] text-[var(--muted-foreground)] pt-0.5">
+                  <Cpu className="h-3.5 w-3.5 text-[var(--accent)] shrink-0" />
+                  <span>
+                    Local SLM:{' '}
+                    <span className="font-medium text-[var(--foreground)]">{slmStatus.engineLabel}</span>
+                    {' · '}
+                    <button
+                      type="button"
+                      onClick={() => onNavigate('settings')}
+                      className="text-[var(--accent)] hover:underline cursor-pointer"
+                    >
+                      Configure SLM
+                    </button>
+                  </span>
+                </div>
+              )}
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              {onOpenResumeImport && (
+                <Button variant="outline" size="sm" onClick={onOpenResumeImport}>
+                  <FileUp className="h-3.5 w-3.5" />
+                  {setupStatus?.resumeUploaded ? 'Re-scan Resume' : 'Upload Resume'}
+                </Button>
+              )}
+              <Button variant="outline" size="sm" onClick={() => onNavigate('outreach')}>
+                <Send className="h-3.5 w-3.5" />
+                Founder Outreach
+              </Button>
+              {setupStatus?.readyForAutoApply ? (
+                autoStatus?.running ? (
+                  <Button
+                    variant="destructive"
+                    size="sm"
+                    onClick={() => void handleToggleAutonomousApply()}
+                    disabled={togglingAuto}
+                  >
+                    {togglingAuto ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <Square className="h-3.5 w-3.5" />
+                    )}
+                    Stop Auto-Apply
+                  </Button>
+                ) : (
+                  <Button
+                    variant="accent"
+                    size="sm"
+                    onClick={() => void handleToggleAutonomousApply()}
+                    disabled={togglingAuto}
+                  >
+                    {togglingAuto ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <Play className="h-3.5 w-3.5" />
+                    )}
+                    Start Auto-Apply
+                  </Button>
+                )
+              ) : (
+                <Button variant="accent" size="sm" onClick={() => onNavigate('profile')}>
+                  Finish Profile Setup
+                  <ArrowRight className="h-3.5 w-3.5" />
+                </Button>
+              )}
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 pt-1">
+            {[
+              {
+                label: '1. Resume',
+                done: Boolean(setupStatus?.resumeUploaded),
+                detail: setupStatus?.resumeUploaded ? 'Profile & skills ready' : 'Upload PDF/DOCX/TXT',
+              },
+              {
+                label: '2. Target Roles',
+                done: Boolean(setupStatus?.profileComplete && setupStatus?.preferencesComplete),
+                detail:
+                  setupStatus?.profileComplete && setupStatus?.preferencesComplete
+                    ? 'Preferences active'
+                    : 'Add email & target roles',
+              },
+              {
+                label: '3. Job Logins',
+                done: (setupStatus?.platformsConnectedCount ?? 0) > 0,
+                detail: `${setupStatus?.platformsConnectedCount ?? 0} signed in`,
+              },
+              {
+                label: '4. Eligible Jobs',
+                done: (setupStatus?.eligibleJobsCount ?? stats?.eligibleJobsCount ?? 0) > 0,
+                detail: `${setupStatus?.eligibleJobsCount ?? stats?.eligibleJobsCount ?? 0} eligible jobs`,
+              },
+            ].map((item) => (
+              <div
+                key={item.label}
+                className="rounded-md border border-[var(--border)] bg-[var(--background)] px-3 py-2.5 flex items-start justify-between gap-2 text-xs"
+              >
+                <div className="min-w-0">
+                  <div className="font-medium">{item.label}</div>
+                  <div className="text-[11px] text-[var(--muted-foreground)] mt-0.5">
+                    {item.detail}
+                  </div>
+                </div>
+                {item.done ? (
+                  <CheckCircle2 className="h-4 w-4 text-emerald-500 shrink-0 mt-0.5" />
+                ) : (
+                  <span className="h-2 w-2 rounded-full bg-amber-400 shrink-0 mt-1.5" />
+                )}
+              </div>
+            ))}
+          </div>
+        </CardContent>
+      </Card>
+
+      {/* 3-Step Quick Navigation */}
+      <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+        {quickSteps.map((step) => (
+          <Card key={step.num}>
+            <CardContent className="p-4 flex flex-col justify-between h-full gap-3">
+              <div className="space-y-1">
+                <div className="flex items-center justify-between text-xs text-[var(--muted-foreground)]">
+                  <span>Step {step.num}</span>
+                  {step.done && (
+                    <span className="inline-flex items-center gap-1 text-emerald-600 dark:text-emerald-400 font-medium">
+                      <CheckCircle2 className="h-3.5 w-3.5" />
+                      Ready
+                    </span>
+                  )}
+                </div>
+                <div className="text-sm font-semibold">{step.title}</div>
+                <p className="text-xs text-[var(--muted-foreground)] leading-relaxed">{step.desc}</p>
+              </div>
+              <div>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  onClick={() => onNavigate(step.section)}
+                  className="w-full justify-between"
+                >
+                  <span>{step.actionLabel}</span>
+                  <ArrowRight className="h-3.5 w-3.5" />
+                </Button>
+              </div>
+            </CardContent>
+          </Card>
+        ))}
+      </div>
+
       {/* Autopilot Primary Control Card */}
-      <Card className="border-[var(--accent)]/40">
+      <Card>
         <CardContent className="p-5 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
           <div className="space-y-1.5">
-            <div className="flex flex-wrap items-center gap-2.5">
-              <span className="text-base font-semibold flex items-center gap-2">
-                <Zap className="h-4 w-4 text-[var(--accent)]" />
-                One-Click Autopilot
+            <div className="flex flex-wrap items-center gap-2">
+              <Zap className="h-4 w-4 text-[var(--accent)]" />
+              <span className="text-base font-semibold">Autopilot</span>
+              <span className="text-xs text-[var(--muted-foreground)]" aria-hidden="true">
+                ·
               </span>
               <span
                 data-testid="autopilot-state-badge"
                 data-loaded={snapshot ? 'true' : 'false'}
                 className={cn(
-                  'px-2.5 py-0.5 rounded-full text-xs font-semibold uppercase tracking-wide',
+                  'text-xs font-semibold',
                   apState === 'running'
-                    ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300'
+                    ? 'text-emerald-600 dark:text-emerald-400'
                     : apState === 'paused'
-                      ? 'bg-amber-100 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300'
-                      : 'bg-[var(--secondary)] text-[var(--muted-foreground)]'
+                      ? 'text-amber-600 dark:text-amber-400'
+                      : 'text-[var(--muted-foreground)]'
                 )}
               >
-                {apState}
+                {apStateLabel}
               </span>
               {settings.applyKillSwitch && (
-                <span className="px-2 py-0.5 rounded text-xs font-medium bg-red-100 text-red-700 dark:bg-red-950/60 dark:text-red-300">
-                  Kill Switch Active
-                </span>
+                <>
+                  <span className="text-xs text-[var(--muted-foreground)]" aria-hidden="true">
+                    ·
+                  </span>
+                  <span className="text-xs font-medium text-red-600 dark:text-red-400">
+                    Emergency Stop Active
+                  </span>
+                </>
               )}
             </div>
-            <div className="text-xs text-[var(--muted-foreground)] flex flex-wrap items-center gap-x-4 gap-y-1 font-mono">
-              <span>Queued: {snapshot?.autopilot.queuedCount ?? 0}</span>
-              <span>Running: {snapshot?.autopilot.runningCount ?? 0}</span>
-              <span>Paused: {snapshot?.autopilot.pausedCount ?? 0}</span>
-              <span>Completed Today: {snapshot?.autopilot.completedTodayCount ?? 0}</span>
-              <span>Failed: {snapshot?.autopilot.failedCount ?? 0}</span>
+            <div className="text-xs text-[var(--muted-foreground)] flex flex-wrap items-center gap-x-3 gap-y-1">
+              <span>{snapshot?.autopilot.queuedCount ?? 0} tasks waiting</span>
+              <span aria-hidden="true">·</span>
+              <span>{snapshot?.autopilot.completedTodayCount ?? 0} finished today</span>
+              <span aria-hidden="true">·</span>
               <span>
-                Last Cycle:{' '}
+                Last run:{' '}
                 {snapshot?.autopilot.lastCycleAt
                   ? new Date(snapshot.autopilot.lastCycleAt).toLocaleTimeString()
-                  : 'Never'}
+                  : 'Not yet'}
               </span>
             </div>
             {actionMsg && (
@@ -327,13 +568,13 @@ export function DashboardView({
               ) : (
                 <RefreshCw className="h-3.5 w-3.5" />
               )}
-              Run Cycle Now
+              Run One Check
             </Button>
           </div>
         </CardContent>
       </Card>
 
-      {/* Today's Stats */}
+      {/* Key Numbers */}
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
         {kpis.map((kpi) => (
           <Card key={kpi.label}>
@@ -346,13 +587,13 @@ export function DashboardView({
         ))}
       </div>
 
-      {/* Response Funnel & Needs Attention */}
+      {/* Progress Funnel & Items Needing Attention */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
         <Card className="lg:col-span-6">
           <CardHeader>
-            <CardTitle>Response Funnel</CardTitle>
+            <CardTitle>Your Application Progress</CardTitle>
             <CardDescription>
-              End-to-end conversion from job discovery through interviews and offers
+              How jobs move from discovery to interviews and offers
             </CardDescription>
           </CardHeader>
           <CardContent className="space-y-3">
@@ -382,22 +623,22 @@ export function DashboardView({
         <Card className="lg:col-span-6">
           <CardHeader className="flex flex-row items-center justify-between space-y-0">
             <div>
-              <CardTitle>Needs Attention ({snapshot?.needsAttention.length ?? 0})</CardTitle>
+              <CardTitle>Needs Your Attention ({snapshot?.needsAttention.length ?? 0})</CardTitle>
               <CardDescription>
-                CAPTCHAs, screening prompts, borderline matches, and failed tasks
+                Applications waiting for your review or questions to answer
               </CardDescription>
             </div>
             <Button variant="ghost" size="sm" onClick={() => onNavigate('review-queue')}>
-              Review Queue
+              Open Review Queue
             </Button>
           </CardHeader>
           <CardContent>
             {!snapshot || snapshot.needsAttention.length === 0 ? (
               <div className="py-10 text-center space-y-2">
                 <CheckCircle2 className="h-6 w-6 text-emerald-500 mx-auto" />
-                <div className="text-sm font-medium">All clear — nothing blocked</div>
+                <div className="text-sm font-medium">Everything is up to date</div>
                 <p className="text-xs text-[var(--muted-foreground)]">
-                  No CAPTCHAs, unanswered questions, or failed tasks require manual action.
+                  Nothing is blocked right now. Click &ldquo;Browse Eligible Jobs&rdquo; to explore matching roles.
                 </p>
               </div>
             ) : (
@@ -437,149 +678,129 @@ export function DashboardView({
         </Card>
       </div>
 
-      {/* Platform Health */}
-      <Card>
-        <CardHeader className="flex flex-row items-center justify-between space-y-0">
-          <div>
-            <CardTitle className="flex items-center gap-2">
-              <ShieldCheck className="h-4 w-4 text-[var(--accent)]" />
-              Platform Health &amp; Daily Rate Caps
-            </CardTitle>
-            <CardDescription>
-              Connector authentication status, persistent session state, apply mode, and daily cap usage
-            </CardDescription>
-          </div>
-          <Button variant="ghost" size="sm" onClick={() => onNavigate('settings')}>
-            Configure Caps &amp; Modes
-          </Button>
-        </CardHeader>
-        <CardContent>
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
-            {(snapshot?.platformHealth ?? []).map((p) => (
-              <div
-                key={p.sourceKey}
-                className="p-3 rounded-md border border-[var(--border)] space-y-2"
-              >
-                <div className="flex items-center justify-between gap-2">
-                  <span className="text-xs font-semibold truncate">{p.label}</span>
-                  <span
-                    className={cn(
-                      'text-[11px] font-medium px-1.5 py-0.5 rounded',
-                      p.health === 'healthy'
-                        ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-950/50 dark:text-emerald-300'
-                        : p.health === 'warning'
-                          ? 'bg-amber-100 text-amber-700 dark:bg-amber-950/50 dark:text-amber-300'
-                          : 'bg-red-100 text-red-700 dark:bg-red-950/50 dark:text-red-300'
-                    )}
-                  >
-                    {AUTH_STATUS_LABELS[p.authStatus] ?? p.authStatus}
-                  </span>
-                </div>
-                <div className="flex items-center justify-between text-[11px] text-[var(--muted-foreground)] font-mono">
-                  <span>{p.mode}</span>
-                  <span>
-                    {p.usedToday}/{p.capToday} today
-                  </span>
-                </div>
-                <div className="h-1.5 w-full rounded bg-[var(--secondary)] overflow-hidden">
-                  <div
-                    className="h-full bg-[var(--accent)]"
-                    style={{
-                      width: `${Math.min(100, Math.round((p.usedToday / Math.max(p.capToday, 1)) * 100))}%`,
-                    }}
-                  />
-                </div>
-                <div className="text-[11px] text-[var(--muted-foreground)] truncate" title={p.authDetail}>
-                  {p.authDetail}
-                </div>
-              </div>
-            ))}
-          </div>
-        </CardContent>
-      </Card>
-
-      {/* Live Activity Feed & Core Services */}
+      {/* Recent Activity & Connected Platforms */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
         <Card className="lg:col-span-7">
           <CardHeader className="flex flex-row items-center justify-between space-y-0">
             <div>
               <CardTitle className="flex items-center gap-2">
                 <Activity className="h-4 w-4 text-[var(--accent)]" />
-                Live Activity Feed
+                Recent Activity
               </CardTitle>
-              <CardDescription>
-                Real-time pipeline events, rate-limited external actions, and audit records
-              </CardDescription>
+              <CardDescription>Latest job searches, matches, and application actions</CardDescription>
             </div>
             <Button variant="ghost" size="sm" onClick={() => onNavigate('logs')}>
-              Full Logs
+              See Full History
             </Button>
           </CardHeader>
           <CardContent>
             {(!snapshot || snapshot.activityFeed.length === 0) && auditLogs.length === 0 ? (
               <div className="py-10 text-center text-sm text-[var(--muted-foreground)]">
-                No recent pipeline activity yet. Start Autopilot or sync job sources to begin.
+                No activity yet. Click &ldquo;Start Autopilot&rdquo; or &ldquo;Browse Eligible Jobs&rdquo; to begin.
               </div>
             ) : (
-              <div className="divide-y divide-[var(--border)] max-h-72 overflow-y-auto pr-1">
-                {(snapshot?.activityFeed ?? []).slice(0, 12).map((act) => (
-                  <div
-                    key={act.id}
-                    className="py-2 first:pt-0 last:pb-0 flex items-start justify-between gap-3 text-xs"
-                  >
-                    <div className="min-w-0">
-                      <div className="font-medium flex items-center gap-1.5">
-                        {act.level === 'error' || act.level === 'warn' ? (
-                          <AlertCircle className="h-3.5 w-3.5 text-amber-500 shrink-0" />
-                        ) : (
-                          <CheckCircle2 className="h-3.5 w-3.5 text-emerald-500 shrink-0" />
-                        )}
-                        <span className="truncate">{act.title}</span>
-                      </div>
-                      {act.detail && (
-                        <div className="text-[11px] text-[var(--muted-foreground)] font-mono truncate mt-0.5">
-                          {act.detail}
+              <div className="divide-y divide-[var(--border)] max-h-64 overflow-y-auto pr-1">
+                {(snapshot?.activityFeed ?? [])
+                  .filter(
+                    (act) =>
+                      !act.title.includes('Phase 2 & 3 runtime initialized') &&
+                      !act.title.startsWith('[rate-limiter]')
+                  )
+                  .slice(0, 8)
+                  .map((act) => {
+                    const cleanTitle = act.title
+                      .replace(/^\[(server|discovery|scheduler|inbox|matching|apply|autopilot)\]\s*/i, '')
+                      .replace(/^Audit:\s*/i, '');
+                    const cleanDetail =
+                      act.detail && act.detail.trim().startsWith('{')
+                        ? ''
+                        : act.detail;
+                    return (
+                      <div
+                        key={act.id}
+                        className="py-2 first:pt-0 last:pb-0 flex items-start justify-between gap-3 text-xs"
+                      >
+                        <div className="min-w-0">
+                          <div className="font-medium flex items-center gap-1.5">
+                            {act.level === 'error' || act.level === 'warn' ? (
+                              <AlertCircle className="h-3.5 w-3.5 text-amber-500 shrink-0" />
+                            ) : (
+                              <CheckCircle2 className="h-3.5 w-3.5 text-emerald-500 shrink-0" />
+                            )}
+                            <span className="truncate">{cleanTitle}</span>
+                          </div>
+                          {cleanDetail && (
+                            <div className="text-[11px] text-[var(--muted-foreground)] truncate mt-0.5">
+                              {cleanDetail}
+                            </div>
+                          )}
                         </div>
-                      )}
-                    </div>
-                    <span className="font-mono tabular-nums text-[11px] text-[var(--muted-foreground)] shrink-0">
-                      {new Date(act.timestamp).toLocaleTimeString()}
-                    </span>
-                  </div>
-                ))}
+                        <span className="font-mono tabular-nums text-[11px] text-[var(--muted-foreground)] shrink-0">
+                          {new Date(act.timestamp).toLocaleTimeString()}
+                        </span>
+                      </div>
+                    );
+                  })}
               </div>
             )}
           </CardContent>
         </Card>
 
         <Card className="lg:col-span-5">
-          <CardHeader>
-            <CardTitle>Core Services Readiness</CardTitle>
-            <CardDescription>
-              Local persistence, encrypted secrets, and background workers
-            </CardDescription>
+          <CardHeader className="flex flex-row items-center justify-between space-y-0">
+            <div>
+              <CardTitle className="flex items-center gap-2">
+                <ShieldCheck className="h-4 w-4 text-[var(--accent)]" />
+                Connected Job Sites
+              </CardTitle>
+              <CardDescription>
+                {platformProblems.length === 0
+                  ? 'All active job sources are working normally'
+                  : `${platformProblems.length} source(s) need attention`}
+              </CardDescription>
+            </div>
+            <Button variant="ghost" size="sm" onClick={() => onNavigate('settings')}>
+              Settings
+            </Button>
           </CardHeader>
           <CardContent className="divide-y divide-[var(--border)]">
-            {checks.map((item) => (
+            {(snapshot?.platformHealth ?? []).slice(0, 6).map((p) => (
               <div
-                key={item.label}
-                className="py-2.5 first:pt-0 last:pb-0 flex items-start justify-between gap-3"
+                key={p.sourceKey}
+                className="py-2 first:pt-0 last:pb-0 flex items-center justify-between gap-3 text-xs"
               >
                 <div className="min-w-0">
-                  <div className="text-sm font-medium">{item.label}</div>
-                  <div className="text-xs text-[var(--muted-foreground)] truncate">
-                    {item.detail}
+                  <div className="font-medium truncate">{p.label}</div>
+                  <div className="text-[11px] text-[var(--muted-foreground)] truncate">
+                    {AUTH_STATUS_LABELS[p.authStatus] ?? p.authStatus} · {p.usedToday}/{p.capToday} today
                   </div>
                 </div>
-                <span className="inline-flex items-center gap-1 text-xs font-medium text-emerald-600 dark:text-emerald-400 shrink-0">
-                  <CheckCircle2 className="h-3.5 w-3.5" />
-                  {item.ready ? 'Active' : 'Standby'}
+                <span
+                  className={cn(
+                    'text-[11px] font-medium shrink-0',
+                    p.health === 'healthy'
+                      ? 'text-emerald-600 dark:text-emerald-400'
+                      : p.health === 'warning'
+                        ? 'text-amber-600 dark:text-amber-400'
+                        : 'text-red-600 dark:text-red-400'
+                  )}
+                >
+                  {p.health === 'healthy' ? 'Ready' : p.health === 'warning' ? 'Check' : 'Paused'}
                 </span>
               </div>
             ))}
           </CardContent>
         </Card>
       </div>
+
+      {/* Direct Platform Logins */}
+      <PlatformConnectionsCard
+        compact
+        onUpdated={async () => {
+          await loadSnapshot();
+          await onRefreshWorkspace?.();
+        }}
+      />
     </div>
   );
 }

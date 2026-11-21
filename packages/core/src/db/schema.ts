@@ -327,6 +327,38 @@ export const autopilotTasksTable = sqliteTable('autopilot_tasks', {
   updatedAt: text('updated_at').notNull(),
 });
 
+export const platformConnectionsTable = sqliteTable('platform_connections', {
+  platform: text('platform').primaryKey(),
+  label: text('label').notNull(),
+  loginUrl: text('login_url').notNull(),
+  connected: integer('connected').notNull().default(0),
+  status: text('status').notNull().default('needs_login'),
+  accountHint: text('account_hint').notNull().default(''),
+  lastConnectedAt: text('last_connected_at'),
+  lastCheckedAt: text('last_checked_at'),
+});
 
-
-
+export const founderOutreachTable = sqliteTable('founder_outreach', {
+  id: integer('id').primaryKey({ autoIncrement: true }),
+  jobId: integer('job_id').references(() => jobsTable.id, { onDelete: 'set null' }),
+  company: text('company').notNull(),
+  startupTag: text('startup_tag').notNull().default('Startup Hiring'),
+  ycBatch: text('yc_batch').notNull().default(''),
+  roleTitle: text('role_title').notNull(),
+  jobUrl: text('job_url').notNull().default(''),
+  location: text('location').notNull().default(''),
+  isActivelyHiring: integer('is_actively_hiring').notNull().default(1),
+  verifiedSource: text('verified_source').notNull().default(''),
+  founderName: text('founder_name').notNull().default('Founding Team / Hiring Lead'),
+  founderTitle: text('founder_title').notNull().default('Founder / Hiring Lead'),
+  founderLinkedinUrl: text('founder_linkedin_url').notNull().default(''),
+  founderEmail: text('founder_email').notNull().default(''),
+  linkedinConnectionNote: text('linkedin_connection_note').notNull().default(''),
+  linkedinMessage: text('linkedin_message').notNull().default(''),
+  emailSubject: text('email_subject').notNull().default(''),
+  emailBody: text('email_body').notNull().default(''),
+  status: text('status').notNull().default('draft'),
+  sentAt: text('sent_at'),
+  createdAt: text('created_at').notNull(),
+  updatedAt: text('updated_at').notNull(),
+});

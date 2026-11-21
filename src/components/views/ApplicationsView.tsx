@@ -277,10 +277,10 @@ export function ApplicationsView({
     <div className="space-y-6">
       <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
         <div>
-          <h1 className="text-2xl font-bold tracking-tight">Applications &amp; Apply Engine</h1>
+          <h1 className="text-2xl font-bold tracking-tight">Tailor &amp; Apply</h1>
           <p className="text-sm text-[var(--muted-foreground)] mt-1">
-            ATS-safe tailored resumes &amp; cover letters, multi-strategy Apply Queue, safety rails,
-            and outcome tracking.
+            Create tailored resumes and cover letters from your real profile, then send or track
+            applications.
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2 shrink-0">
@@ -294,7 +294,7 @@ export function ApplicationsView({
                   : 'text-[var(--muted-foreground)] hover:text-[var(--foreground)]'
               }`}
             >
-              Tailoring Studio
+              Tailor Resume
             </button>
             <button
               type="button"
@@ -316,11 +316,11 @@ export function ApplicationsView({
                   : 'text-[var(--muted-foreground)] hover:text-[var(--foreground)]'
               }`}
             >
-              Tracker
+              History
             </button>
           </div>
           <Button variant="outline" size="sm" onClick={onNavigateToJobs}>
-            Browse Discovered Jobs
+            Browse Eligible Jobs
           </Button>
         </div>
       </div>
@@ -385,7 +385,7 @@ export function ApplicationsView({
                     onClick={() => setSelectedJobId(item.job.id)}
                     className={`w-full text-left px-4 py-3 transition-colors cursor-pointer ${
                       isSelected
-                        ? 'bg-[var(--secondary)] border-l-2 border-[var(--accent)]'
+                        ? 'bg-[var(--secondary)] font-semibold'
                         : 'hover:bg-[var(--secondary)]/40'
                     }`}
                   >

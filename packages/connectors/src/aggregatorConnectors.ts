@@ -257,11 +257,44 @@ export class HnWhoIsHiringConnector implements Connector {
       const clean = cleanHtmlToText(comment.text);
       if (!matchesQueryTerms(clean, query.keywords)) continue;
 
-      const firstLine = clean.split('\n')[0] || '';
-      const parts = firstLine.split('|').map((p) => p.trim());
-      const company = parts[0] || 'HN Startup';
-      const title = parts[1] || 'Software Engineer';
-      const location = parts[2] || (/\bremote\b/i.test(firstLine) ? 'Remote' : 'Unspecified');
+      const firstLineRaw = clean.split('\n')[0] || '';
+      const firstLine = firstLineRaw.length > 220 ? firstLineRaw.slice(0, 220) : firstLineRaw;
+      const parts = firstLine
+        .split('|')
+        .map((p) => p.trim())
+        .filter(Boolean);
+      const company = (parts[0] || 'HN Startup').replace(/\s*\(YC\s*[SWFX]\d{2}\)/i, '').trim() || 'HN Startup';
+      const isNonRoleHeaderPart = (val: string) =>
+        /^https?:\/\//i.test(val) ||
+        /\b(remote|onsite|on-?site|hybrid|in\s*person|full[-\s]?time|part[-\s]?time|contract|visa|relocation|yc\s*[swfx]\d{2}|y\s*combinator)\b/i.test(
+          val
+        ) ||
+        /^[A-Za-z\s.-]+,\s*(?:[A-Z]{2}|US|USA|UK|EU|India|Germany|Canada)\b/i.test(val);
+      const headerRole = parts.slice(1).find((p) => p.length <= 70 && !isNonRoleHeaderPart(p));
+      const bodyRoleMatch = clean.match(
+        /\b((?:Senior|Junior|Staff|Full[-\s]?Stack|Front[-\s]?End|Back[-\s]?End|Founding|Mobile|Platform|Solutions|Software|ML|AI|Data|Product|DevOps|Site Reliability)(?:\s*[+\/&]\s*(?:Mobile|Web|Backend|Frontend|AI))?\s+(?:Software\s+Engineer(?:ing)?(?:\s+Intern)?|Full[-\s]?Stack\s+(?:Engineer|Developer)|Frontend\s+(?:Engineer|Developer)|Front[-\s]?End\s+(?:Engineer|Developer)|Backend\s+(?:Engineer|Developer)|Mobile\s+(?:Engineer|Developer)|Developer|Engineer(?:\s+Intern)?))\b/i
+      );
+      const title = headerRole || bodyRoleMatch?.[1]?.trim() || 'Software Engineer';
+
+      const cleanLocationCandidate = (seg: string): string => {
+        const trimmed = seg
+          .replace(/https?:\/\/\S+/g, '')
+          .replace(/\b(?:Full[-\s]?Time|Part[-\s]?Time|Visa\s+Sponsored|YC\s*[SWFX]\d{2})\b/gi, '')
+          .replace(/\s+/g, ' ')
+          .trim();
+        // Cut off if a sentence concatenated onto the last header pipe segment
+        const cut = trimmed.split(/(?<=[a-z0-9])\s+(?:We\s+are|Our\s+team|Looking\s+for|Hiring\s+for|About\s+us)\b|(?<=[a-z])(?=[A-Z][a-z]{2,}\s+(?:is|are|was|builds|helps))/)[0]?.trim() ?? trimmed;
+        return cut.slice(0, 60).trim();
+      };
+
+      const rawLocationPart = parts.slice(1).find(
+        (p) =>
+          p.length <= 90 &&
+          (/\b(remote|onsite|on-?site|hybrid|in\s*person)\b|,\s*(?:[A-Z]{2}|US|USA|UK|India|Canada|Germany)\b/i.test(p))
+      );
+      const location =
+        (rawLocationPart ? cleanLocationCandidate(rawLocationPart) : '') ||
+        (/\bremote\b/i.test(firstLine) ? 'Remote' : 'Unspecified');
       const urlMatch = clean.match(/https?:\/\/[^\s)>]+/i)?.[0];
       const emailMatch = clean.match(/\b[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}\b/i)?.[0];
       const hnLink = `https://news.ycombinator.com/item?id=${comment.id}`;
@@ -270,7 +303,7 @@ export class HnWhoIsHiringConnector implements Connector {
         externalId: String(comment.id),
         title: title.slice(0, 140),
         company: company.slice(0, 100),
-        location: location.slice(0, 100),
+        location: location.slice(0, 80),
         remoteFlag: /\bremote\b/i.test(`${location} ${clean.slice(0, 300)}`),
         description: clean,
         postedAt: comment.created_at,

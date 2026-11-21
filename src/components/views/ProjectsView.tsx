@@ -118,16 +118,16 @@ export function ProjectsView({ onRefreshStats }: { onRefreshStats: () => Promise
     <div className="space-y-6">
       <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
         <div>
-          <h1 className="text-2xl font-bold tracking-tight">Project Vault</h1>
+          <h1 className="text-2xl font-bold tracking-tight">My Projects</h1>
           <p className="text-sm text-[var(--muted-foreground)] mt-1">
-            Unlimited verifiable project case studies indexed with embeddings for job tailoring.
+            Add your real projects so AutoApply highlights your most relevant work for each job.
           </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2 shrink-0">
           <Button variant="outline" size="sm" onClick={handleReindex} disabled={reindexing}>
             <RefreshCw className={cn('h-3.5 w-3.5', reindexing && 'animate-spin')} />
-            Re-index Embeddings
+            Refresh Matching
           </Button>
           <Button variant="outline" size="sm" onClick={() => setGithubOpen(true)}>
             <Github className="h-3.5 w-3.5" />
@@ -188,7 +188,7 @@ export function ProjectsView({ onRefreshStats }: { onRefreshStats: () => Promise
           <div className="flex flex-col sm:flex-row gap-2 pt-2 border-t border-[var(--border)]">
             <Input
               aria-label="Semantic search query"
-              placeholder="Semantic search across project & skill embeddings (e.g., distributed caching latency)"
+              placeholder="Smart search across your projects and skills (e.g., fast API backend)"
               value={semanticQuery}
               onChange={(e) => setSemanticQuery(e.target.value)}
               onKeyDown={(e) => {
@@ -203,7 +203,7 @@ export function ProjectsView({ onRefreshStats }: { onRefreshStats: () => Promise
               disabled={searchingSemantic}
             >
               {searchingSemantic && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
-              Semantic Match
+              Smart Search
             </Button>
             {semanticResults && (
               <Button

@@ -1,6 +1,7 @@
 export type NavSection =
   | 'dashboard'
   | 'jobs'
+  | 'outreach'
   | 'applications'
   | 'review-queue'
   | 'profile'
@@ -17,6 +18,8 @@ export type AuditActionType =
   | 'apply'
   | 'apply_human_intervention'
   | 'send_email'
+  | 'founder_outreach'
+  | 'platform_login'
   | 'inbox_sync'
   | 'calendar_create'
   | 'llm_generate'
@@ -1074,5 +1077,142 @@ export interface BackupExportResult {
   savedPath: string | null;
 }
 
+// Phase 8: Guided Setup Gate, Direct Platform Connections & Startup Founder Outreach
 
+export type PlatformConnectionKey = 'linkedin' | 'naukri' | 'foundit' | 'instahyre' | 'wellfound';
+
+export type PlatformConnectionStatus = 'connected' | 'needs_login' | 'opening';
+
+export interface PlatformConnectionRecord {
+  platform: PlatformConnectionKey;
+  label: string;
+  loginUrl: string;
+  connected: boolean;
+  status: PlatformConnectionStatus;
+  accountHint: string;
+  lastConnectedAt: string | null;
+  lastCheckedAt: string | null;
+}
+
+export interface SetupReadiness {
+  resumeUploaded: boolean;
+  profileComplete: boolean;
+  preferencesComplete: boolean;
+  skillsCount: number;
+  projectsCount: number;
+  platformsConnectedCount: number;
+  eligibleJobsCount: number;
+  readyForAutoApply: boolean;
+  missingSteps: string[];
+}
+
+export type OutreachChannel = 'linkedin' | 'email';
+
+export type OutreachStatus = 'draft' | 'copied' | 'opened_linkedin' | 'sent_email' | 'skipped';
+
+export interface FounderOutreachRecord {
+  id: number;
+  jobId: number | null;
+  company: string;
+  startupTag: string;
+  ycBatch: string;
+  roleTitle: string;
+  jobUrl: string;
+  location: string;
+  isActivelyHiring: boolean;
+  verifiedSource: string;
+  founderName: string;
+  founderTitle: string;
+  founderLinkedinUrl: string;
+  founderEmail: string;
+  linkedinConnectionNote: string;
+  linkedinMessage: string;
+  emailSubject: string;
+  emailBody: string;
+  status: OutreachStatus;
+  sentAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+// Phase 9: Autonomous One-by-One Auto-Apply & Local Small Language Model (SLM)
+
+export type AutonomousApplyStep =
+  | 'idle'
+  | 'tailoring'
+  | 'applying'
+  | 'pacing'
+  | 'completed'
+  | 'stopped'
+  | 'paused_safety';
+
+export type AutonomousApplyOutcome =
+  | 'applied'
+  | 'dry_run'
+  | 'needs_human'
+  | 'failed'
+  | 'skipped';
+
+export interface AutonomousApplyResultItem {
+  jobId: number;
+  title: string;
+  company: string;
+  outcome: AutonomousApplyOutcome;
+  message: string;
+  timestamp: string;
+}
+
+export interface AutonomousApplyStatus {
+  running: boolean;
+  currentStep: AutonomousApplyStep;
+  totalEligible: number;
+  processedCount: number;
+  appliedCount: number;
+  needsAttentionCount: number;
+  failedCount: number;
+  currentJobId: number | null;
+  currentJobTitle: string | null;
+  currentCompany: string | null;
+  lastMessage: string;
+  startedAt: string | null;
+  updatedAt: string | null;
+  recentResults: AutonomousApplyResultItem[];
+}
+
+export type SlmDraftTone = 'concise' | 'technical' | 'warm';
+
+export type SlmDraftTask =
+  | 'founder_email'
+  | 'founder_linkedin'
+  | 'cover_letter'
+  | 'follow_up_reply';
+
+export interface SlmPreset {
+  id: string;
+  name: string;
+  parameterSize: string;
+  downloadSize: string;
+  ramNeeded: string;
+  bestFor: string;
+  installed: boolean;
+  active: boolean;
+}
+
+export interface SlmStatus {
+  ollamaRunning: boolean;
+  activeModel: string;
+  activeProvider: LlmProviderId;
+  engineMode: 'local-slm' | 'cloud-free-llm' | 'offline-composer';
+  engineLabel: string;
+  installedModels: string[];
+  presets: SlmPreset[];
+}
+
+export interface SlmDraftResult {
+  subject: string;
+  body: string;
+  linkedinNote?: string;
+  engineUsed: string;
+  latencyMs: number;
+}
 

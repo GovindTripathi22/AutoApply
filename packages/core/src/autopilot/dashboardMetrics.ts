@@ -22,6 +22,7 @@ import {
   documentVersionsTable,
   inboxEmailsTable,
   jobsTable,
+  platformConnectionsTable,
 } from '../db/schema';
 import { getDailyCapUsageList } from '../apply/safetyRails';
 
@@ -123,7 +124,7 @@ export function buildDashboardSnapshot(params: {
   // Response Funnel
   const discoveredCount = jobs.filter((j) => j.status !== 'closed').length;
   const eligibleCount = jobs.filter(
-    (j) => j.status === 'eligible' || j.status === 'applied' || (j.matchScore ?? 0) >= settings.matchEligibilityThreshold
+    (j) => j.hardFilterPassed === 1 && (j.status === 'eligible' || j.status === 'applied')
   ).length;
   const tailoredJobIds = new Set(docs.map((d) => d.jobId));
   const tailoredCount = tailoredJobIds.size;
@@ -293,6 +294,8 @@ export function buildDashboardSnapshot(params: {
   const capBySource = new Map(capUsages.map((c) => [c.sourceKey, c]));
   const connectorById = new Map(connectors.map((c) => [c.id, c]));
   const browserProfilePresent = hasBrowserSessionData(settings.playwrightProfileDir);
+  const platformConnRows = db.select().from(platformConnectionsTable).all();
+  const platformConnMap = new Map(platformConnRows.map((r) => [r.platform, r]));
 
   const platformHealth: DashboardPlatformHealthItem[] = (
     Object.keys(PLATFORM_LABELS) as ApplySourceKey[]
@@ -316,10 +319,16 @@ export function buildDashboardSnapshot(params: {
         ? `${settings.emailTransport === 'gmail_api' ? 'Gmail OAuth' : 'SMTP'} ready`
         : 'Configure SMTP or Gmail token in Settings';
     } else if (isBrowserBoard) {
-      authStatus = browserProfilePresent ? 'session_ready' : 'needs_login';
-      authDetail = browserProfilePresent
-        ? 'Persistent Playwright profile initialized'
-        : 'Open Playwright browser session once to sign in';
+      const pConn = platformConnMap.get(sourceKey);
+      if (pConn?.connected) {
+        authStatus = 'connected';
+        authDetail = pConn.accountHint || `Signed in on ${PLATFORM_LABELS[sourceKey]}`;
+      } else {
+        authStatus = browserProfilePresent ? 'session_ready' : 'needs_login';
+        authDetail = browserProfilePresent
+          ? 'Browser profile initialized · click Login to verify'
+          : `Click Login to connect ${PLATFORM_LABELS[sourceKey]}`;
+      }
     } else if (sourceKey === 'fallback') {
       authStatus = 'session_ready';
       authDetail = 'Playwright DOM autofill + human assist';

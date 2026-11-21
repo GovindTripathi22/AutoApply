@@ -238,7 +238,7 @@ export async function dispatchIpc<C extends IpcChannel>(
         logEntriesCount: runtime.logger.count(),
         dbPath: runtime.dbCtx.dbPath,
         logFilePath: runtime.logger.getFilePath(),
-        schemaVersion: '0006_phase7_autopilot',
+        schemaVersion: '0007_outreach_and_platforms',
       };
       result = stats;
       break;
@@ -958,6 +958,191 @@ export async function dispatchIpc<C extends IpcChannel>(
 
     case 'backup:exportZip': {
       result = await runtime.backup.exportBackupZip();
+      break;
+    }
+
+    // Phase 8: Setup Readiness, Platform Connections & Founder Outreach
+    case 'setup:getStatus': {
+      const profile = runtime.profileVault.getProfile();
+      const skills = runtime.profileVault.listSkills();
+      const projects = runtime.projectVault.listProjects();
+      const connections = runtime.platformAuth.listConnections();
+      const eligibleJobsCount = runtime.dbCtx.db
+        .select()
+        .from(jobsTable)
+        .all()
+        .filter((j) => j.status === 'eligible').length;
+
+      const resumeUploaded =
+        Boolean(profile.fullName.trim()) &&
+        (skills.length > 0 || profile.education.length > 0 || profile.experience.length > 0);
+      const profileComplete = Boolean(profile.fullName.trim() && profile.email.trim());
+      const preferencesComplete = profile.preferences.targetRoles.length > 0;
+      const missingSteps: string[] = [];
+      if (!resumeUploaded) missingSteps.push('Upload your resume or add education & skills');
+      if (!profileComplete) missingSteps.push('Complete your Full Name and Email in My Profile');
+      if (!preferencesComplete) missingSteps.push('Add at least one Target Role in Preferences');
+
+      result = {
+        resumeUploaded,
+        profileComplete,
+        preferencesComplete,
+        skillsCount: skills.length,
+        projectsCount: projects.length,
+        platformsConnectedCount: connections.filter((c) => c.connected).length,
+        eligibleJobsCount,
+        readyForAutoApply: resumeUploaded && profileComplete && preferencesComplete,
+        missingSteps,
+      };
+      break;
+    }
+
+    case 'platforms:listConnections': {
+      result = { connections: runtime.platformAuth.listConnections() };
+      break;
+    }
+
+    case 'platforms:startLogin': {
+      const payload = input as IpcInput<'platforms:startLogin'>;
+      result = await runtime.platformAuth.startLogin(payload.platform);
+      break;
+    }
+
+    case 'platforms:confirmConnected': {
+      const payload = input as IpcInput<'platforms:confirmConnected'>;
+      result = runtime.platformAuth.confirmConnected(payload.platform, payload.accountHint);
+      break;
+    }
+
+    case 'platforms:disconnect': {
+      const payload = input as IpcInput<'platforms:disconnect'>;
+      result = runtime.platformAuth.disconnect(payload.platform);
+      break;
+    }
+
+    case 'outreach:list': {
+      const payload = (contract.input.parse(input) ?? {}) as {
+        filter?: 'all' | 'yc' | 'email_available' | 'sent';
+        search?: string;
+        limit?: number;
+      };
+      result = { items: runtime.founderOutreach.listOutreach(payload) };
+      break;
+    }
+
+    case 'outreach:discoverFounders': {
+      const payload = (contract.input.parse(input) ?? {}) as {
+        fetchLive?: boolean;
+        limit?: number;
+      };
+      result = await runtime.founderOutreach.discoverFounders(payload);
+      break;
+    }
+
+    case 'outreach:regenerateMessage': {
+      const payload = input as IpcInput<'outreach:regenerateMessage'>;
+      result = await runtime.founderOutreach.regenerateMessage(
+        payload.outreachId,
+        payload.customNote
+      );
+      break;
+    }
+
+    case 'outreach:updateDraft': {
+      const payload = input as IpcInput<'outreach:updateDraft'>;
+      result = runtime.founderOutreach.updateDraft(payload);
+      break;
+    }
+
+    case 'outreach:markAction': {
+      const payload = input as IpcInput<'outreach:markAction'>;
+      result = runtime.founderOutreach.markAction(
+        payload.outreachId,
+        payload.action,
+        payload.channel
+      );
+      break;
+    }
+
+    case 'outreach:createCustom': {
+      const payload = input as IpcInput<'outreach:createCustom'>;
+      result = await runtime.founderOutreach.createCustomOutreach(payload);
+      break;
+    }
+
+    case 'outreach:createForJob': {
+      const payload = input as IpcInput<'outreach:createForJob'>;
+      result = await runtime.founderOutreach.createOrGetForJob(payload.jobId);
+      break;
+    }
+
+    case 'outreach:sendEmail': {
+      const payload = input as IpcInput<'outreach:sendEmail'>;
+      result = await runtime.founderOutreach.sendEmail(payload);
+      break;
+    }
+
+    // Phase 9: Autonomous One-by-One Auto-Apply, Custom Single Apply & Local SLM Hub
+    case 'apply:getAutonomousStatus': {
+      result = runtime.applyEngine.getAutonomousStatus();
+      break;
+    }
+
+    case 'apply:startAutonomous': {
+      const payload = (contract.input.parse(input) ?? {}) as {
+        dryRun?: boolean;
+        maxJobs?: number;
+        pacingMs?: number;
+      };
+      result = runtime.applyEngine.startAutonomous(payload);
+      break;
+    }
+
+    case 'apply:stopAutonomous': {
+      result = runtime.applyEngine.stopAutonomous();
+      break;
+    }
+
+    case 'apply:applySingleCustom': {
+      const payload = contract.input.parse(input) as {
+        jobId: number;
+        templateId: 'classic-ats' | 'modern-ats' | 'compact-ats';
+        customAngle?: string;
+        customCoverLetter?: string;
+        dryRun?: boolean;
+      };
+      result = await runtime.applyEngine.applySingleCustom(payload);
+      break;
+    }
+
+    case 'slm:getStatus': {
+      result = await runtime.slm.getStatus();
+      break;
+    }
+
+    case 'slm:selectPreset': {
+      const payload = input as IpcInput<'slm:selectPreset'>;
+      result = await runtime.slm.selectPreset(payload.modelId);
+      break;
+    }
+
+    case 'slm:pullModel': {
+      const payload = input as IpcInput<'slm:pullModel'>;
+      result = await runtime.slm.pullModel(payload.modelId);
+      break;
+    }
+
+    case 'slm:draftEmail': {
+      const payload = contract.input.parse(input) as {
+        task: 'founder_email' | 'founder_linkedin' | 'cover_letter' | 'follow_up_reply';
+        company: string;
+        roleTitle: string;
+        recipientName?: string;
+        tone: 'concise' | 'technical' | 'warm';
+        context?: string;
+        customAngle?: string;
+      };
+      result = await runtime.slm.draftEmail(payload);
       break;
     }
   }

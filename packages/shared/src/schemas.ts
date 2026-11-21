@@ -1291,6 +1291,7 @@ export const DashboardActivityItemSchema = z.object({
     .enum([
       'dashboard',
       'jobs',
+      'outreach',
       'applications',
       'review-queue',
       'profile',
@@ -1319,6 +1320,7 @@ export const DashboardAttentionItemSchema = z.object({
   targetSection: z.enum([
     'dashboard',
     'jobs',
+    'outreach',
     'applications',
     'review-queue',
     'profile',
@@ -1394,6 +1396,158 @@ export const BackupExportResultSchema = z.object({
   savedPath: z.string().nullable(),
 });
 
+// Phase 8: Guided Setup Gate, Direct Platform Connections & Startup Founder Outreach
 
+export const PlatformConnectionKeySchema = z.enum([
+  'linkedin',
+  'naukri',
+  'foundit',
+  'instahyre',
+  'wellfound',
+]);
+
+export const PlatformConnectionStatusSchema = z.enum(['connected', 'needs_login', 'opening']);
+
+export const PlatformConnectionRecordSchema = z.object({
+  platform: PlatformConnectionKeySchema,
+  label: z.string(),
+  loginUrl: z.string(),
+  connected: z.boolean(),
+  status: PlatformConnectionStatusSchema,
+  accountHint: z.string(),
+  lastConnectedAt: z.string().nullable(),
+  lastCheckedAt: z.string().nullable(),
+});
+
+export const SetupReadinessSchema = z.object({
+  resumeUploaded: z.boolean(),
+  profileComplete: z.boolean(),
+  preferencesComplete: z.boolean(),
+  skillsCount: z.number().int().nonnegative(),
+  projectsCount: z.number().int().nonnegative(),
+  platformsConnectedCount: z.number().int().nonnegative(),
+  eligibleJobsCount: z.number().int().nonnegative(),
+  readyForAutoApply: z.boolean(),
+  missingSteps: z.array(z.string()),
+});
+
+export const OutreachChannelSchema = z.enum(['linkedin', 'email']);
+
+export const OutreachStatusSchema = z.enum([
+  'draft',
+  'copied',
+  'opened_linkedin',
+  'sent_email',
+  'skipped',
+]);
+
+export const FounderOutreachRecordSchema = z.object({
+  id: z.number().int(),
+  jobId: z.number().int().nullable(),
+  company: z.string(),
+  startupTag: z.string(),
+  ycBatch: z.string(),
+  roleTitle: z.string(),
+  jobUrl: z.string(),
+  location: z.string(),
+  isActivelyHiring: z.boolean(),
+  verifiedSource: z.string(),
+  founderName: z.string(),
+  founderTitle: z.string(),
+  founderLinkedinUrl: z.string(),
+  founderEmail: z.string(),
+  linkedinConnectionNote: z.string(),
+  linkedinMessage: z.string(),
+  emailSubject: z.string(),
+  emailBody: z.string(),
+  status: OutreachStatusSchema,
+  sentAt: z.string().nullable(),
+  createdAt: z.string(),
+  updatedAt: z.string(),
+});
+
+// Phase 9: Autonomous Auto-Apply & Local SLM Schemas
+
+export const AutonomousApplyStepSchema = z.enum([
+  'idle',
+  'tailoring',
+  'applying',
+  'pacing',
+  'completed',
+  'stopped',
+  'paused_safety',
+]);
+
+export const AutonomousApplyOutcomeSchema = z.enum([
+  'applied',
+  'dry_run',
+  'needs_human',
+  'failed',
+  'skipped',
+]);
+
+export const AutonomousApplyResultItemSchema = z.object({
+  jobId: z.number().int(),
+  title: z.string(),
+  company: z.string(),
+  outcome: AutonomousApplyOutcomeSchema,
+  message: z.string(),
+  timestamp: z.string(),
+});
+
+export const AutonomousApplyStatusSchema = z.object({
+  running: z.boolean(),
+  currentStep: AutonomousApplyStepSchema,
+  totalEligible: z.number().int().nonnegative(),
+  processedCount: z.number().int().nonnegative(),
+  appliedCount: z.number().int().nonnegative(),
+  needsAttentionCount: z.number().int().nonnegative(),
+  failedCount: z.number().int().nonnegative(),
+  currentJobId: z.number().int().nullable(),
+  currentJobTitle: z.string().nullable(),
+  currentCompany: z.string().nullable(),
+  lastMessage: z.string(),
+  startedAt: z.string().nullable(),
+  updatedAt: z.string().nullable(),
+  recentResults: z.array(AutonomousApplyResultItemSchema),
+});
+
+export const SlmDraftToneSchema = z.enum(['concise', 'technical', 'warm']);
+
+export const SlmDraftTaskSchema = z.enum([
+  'founder_email',
+  'founder_linkedin',
+  'cover_letter',
+  'follow_up_reply',
+]);
+
+export const SlmPresetSchema = z.object({
+  id: z.string(),
+  name: z.string(),
+  parameterSize: z.string(),
+  downloadSize: z.string(),
+  ramNeeded: z.string(),
+  bestFor: z.string(),
+  installed: z.boolean(),
+  active: z.boolean(),
+});
+
+export const SlmStatusSchema = z.object({
+  ollamaRunning: z.boolean(),
+  activeModel: z.string(),
+  activeProvider: LlmProviderIdSchema,
+  engineMode: z.enum(['local-slm', 'cloud-free-llm', 'offline-composer']),
+  engineLabel: z.string(),
+  installedModels: z.array(z.string()),
+  presets: z.array(SlmPresetSchema),
+});
+
+export const SlmDraftResultSchema = z.object({
+  subject: z.string(),
+  body: z.string(),
+  linkedinNote: z.string().optional(),
+  engineUsed: z.string(),
+  latencyMs: z.number().nonnegative(),
+});
 
 

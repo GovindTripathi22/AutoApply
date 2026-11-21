@@ -14,9 +14,13 @@ import type {
   ApplyQueueStatus,
   ApplySourceKey,
   ApplyStepScreenshot,
+  AutonomousApplyOutcome,
+  AutonomousApplyResultItem,
+  AutonomousApplyStatus,
   DailyCapUsage,
   DocumentVersionRecord,
   NormalizedJobRecord,
+  ResumeTemplateId,
 } from '@autoapply/shared';
 import type { AutoApplyDb } from '../db/client';
 import {
@@ -73,6 +77,26 @@ export class ApplyEngineService {
   private readonly delayFn: (ms: number) => Promise<void>;
   private readonly nowFn: () => Date;
   private readonly sendEmailFn?: EmailSendFn;
+
+  // Autonomous one-by-one Auto-Apply state (runs continuously until stopped or all eligible jobs are processed)
+  private autonomousStopRequested = false;
+  private autonomousPromise: Promise<void> | null = null;
+  private autonomousState: AutonomousApplyStatus = {
+    running: false,
+    currentStep: 'idle',
+    totalEligible: 0,
+    processedCount: 0,
+    appliedCount: 0,
+    needsAttentionCount: 0,
+    failedCount: 0,
+    currentJobId: null,
+    currentJobTitle: null,
+    currentCompany: null,
+    lastMessage: 'Ready to auto-apply across all eligible jobs.',
+    startedAt: null,
+    updatedAt: null,
+    recentResults: [],
+  };
 
   constructor(options: {
     db: AutoApplyDb;
@@ -980,6 +1004,395 @@ export class ApplyEngineService {
         };
       })
       .filter((x): x is ApplicationTrackingRecord => x !== null);
+  }
+
+  // ---------------------------------------------------------------------------
+  // Phase 9: Autonomous One-by-One Auto-Apply & Custom Single-Job Apply
+  // ---------------------------------------------------------------------------
+
+  getAutonomousStatus(): AutonomousApplyStatus {
+    return {
+      ...this.autonomousState,
+      recentResults: [...this.autonomousState.recentResults],
+    };
+  }
+
+  stopAutonomous(): AutonomousApplyStatus {
+    this.autonomousStopRequested = true;
+    const nowIso = this.nowFn().toISOString();
+    this.autonomousState = {
+      ...this.autonomousState,
+      running: false,
+      currentStep: 'stopped',
+      currentJobId: null,
+      currentJobTitle: null,
+      currentCompany: null,
+      lastMessage: 'Auto-Apply stopped by user.',
+      updatedAt: nowIso,
+    };
+    this.rateLimiter.recordAudit({
+      actionType: 'apply',
+      target: 'autonomous_auto_apply',
+      status: 'succeeded',
+      details: { event: 'stopped_by_user', appliedCount: this.autonomousState.appliedCount },
+    });
+    this.logger?.info('apply', 'Autonomous Auto-Apply stopped by user.');
+    return this.getAutonomousStatus();
+  }
+
+  startAutonomous(options?: {
+    dryRun?: boolean;
+    maxJobs?: number;
+    pacingMs?: number;
+  }): AutonomousApplyStatus {
+    const settings = this.settingsStore.getSettings();
+    if (settings.applyKillSwitch) {
+      throw new Error('Emergency Stop (Kill Switch) is active. Turn it off in Settings before starting Auto-Apply.');
+    }
+
+    if (this.autonomousState.running) {
+      return this.getAutonomousStatus();
+    }
+
+    const eligibleJobs = this.db
+      .select()
+      .from(jobsTable)
+      .orderBy(desc(jobsTable.matchScore), desc(jobsTable.id))
+      .all()
+      .filter((j) => j.hardFilterPassed === 1 && j.status === 'eligible');
+
+    const candidateJobs = eligibleJobs.filter((j) => {
+      const dup = hasDuplicateCompanyRoleApplication(
+        this.db,
+        normalizeCompanyRoleKey(j.company, j.title)
+      );
+      return !dup.duplicate;
+    });
+
+    const maxJobs = options?.maxJobs ?? candidateJobs.length;
+    const targetJobs = candidateJobs.slice(0, maxJobs);
+    const nowIso = this.nowFn().toISOString();
+
+    if (targetJobs.length === 0) {
+      this.autonomousState = {
+        running: false,
+        currentStep: 'completed',
+        totalEligible: 0,
+        processedCount: 0,
+        appliedCount: 0,
+        needsAttentionCount: 0,
+        failedCount: 0,
+        currentJobId: null,
+        currentJobTitle: null,
+        currentCompany: null,
+        lastMessage: 'All currently eligible jobs have already been applied to.',
+        startedAt: nowIso,
+        updatedAt: nowIso,
+        recentResults: [],
+      };
+      return this.getAutonomousStatus();
+    }
+
+    this.autonomousStopRequested = false;
+    this.autonomousState = {
+      running: true,
+      currentStep: 'tailoring',
+      totalEligible: targetJobs.length,
+      processedCount: 0,
+      appliedCount: 0,
+      needsAttentionCount: 0,
+      failedCount: 0,
+      currentJobId: targetJobs[0].id,
+      currentJobTitle: targetJobs[0].title,
+      currentCompany: targetJobs[0].company,
+      lastMessage: `Auto-Apply started across ${targetJobs.length} eligible job(s)...`,
+      startedAt: nowIso,
+      updatedAt: nowIso,
+      recentResults: [],
+    };
+
+    this.rateLimiter.recordAudit({
+      actionType: 'apply',
+      target: 'autonomous_auto_apply',
+      status: 'succeeded',
+      details: { event: 'started', totalEligible: targetJobs.length },
+    });
+
+    const effectiveDryRun = options?.dryRun ?? settings.applyDryRun;
+    const pacingMs = options?.pacingMs ?? 1200;
+
+    this.autonomousPromise = this.runAutonomousLoop(targetJobs, effectiveDryRun, pacingMs).finally(
+      () => {
+        this.autonomousPromise = null;
+      }
+    );
+
+    return this.getAutonomousStatus();
+  }
+
+  private async runAutonomousLoop(
+    jobsList: Array<typeof jobsTable.$inferSelect>,
+    dryRun: boolean,
+    pacingMs: number
+  ): Promise<void> {
+    for (const job of jobsList) {
+      const currentSettings = this.settingsStore.getSettings();
+      if (this.autonomousStopRequested || currentSettings.applyKillSwitch) {
+        const reason = currentSettings.applyKillSwitch
+          ? 'Emergency Stop (Kill Switch) activated.'
+          : 'Auto-Apply stopped by user.';
+        this.autonomousState = {
+          ...this.autonomousState,
+          running: false,
+          currentStep: currentSettings.applyKillSwitch ? 'paused_safety' : 'stopped',
+          currentJobId: null,
+          currentJobTitle: null,
+          currentCompany: null,
+          lastMessage: reason,
+          updatedAt: this.nowFn().toISOString(),
+        };
+        return;
+      }
+
+      const nowIso = this.nowFn().toISOString();
+      this.autonomousState = {
+        ...this.autonomousState,
+        currentStep: 'tailoring',
+        currentJobId: job.id,
+        currentJobTitle: job.title,
+        currentCompany: job.company,
+        lastMessage: `Tailoring ATS resume & cover letter for ${job.title} at ${job.company}...`,
+        updatedAt: nowIso,
+      };
+
+      try {
+        // 1. Ensure tailored document exists & auto-approve
+        let existingDocs = this.documentGenerator.listForJob(job.id);
+        let doc = existingDocs[0];
+        if (!doc) {
+          doc = await this.documentGenerator.generateForJob({
+            jobId: job.id,
+            templateId: 'classic-ats',
+            maxIterations: 1,
+          });
+        }
+        if (!doc.approved) {
+          doc = this.documentGenerator.approveVersion(doc.id);
+        }
+
+        if (this.autonomousStopRequested) {
+          this.autonomousState.running = false;
+          this.autonomousState.currentStep = 'stopped';
+          return;
+        }
+
+        // 2. Apply autonomously in 'auto' mode (no per-job human review gate)
+        this.autonomousState = {
+          ...this.autonomousState,
+          currentStep: 'applying',
+          lastMessage: `Applying autonomously to ${job.title} at ${job.company}...`,
+          updatedAt: this.nowFn().toISOString(),
+        };
+
+        const queued = this.enqueue({
+          jobId: job.id,
+          documentVersionId: doc.id,
+          mode: 'auto',
+          dryRun,
+          priority: 80,
+        });
+
+        const processed = await this.processNext({
+          queueItemId: queued.id,
+          bypassWorkingHours: true,
+          ignoreDelay: true,
+        });
+
+        const item = processed.item;
+        let outcome: AutonomousApplyOutcome = 'applied';
+        let msg = processed.blockedReason ?? 'Application processed.';
+
+        if (!item) {
+          outcome = 'skipped';
+        } else if (item.status === 'succeeded') {
+          outcome = 'applied';
+          msg = `Submitted application to ${job.company}.`;
+          this.autonomousState.appliedCount += 1;
+        } else if (item.status === 'dry_run') {
+          outcome = 'dry_run';
+          msg = `Prepared & verified application for ${job.company} (preview mode).`;
+          this.autonomousState.appliedCount += 1;
+          // Mark job applied in preview/dry-run tracking so user sees progress cleanly
+          this.db
+            .update(jobsTable)
+            .set({ status: 'applied' })
+            .where(eq(jobsTable.id, job.id))
+            .run();
+        } else if (item.status === 'needs_human') {
+          // If CAPTCHA / login challenge safety rail tripped, pause safely and alert user
+          if (item.humanPrompt && /captcha|otp|login|unusual/i.test(item.humanPrompt)) {
+            this.autonomousState.needsAttentionCount += 1;
+            const entry: AutonomousApplyResultItem = {
+              jobId: job.id,
+              title: job.title,
+              company: job.company,
+              outcome: 'needs_human',
+              message: item.humanPrompt,
+              timestamp: this.nowFn().toISOString(),
+            };
+            this.autonomousState = {
+              ...this.autonomousState,
+              running: false,
+              currentStep: 'paused_safety',
+              processedCount: this.autonomousState.processedCount + 1,
+              lastMessage: `Safety rail paused Auto-Apply: ${item.humanPrompt}`,
+              updatedAt: this.nowFn().toISOString(),
+              recentResults: [entry, ...this.autonomousState.recentResults].slice(0, 20),
+            };
+            return;
+          }
+          outcome = 'needs_human';
+          this.autonomousState.needsAttentionCount += 1;
+          msg = item.humanPrompt || 'Form pre-filled; awaiting quick check in Apply Queue.';
+        } else if (item.status === 'cancelled') {
+          outcome = 'skipped';
+          msg = item.lastError || processed.blockedReason || 'Skipped by safety rail.';
+        } else {
+          outcome = 'failed';
+          this.autonomousState.failedCount += 1;
+          msg = item.lastError || processed.blockedReason || 'Application attempt failed.';
+        }
+
+        const resultEntry: AutonomousApplyResultItem = {
+          jobId: job.id,
+          title: job.title,
+          company: job.company,
+          outcome,
+          message: msg,
+          timestamp: this.nowFn().toISOString(),
+        };
+
+        this.autonomousState = {
+          ...this.autonomousState,
+          processedCount: this.autonomousState.processedCount + 1,
+          lastMessage: `${job.company}: ${msg}`,
+          updatedAt: this.nowFn().toISOString(),
+          recentResults: [resultEntry, ...this.autonomousState.recentResults].slice(0, 20),
+        };
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        const resultEntry: AutonomousApplyResultItem = {
+          jobId: job.id,
+          title: job.title,
+          company: job.company,
+          outcome: 'failed',
+          message,
+          timestamp: this.nowFn().toISOString(),
+        };
+        this.autonomousState = {
+          ...this.autonomousState,
+          processedCount: this.autonomousState.processedCount + 1,
+          failedCount: this.autonomousState.failedCount + 1,
+          lastMessage: `${job.company}: ${message}`,
+          updatedAt: this.nowFn().toISOString(),
+          recentResults: [resultEntry, ...this.autonomousState.recentResults].slice(0, 20),
+        };
+      }
+
+      // Smooth pacing between jobs while checking stop signal
+      if (pacingMs > 0 && !this.autonomousStopRequested) {
+        this.autonomousState.currentStep = 'pacing';
+        await this.delayFn(pacingMs);
+      }
+    }
+
+    const doneIso = this.nowFn().toISOString();
+    this.autonomousState = {
+      ...this.autonomousState,
+      running: false,
+      currentStep: this.autonomousStopRequested ? 'stopped' : 'completed',
+      currentJobId: null,
+      currentJobTitle: null,
+      currentCompany: null,
+      lastMessage: this.autonomousStopRequested
+        ? 'Auto-Apply stopped by user.'
+        : `Auto-Apply finished: ${this.autonomousState.appliedCount} applied, ${this.autonomousState.needsAttentionCount} need review, ${this.autonomousState.failedCount} failed.`,
+      updatedAt: doneIso,
+    };
+  }
+
+  async applySingleCustom(params: {
+    jobId: number;
+    templateId?: ResumeTemplateId;
+    customAngle?: string;
+    customCoverLetter?: string;
+    dryRun?: boolean;
+  }): Promise<{
+    queueItem: ApplyQueueItemRecord;
+    documentVersionId: number;
+    atsScore: number;
+    message: string;
+  }> {
+    const templateId: ResumeTemplateId = params.templateId ?? 'classic-ats';
+    let doc = await this.documentGenerator.generateForJob({
+      jobId: params.jobId,
+      templateId,
+      customInstructions: params.customAngle?.trim() ?? '',
+      maxIterations: 2,
+    });
+
+    if (params.customCoverLetter && params.customCoverLetter.trim().length >= 40) {
+      doc = await this.documentGenerator.saveManualEdit({
+        jobId: params.jobId,
+        templateId,
+        resumeContent: doc.resumeContent,
+        coverLetterText: params.customCoverLetter.trim(),
+      });
+    }
+
+    if (!doc.approved) {
+      doc = this.documentGenerator.approveVersion(doc.id);
+    }
+
+    const settings = this.settingsStore.getSettings();
+    const queued = this.enqueue({
+      jobId: params.jobId,
+      documentVersionId: doc.id,
+      mode: 'auto',
+      dryRun: params.dryRun ?? settings.applyDryRun,
+      priority: 95,
+    });
+
+    const processed = await this.processNext({
+      queueItemId: queued.id,
+      bypassWorkingHours: true,
+      ignoreDelay: true,
+    });
+
+    const finalItem = processed.item ?? queued;
+    if (finalItem.status === 'dry_run' || finalItem.status === 'succeeded') {
+      this.db
+        .update(jobsTable)
+        .set({ status: 'applied' })
+        .where(eq(jobsTable.id, params.jobId))
+        .run();
+    }
+
+    const summaryMsg =
+      finalItem.status === 'succeeded'
+        ? `Custom application submitted (ATS ${Math.round(doc.atsScore)}/100).`
+        : finalItem.status === 'dry_run'
+          ? `Custom application verified in preview mode (ATS ${Math.round(doc.atsScore)}/100).`
+          : finalItem.status === 'needs_human'
+            ? finalItem.humanPrompt || 'Form prepared; needs quick confirmation in Apply Queue.'
+            : finalItem.lastError || processed.blockedReason || 'Application queued.';
+
+    return {
+      queueItem: finalItem,
+      documentVersionId: doc.id,
+      atsScore: doc.atsScore,
+      message: summaryMsg,
+    };
   }
 
   async testSmtpConfiguration(): Promise<{ ok: boolean; message: string }> {

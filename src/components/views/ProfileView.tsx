@@ -40,8 +40,19 @@ function parseCommaList(raw: string): string[] {
     .filter(Boolean);
 }
 
-export function ProfileView({ onRefreshStats }: { onRefreshStats: () => Promise<void> }) {
-  const [activeTab, setActiveTab] = useState<ProfileTab>('details');
+export function ProfileView({
+  onRefreshStats,
+  initialTab,
+  onGoToDashboard,
+}: {
+  onRefreshStats: () => Promise<void>;
+  initialTab?: ProfileTab;
+  onGoToDashboard?: () => void;
+}) {
+  const [activeTab, setActiveTab] = useState<ProfileTab>(initialTab ?? 'details');
+  useEffect(() => {
+    if (initialTab) setActiveTab(initialTab);
+  }, [initialTab]);
   const [profile, setProfile] = useState<CandidateProfile>(DEFAULT_CANDIDATE_PROFILE);
   const [skills, setSkills] = useState<SkillRecord[]>([]);
   const [loading, setLoading] = useState(true);
@@ -97,7 +108,12 @@ export function ProfileView({ onRefreshStats }: { onRefreshStats: () => Promise<
         },
       });
       setProfile(saved);
-      setSaveMessage('Profile & preferences saved.');
+      const rescored = await ipcClient.invoke('matching:rescoreAll', {
+        onlyStaleOrUnscored: false,
+      });
+      setSaveMessage(
+        `Saved · ${rescored.eligibleCount} eligible job${rescored.eligibleCount === 1 ? '' : 's'} matched`
+      );
       await onRefreshStats();
     } finally {
       setSaving(false);
@@ -170,6 +186,7 @@ export function ProfileView({ onRefreshStats }: { onRefreshStats: () => Promise<
       }
     }
 
+    await ipcClient.invoke('matching:rescoreAll', { onlyStaleOrUnscored: false });
     await loadProfileData();
     await onRefreshStats();
   };
@@ -178,10 +195,10 @@ export function ProfileView({ onRefreshStats }: { onRefreshStats: () => Promise<
     <div className="space-y-6">
       <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
         <div>
-          <h1 className="text-2xl font-bold tracking-tight">Candidate Profile</h1>
+          <h1 className="text-2xl font-bold tracking-tight">My Profile &amp; Job Preferences</h1>
           <p className="text-sm text-[var(--muted-foreground)] mt-1">
-            Single source of truth for contact info, experience, skills, preferences, and reusable
-            answers.
+            Your Target Roles, Work Mode, Preferred Locations, and Minimum Salary directly control
+            which jobs appear in Eligible for You.
           </p>
         </div>
 
@@ -234,7 +251,12 @@ export function ProfileView({ onRefreshStats }: { onRefreshStats: () => Promise<
       {loading ? (
         <div className="h-48 rounded-lg bg-[var(--secondary)] animate-pulse" />
       ) : activeTab === 'resume-import' ? (
-        <ResumeImportTab currentProfile={profile} onApplyDraft={handleApplyResumeDraft} />
+        <ResumeImportTab
+          currentProfile={profile}
+          onApplyDraft={handleApplyResumeDraft}
+          onGoToPreferences={() => setActiveTab('details')}
+          onGoToDashboard={onGoToDashboard}
+        />
       ) : activeTab === 'answer-bank' ? (
         <AnswerBankTab />
       ) : (
@@ -337,10 +359,10 @@ export function ProfileView({ onRefreshStats }: { onRefreshStats: () => Promise<
 
           <Card>
             <CardHeader>
-              <CardTitle>Skills &amp; Semantic Embeddings ({skills.length})</CardTitle>
+              <CardTitle>Skills ({skills.length})</CardTitle>
               <CardDescription>
-                Every skill is stored with category, years of experience, and an embedding vector for
-                semantic matching.
+                Add your real skills and years of experience so AutoApply only matches you to
+                fitting jobs.
               </CardDescription>
             </CardHeader>
             <CardContent className="space-y-4">
@@ -831,9 +853,10 @@ export function ProfileView({ onRefreshStats }: { onRefreshStats: () => Promise<
 
           <Card>
             <CardHeader>
-              <CardTitle>Work Authorization, Compensation &amp; Filtering Guardrails</CardTitle>
+              <CardTitle>Job Preferences &amp; Eligibility Rules</CardTitle>
               <CardDescription>
-                Used to hard-filter job discoveries and fill standard application questions.
+                Jobs outside your work mode, location, salary floor, or target roles are hidden
+                automatically.
               </CardDescription>
             </CardHeader>
             <CardContent className="space-y-4">

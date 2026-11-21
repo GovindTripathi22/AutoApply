@@ -33,6 +33,43 @@ export type BrowserScrapeFn = (params: {
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
+function resolveBrowserExecutablePath(defaultPath: string | undefined): string | undefined {
+  if (defaultPath && fs.existsSync(defaultPath)) {
+    return defaultPath;
+  }
+  const candidates = [
+    '/ms-playwright/chrome-headless-shell-linux64/chrome-headless-shell',
+    '/usr/bin/chromium',
+    '/usr/bin/chromium-browser',
+    '/usr/bin/google-chrome',
+    '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+  ];
+  for (const candidate of candidates) {
+    if (fs.existsSync(candidate)) {
+      return candidate;
+    }
+  }
+  if (fs.existsSync('/ms-playwright')) {
+    try {
+      const entries = fs.readdirSync('/ms-playwright');
+      for (const entry of entries) {
+        const shellPath = path.join(
+          '/ms-playwright',
+          entry,
+          'chrome-headless-shell-linux64',
+          'chrome-headless-shell'
+        );
+        if (fs.existsSync(shellPath)) return shellPath;
+        const fullPath = path.join('/ms-playwright', entry, 'chrome-linux64', 'chrome');
+        if (fs.existsSync(fullPath)) return fullPath;
+      }
+    } catch {
+      // Ignore directory scan errors
+    }
+  }
+  return undefined;
+}
+
 export async function runPlaywrightSearchWithHumanScroll(params: {
   profileDir: string;
   searchUrl: string;
@@ -42,9 +79,11 @@ export async function runPlaywrightSearchWithHumanScroll(params: {
   const { chromium } = await import('playwright');
   const resolvedProfile = path.resolve(params.profileDir || './data/playwright-profile');
   fs.mkdirSync(resolvedProfile, { recursive: true });
+  const executablePath = resolveBrowserExecutablePath(chromium.executablePath());
 
   const context = await chromium.launchPersistentContext(resolvedProfile, {
     headless: true,
+    ...(executablePath ? { executablePath } : {}),
     viewport: { width: 1366, height: 840 },
     userAgent:
       'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
@@ -68,21 +107,82 @@ export async function runPlaywrightSearchWithHumanScroll(params: {
 
     const items = await page.evaluate((selector) => {
       const nodes = Array.from(document.querySelectorAll(selector)).slice(0, 25);
+      const titleSelectors = [
+        '.base-search-card__title',
+        '.job-card-list__title',
+        'h3',
+        '.title',
+        'a.title',
+      ];
+      const companySelectors = [
+        '.base-search-card__subtitle',
+        '.job-card-container__primary-description',
+        '.artdeco-entity-lockup__subtitle',
+        '.company_name',
+        '.comp-name',
+        'h4',
+      ];
+      const locSelectors = [
+        '.job-search-card__location',
+        '.job-card-container__metadata-item',
+        '.locWdth',
+        '.location',
+      ];
+
       return nodes
         .map((node) => {
           const linkEl =
-            node.querySelector('a[href]') || (node.tagName === 'A' ? node : null);
+            node.querySelector('a.base-card__full-link[href], a.job-card-container__link[href], a[href]') ||
+            (node.tagName === 'A' ? node : null);
           const href = (linkEl as HTMLAnchorElement | null)?.href || '';
-          const lines = (node.textContent || '')
+
+          const rawLines = (node.textContent || '')
             .split('\n')
             .map((l) => l.trim())
             .filter(Boolean);
+          const dedupedLines: string[] = [];
+          for (const line of rawLines) {
+            if (dedupedLines[dedupedLines.length - 1] !== line) {
+              dedupedLines.push(line);
+            }
+          }
+
+          let title = '';
+          for (const sel of titleSelectors) {
+            const text = node.querySelector(sel)?.textContent?.replace(/\s+/g, ' ').trim();
+            if (text) {
+              title = text;
+              break;
+            }
+          }
+          if (!title) title = dedupedLines[0] || '';
+
+          let company = '';
+          for (const sel of companySelectors) {
+            const text = node.querySelector(sel)?.textContent?.replace(/\s+/g, ' ').trim();
+            if (text) {
+              company = text;
+              break;
+            }
+          }
+          if (!company) company = dedupedLines.find((l) => l !== title) || '';
+
+          let location = '';
+          for (const sel of locSelectors) {
+            const text = node.querySelector(sel)?.textContent?.replace(/\s+/g, ' ').trim();
+            if (text) {
+              location = text;
+              break;
+            }
+          }
+          if (!location) location = dedupedLines.find((l) => l !== title && l !== company) || '';
+
           return {
-            title: lines[0] || '',
-            company: lines[1] || '',
-            location: lines[2] || '',
+            title,
+            company,
+            location,
             url: href,
-            snippet: lines.slice(0, 8).join(' · '),
+            snippet: dedupedLines.slice(0, 8).join(' · '),
           };
         })
         .filter((item) => item.title && item.url);

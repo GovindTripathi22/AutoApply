@@ -26,20 +26,22 @@ interface OnboardingWizardProps {
   open: boolean;
   settings: AppSettings;
   onUpdateSettings: (patch: Partial<AppSettings>) => Promise<void>;
+  onOpenResumeImport?: () => void;
   onClose: () => void;
 }
 
 const STEPS = [
-  { id: 0, title: 'Local-First Architecture' },
-  { id: 1, title: 'LLM Provider' },
-  { id: 2, title: 'Profile & Projects' },
-  { id: 3, title: 'Tray & Guardrails' },
+  { id: 0, title: 'Private Workspace' },
+  { id: 1, title: 'Free AI Setup' },
+  { id: 2, title: 'Your Profile & Jobs' },
+  { id: 3, title: 'Safety Guardrails' },
 ];
 
 export function OnboardingWizard({
   open,
   settings,
   onUpdateSettings,
+  onOpenResumeImport,
   onClose,
 }: OnboardingWizardProps) {
   const [step, setStep] = useState<number>(settings.onboardingStep || 0);
@@ -157,20 +159,20 @@ export function OnboardingWizard({
               <div className="flex items-start gap-3">
                 <ShieldCheck className="h-5 w-5 text-[var(--accent)] shrink-0 mt-0.5" />
                 <div>
-                  <h3 className="text-base font-semibold">100% Free &amp; Local-First Workspace</h3>
+                  <h3 className="text-base font-semibold">100% Free &amp; Stored on Your Device</h3>
                   <p className="text-sm text-[var(--muted-foreground)] mt-1 leading-relaxed">
-                    AutoApply stores your profile, job matches, tailored resumes, and audit logs
-                    locally in SQLite with Drizzle migrations. Secrets are encrypted using Electron
-                    safeStorage on desktop.
+                    AutoApply saves your profile, job matches, tailored resumes, and application
+                    history privately on your computer. Nothing is ever uploaded or shared without
+                    your action.
                   </p>
                 </div>
               </div>
               <div className="border border-[var(--border)] rounded-md p-4 bg-[var(--background)] space-y-2 text-sm">
-                <div className="font-medium">Core Phase 0 Guarantees</div>
+                <div className="font-medium">How AutoApply Protects You</div>
                 <ul className="space-y-1.5 text-[var(--muted-foreground)] text-xs">
-                  <li>Zero-fabrication policy: generated content must trace to Profile &amp; Projects.</li>
-                  <li>Every external action (apply, email, LLM call) passes a rate limiter and audit log.</li>
-                  <li>Default local inference via Ollama, with pluggable Gemini &amp; Groq free tiers.</li>
+                  <li>Never invents fake skills, companies, degrees, or dates.</li>
+                  <li>Filters out scam posts, unpaid fees, and roles you are not eligible for.</li>
+                  <li>Asks for your approval by default before sending any application.</li>
                 </ul>
               </div>
             </div>
@@ -267,30 +269,46 @@ export function OnboardingWizard({
               <div className="flex items-start gap-3">
                 <UserCheck className="h-5 w-5 text-[var(--accent)] shrink-0 mt-0.5" />
                 <div>
-                  <h3 className="text-base font-semibold">Profile &amp; Projects Grounding (Skeleton)</h3>
+                  <h3 className="text-base font-semibold">Add Your Profile &amp; Preferences</h3>
                   <p className="text-sm text-[var(--muted-foreground)] mt-1 leading-relaxed">
-                    In Phase 2, you will import your baseline resume and verifiable project bullets
-                    into the Profile and Projects tabs. Every tailored resume and cover letter will
-                    cite those exact SQLite records—never inventing employers, degrees, or dates.
+                    Next, add your resume, target roles, location, and salary floor in My Profile.
+                    AutoApply uses your exact profile and projects to find genuine eligible jobs and
+                    tailor your applications.
                   </p>
                 </div>
               </div>
               <div className="grid grid-cols-2 gap-3 text-xs">
                 <div className="border border-[var(--border)] rounded-md p-3.5 bg-[var(--background)]">
-                  <div className="font-semibold text-[var(--foreground)]">Profile Schema Ready</div>
+                  <div className="font-semibold text-[var(--foreground)]">My Profile</div>
                   <div className="text-[var(--muted-foreground)] mt-1">
-                    Tables: <span className="font-mono">user_profile</span>, verified skills,
-                    employment history, and education records.
+                    Import your resume and set target roles, work mode, and salary expectations.
                   </div>
                 </div>
                 <div className="border border-[var(--border)] rounded-md p-3.5 bg-[var(--background)]">
-                  <div className="font-semibold text-[var(--foreground)]">Projects Schema Ready</div>
+                  <div className="font-semibold text-[var(--foreground)]">My Projects</div>
                   <div className="text-[var(--muted-foreground)] mt-1">
-                    Tables: <span className="font-mono">projects</span>, measurable highlights, and
-                    traceable repository links.
+                    Add GitHub repos or projects so AutoApply highlights your best work per role.
                   </div>
                 </div>
               </div>
+              {onOpenResumeImport && (
+                <div>
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    onClick={() => {
+                      void onUpdateSettings({ onboardingCompleted: true, onboardingStep: 2 }).then(
+                        () => {
+                          onClose();
+                          onOpenResumeImport();
+                        }
+                      );
+                    }}
+                  >
+                    Upload Resume Now (Auto-Detect Profile)
+                  </Button>
+                </div>
+              )}
             </div>
           )}
 

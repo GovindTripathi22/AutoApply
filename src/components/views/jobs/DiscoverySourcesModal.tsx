@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
   Building2,
   Globe,
@@ -24,8 +24,11 @@ import { Select } from '@/components/ui/select';
 import { Switch } from '@/components/ui/switch';
 import { Textarea } from '@/components/ui/textarea';
 
+export type DiscoveryModalTab = 'connectors' | 'companies' | 'watchers' | 'alerts';
+
 interface DiscoverySourcesModalProps {
   open: boolean;
+  initialTab?: DiscoveryModalTab;
   connectors: ConnectorStatusRecord[];
   companies: CompanyWatchTarget[];
   watchers: CareerWatcherTarget[];
@@ -34,10 +37,9 @@ interface DiscoverySourcesModalProps {
   onNotice: (msg: string) => void;
 }
 
-type ModalTab = 'connectors' | 'companies' | 'watchers' | 'alerts';
-
 export function DiscoverySourcesModal({
   open,
+  initialTab = 'connectors',
   connectors,
   companies,
   watchers,
@@ -45,8 +47,14 @@ export function DiscoverySourcesModal({
   onRefreshAll,
   onNotice,
 }: DiscoverySourcesModalProps) {
-  const [tab, setTab] = useState<ModalTab>('connectors');
+  const [tab, setTab] = useState<DiscoveryModalTab>(initialTab);
   const [busyId, setBusyId] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (open) {
+      setTab(initialTab);
+    }
+  }, [open, initialTab]);
 
   // Company ATS Manager state
   const [discoverQuery, setDiscoverQuery] = useState('');

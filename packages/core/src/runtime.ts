@@ -1,7 +1,7 @@
 import path from 'path';
 import type { BrowserScrapeFn } from '@autoapply/connectors';
 import type { InboxNotificationAlert, PlatformInfo } from '@autoapply/shared';
-import { ApplyEngineService, type EmailSendFn } from './apply';
+import { ApplyEngineService, PlatformAuthService, type EmailSendFn } from './apply';
 import { AutopilotService } from './autopilot';
 import { BackupService } from './backup';
 import { createDatabase, type DatabaseContext } from './db/client';
@@ -10,8 +10,10 @@ import { DiscoveryScheduler } from './discovery/scheduler';
 import { DocumentGeneratorService, type HtmlToPdfRenderFn } from './documents';
 import { EmbeddingService } from './embeddings';
 import { InboxTrackerService } from './inbox';
+import { LocalSlmService } from './llm';
 import { StructuredLogger } from './logger';
 import { MatchingEngineService } from './matching/matchingService';
+import { FounderOutreachService } from './outreach';
 import { AuditAndRateLimiter } from './rateLimiter';
 import { LocalAesSecretEncryptor, SettingsStore, type SecretEncryptor } from './settings';
 import { ProfileVaultService } from './vault/profileService';
@@ -30,9 +32,12 @@ export interface CoreRuntime {
   scheduler: DiscoveryScheduler;
   documentGenerator: DocumentGeneratorService;
   applyEngine: ApplyEngineService;
+  platformAuth: PlatformAuthService;
+  founderOutreach: FounderOutreachService;
   inboxTracker: InboxTrackerService;
   autopilot: AutopilotService;
   backup: BackupService;
+  slm: LocalSlmService;
   getPlatformInfo: () => PlatformInfo;
   onTrayBackgroundChange?: (enabled: boolean) => void;
   onLaunchAtLoginChange?: (enabled: boolean) => void;
@@ -128,6 +133,26 @@ export function createCoreRuntime(options: {
     logger,
   });
 
+  const platformAuth = new PlatformAuthService({
+    db: dbCtx.db,
+    settingsStore,
+    discoveryService,
+    rateLimiter,
+    logger,
+  });
+
+  const founderOutreach = new FounderOutreachService({
+    db: dbCtx.db,
+    settingsStore,
+    profileVault,
+    projectVault,
+    discoveryService,
+    matchingEngine,
+    rateLimiter,
+    logger,
+    sendEmailFn: options.sendEmailFn,
+  });
+
   const inboxTracker = new InboxTrackerService({
     db: dbCtx.db,
     settingsStore,
@@ -161,6 +186,14 @@ export function createCoreRuntime(options: {
     logger,
   });
 
+  const slm = new LocalSlmService({
+    settingsStore,
+    profileVault,
+    projectVault,
+    logger,
+    fetchFn: options.fetchFn,
+  });
+
   profileVault.ensureDefaultAnswerTemplates();
   autopilot.recoverOnStartupOrWake();
 
@@ -183,9 +216,12 @@ export function createCoreRuntime(options: {
     scheduler,
     documentGenerator,
     applyEngine,
+    platformAuth,
+    founderOutreach,
     inboxTracker,
     autopilot,
     backup,
+    slm,
     getPlatformInfo: options.getPlatformInfo,
     onTrayBackgroundChange: options.onTrayBackgroundChange,
     onLaunchAtLoginChange: options.onLaunchAtLoginChange,

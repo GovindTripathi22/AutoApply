@@ -35,9 +35,9 @@ interface ReviewQueueViewProps {
 type RightTab = 'resume' | 'cover_letter' | 'ats' | 'edit';
 
 const REVIEW_KIND_LABEL: Record<ReviewQueuePackageItem['reviewKind'], string> = {
-  borderline_match: 'Borderline Match',
-  document_review: 'Document / ATS Review',
-  apply_approval: 'Pre-Submit Review',
+  borderline_match: 'Close Match to Check',
+  document_review: 'Resume Check',
+  apply_approval: 'Ready to Send',
 };
 
 export function ReviewQueueView({
@@ -267,12 +267,10 @@ export function ReviewQueueView({
     <div className="space-y-5">
       <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4">
         <div className="min-w-0">
-          <h1 className="text-2xl font-bold tracking-tight">Review Queue ({packages.length})</h1>
+          <h1 className="text-2xl font-bold tracking-tight">Review &amp; Approve ({packages.length})</h1>
           <p className="text-sm text-[var(--muted-foreground)] mt-1">
-            Side-by-side JD vs. tailored resume &amp; cover letter review for borderline matches (
-            {settings.matchBorderlineThreshold}–
-            {Math.max(settings.matchBorderlineThreshold, settings.matchEligibilityThreshold - 1)}),
-            ATS floor checks, and pre-submit approvals.
+            Compare the job post side-by-side with your tailored resume and cover letter before
+            approving an application.
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2 shrink-0">
@@ -290,7 +288,7 @@ export function ReviewQueueView({
             <span>S Skip</span>
           </div>
           <Button variant="outline" size="sm" onClick={onNavigateToJobs} className="whitespace-nowrap">
-            Open Jobs Feed
+            Browse Eligible Jobs
           </Button>
         </div>
       </div>
@@ -310,14 +308,13 @@ export function ReviewQueueView({
         <Card>
           <CardContent className="py-12 px-6 text-center space-y-2">
             <CheckCircle2 className="h-7 w-7 text-emerald-500 mx-auto" />
-            <div className="text-sm font-semibold">Review Queue is clear</div>
+            <div className="text-sm font-semibold">Nothing waiting for your review</div>
             <p className="text-xs text-[var(--muted-foreground)] max-w-md mx-auto">
-              No borderline jobs, low-ATS documents, or review-first applications need your sign-off
-              right now.
+              All borderline matches, resumes, and pending applications have been handled.
             </p>
             <div className="pt-2">
               <Button variant="outline" size="sm" onClick={onNavigateToJobs}>
-                Browse Jobs Discovery
+                Browse Eligible Jobs
               </Button>
             </div>
           </CardContent>
@@ -389,7 +386,7 @@ export function ReviewQueueView({
                       size="sm"
                       onClick={() => setDrawerJobId(activePackage.jobId)}
                     >
-                      Why Match?
+                      Why this fits
                     </Button>
                     <Button
                       variant="ghost"
@@ -679,7 +676,7 @@ export function ReviewQueueView({
                       size="sm"
                       onClick={() => onTailorJob(activePackage.jobId)}
                     >
-                      Open in Studio
+                      Edit in Tailor &amp; Apply
                     </Button>
                   )}
                 </div>
@@ -695,9 +692,9 @@ export function ReviewQueueView({
         onClose={() => setDrawerJobId(null)}
         onRescore={handleRescore}
         onChangeStatus={handleChangeStatus}
-        onTailorJob={
+        onCustomApply={
           onTailorJob
-            ? (jobId) => {
+            ? (jobId: number) => {
                 setDrawerJobId(null);
                 onTailorJob(jobId);
               }

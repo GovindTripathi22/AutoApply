@@ -335,4 +335,135 @@ describe('Phase 2 & 3 Discovery + Matching Engine', () => {
 
     runtime.dbCtx.close();
   });
+
+  it('rejects non-genuine postings, expired listings, and unrelated non-target job families', async () => {
+    const dir = makeTempDir();
+    dirsToClean.push(dir);
+
+    const runtime = createCoreRuntime({
+      dbPath: path.join(dir, 'test.db'),
+      logPath: path.join(dir, 'app.log'),
+      vaultKeyPath: path.join(dir, '.vault.key'),
+      getPlatformInfo: () => ({
+        runtime: 'web',
+        platform: 'linux',
+        traySupported: false,
+        safeStorageAvailable: false,
+      }),
+    });
+
+    const profile = runtime.profileVault.saveProfile({
+      fullName: 'Ada Lovelace',
+      email: 'ada@example.com',
+      headline: 'Senior Full-Stack Engineer',
+      preferences: {
+        remotePreference: 'remote',
+        targetRoles: ['Senior TypeScript Engineer', 'Full-Stack Engineer'],
+        preferredLocations: ['Remote'],
+        relocation: false,
+        salaryFloor: 100000,
+        currency: 'USD',
+      },
+    });
+    await runtime.profileVault.upsertSkill({ name: 'TypeScript', category: 'Language', years: 5 });
+
+    const scamFee = evaluateHardFilters({
+      job: {
+        title: 'Senior TypeScript Engineer',
+        company: 'QuickHire',
+        location: 'Remote',
+        remoteFlag: true,
+        remoteType: 'remote',
+        description: 'Pay a small registration fee and contact us on WhatsApp only to get started.',
+        salaryMin: 120000,
+        salaryMax: 150000,
+        salaryCurrency: 'USD',
+        applyUrl: 'https://quickhire.example/apply',
+      },
+      profile,
+      skills: [],
+    });
+    expect(scamFee.passed).toBe(false);
+    expect(scamFee.reasons.some((r) => /fee|whatsapp/i.test(r))).toBe(true);
+
+    const unknownCompany = evaluateHardFilters({
+      job: {
+        title: 'Full-Stack Engineer',
+        company: 'Confidential',
+        location: 'Remote',
+        remoteFlag: true,
+        remoteType: 'remote',
+        description: 'Build scalable TypeScript web applications.',
+        salaryMin: null,
+        salaryMax: null,
+        salaryCurrency: 'USD',
+        applyUrl: 'not-a-valid-url',
+      },
+      profile,
+      skills: [],
+    });
+    expect(unknownCompany.passed).toBe(false);
+    expect(unknownCompany.reasons.some((r) => /company/i.test(r))).toBe(true);
+    expect(unknownCompany.reasons.some((r) => /link|email/i.test(r))).toBe(true);
+
+    const expiredRole = evaluateHardFilters({
+      job: {
+        title: 'Senior TypeScript Engineer',
+        company: 'Vercel',
+        location: 'Remote',
+        remoteFlag: true,
+        remoteType: 'remote',
+        description: 'Build Next.js and TypeScript tooling for developers.',
+        salaryMin: 150000,
+        salaryMax: 190000,
+        salaryCurrency: 'USD',
+        applyUrl: 'https://vercel.com/careers/123',
+        postedAt: new Date(Date.now() - 90 * 24 * 60 * 60 * 1000).toISOString(),
+      },
+      profile,
+      skills: [],
+    });
+    expect(expiredRole.passed).toBe(false);
+    expect(expiredRole.reasons.some((r) => /expired/i.test(r))).toBe(true);
+
+    const unrelatedSales = evaluateHardFilters({
+      job: {
+        title: 'Enterprise Account Executive',
+        company: 'Linear',
+        location: 'Remote',
+        remoteFlag: true,
+        remoteType: 'remote',
+        description: 'Own enterprise B2B SaaS quota and close annual contracts.',
+        salaryMin: 140000,
+        salaryMax: 200000,
+        salaryCurrency: 'USD',
+        applyUrl: 'https://linear.app/careers/ae',
+      },
+      profile,
+      skills: [],
+    });
+    expect(unrelatedSales.passed).toBe(false);
+    expect(unrelatedSales.reasons.some((r) => /target roles/i.test(r))).toBe(true);
+
+    const genuineMatch = evaluateHardFilters({
+      job: {
+        title: 'Senior Full-Stack Engineer',
+        company: 'Linear',
+        location: 'Remote',
+        remoteFlag: true,
+        remoteType: 'remote',
+        description: 'Build high-craft collaborative software with TypeScript and React.',
+        salaryMin: 160000,
+        salaryMax: 210000,
+        salaryCurrency: 'USD',
+        applyUrl: 'https://linear.app/careers/fullstack',
+        postedAt: new Date().toISOString(),
+      },
+      profile,
+      skills: [],
+    });
+    expect(genuineMatch.passed).toBe(true);
+
+    runtime.dbCtx.close();
+  });
 });

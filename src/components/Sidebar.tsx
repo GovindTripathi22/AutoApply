@@ -6,6 +6,7 @@ import {
   Inbox,
   LayoutDashboard,
   ScrollText,
+  Send,
   Settings,
   User,
   X,
@@ -20,22 +21,24 @@ export interface NavItem {
 }
 
 export const NAV_ITEMS: NavItem[] = [
-  { id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard },
+  { id: 'dashboard', label: 'Home', icon: LayoutDashboard },
   { id: 'jobs', label: 'Jobs', icon: Briefcase },
-  { id: 'applications', label: 'Applications', icon: FileText },
+  { id: 'outreach', label: 'Founder Outreach', icon: Send },
   { id: 'review-queue', label: 'Review Queue', icon: CheckSquare },
-  { id: 'profile', label: 'Profile', icon: User },
-  { id: 'projects', label: 'Projects', icon: FolderGit2 },
-  { id: 'inbox', label: 'Inbox', icon: Inbox },
+  { id: 'applications', label: 'Tailor & Apply', icon: FileText },
+  { id: 'inbox', label: 'Tracker & Inbox', icon: Inbox },
+  { id: 'profile', label: 'My Profile', icon: User },
+  { id: 'projects', label: 'My Projects', icon: FolderGit2 },
   { id: 'settings', label: 'Settings', icon: Settings },
-  { id: 'logs', label: 'Logs', icon: ScrollText },
+  { id: 'logs', label: 'Activity Log', icon: ScrollText },
 ];
 
 interface SidebarProps {
   activeSection: NavSection;
   onSelect: (section: NavSection) => void;
   activeProvider: string;
-  trayEnabled: boolean;
+  eligibleJobsCount?: number;
+  reviewQueueCount?: number;
   mobileOpen: boolean;
   onCloseMobile: () => void;
 }
@@ -44,7 +47,8 @@ export function Sidebar({
   activeSection,
   onSelect,
   activeProvider,
-  trayEnabled,
+  eligibleJobsCount = 0,
+  reviewQueueCount = 0,
   mobileOpen,
   onCloseMobile,
 }: SidebarProps) {
@@ -65,10 +69,16 @@ export function Sidebar({
           </button>
         </div>
 
-        <nav aria-label="Primary navigation" className="p-3 space-y-0.5">
+        <nav aria-label="Primary navigation" className="p-3 space-y-1">
           {NAV_ITEMS.map((item) => {
             const Icon = item.icon;
             const isActive = activeSection === item.id;
+            const badgeCount =
+              item.id === 'jobs'
+                ? eligibleJobsCount
+                : item.id === 'review-queue'
+                  ? reviewQueueCount
+                  : 0;
             return (
               <button
                 key={item.id}
@@ -79,19 +89,26 @@ export function Sidebar({
                 }}
                 aria-current={isActive ? 'page' : undefined}
                 className={cn(
-                  'w-full flex items-center gap-3 px-3 py-2 rounded-md text-sm font-medium transition-colors whitespace-nowrap text-left cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--ring)]',
+                  'w-full flex items-center justify-between gap-2 px-3 py-2.5 rounded-md text-sm font-medium transition-colors whitespace-nowrap text-left cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--ring)]',
                   isActive
                     ? 'bg-[var(--secondary)] text-[var(--foreground)] font-semibold'
                     : 'text-[var(--muted-foreground)] hover:bg-[var(--secondary)]/60 hover:text-[var(--foreground)]'
                 )}
               >
-                <Icon
-                  className={cn(
-                    'h-4 w-4 shrink-0',
-                    isActive ? 'text-[var(--accent)]' : 'text-[var(--muted-foreground)]'
-                  )}
-                />
-                <span className="truncate">{item.label}</span>
+                <span className="flex items-center gap-3 min-w-0">
+                  <Icon
+                    className={cn(
+                      'h-4 w-4 shrink-0',
+                      isActive ? 'text-[var(--accent)]' : 'text-[var(--muted-foreground)]'
+                    )}
+                  />
+                  <span className="truncate">{item.label}</span>
+                </span>
+                {badgeCount > 0 && (
+                  <span className="text-xs font-mono tabular-nums text-[var(--muted-foreground)] shrink-0">
+                    {badgeCount}
+                  </span>
+                )}
               </button>
             );
           })}
@@ -100,16 +117,13 @@ export function Sidebar({
 
       <div className="p-4 border-t border-[var(--border)] text-xs text-[var(--muted-foreground)] space-y-1">
         <div className="flex items-center justify-between">
-          <span>Active LLM</span>
-          <span className="font-mono font-medium text-[var(--foreground)] capitalize">
+          <span>AI Engine</span>
+          <span className="font-medium text-[var(--foreground)] capitalize">
             {activeProvider}
           </span>
         </div>
-        <div className="flex items-center justify-between">
-          <span>Background Tray</span>
-          <span className="font-mono text-[var(--foreground)]">
-            {trayEnabled ? 'Enabled' : 'Disabled'}
-          </span>
+        <div className="text-[11px] text-[var(--muted-foreground)]">
+          Saved locally on your device
         </div>
       </div>
     </div>

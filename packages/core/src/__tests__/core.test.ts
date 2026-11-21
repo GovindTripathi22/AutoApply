@@ -226,7 +226,7 @@ describe('Phase 0 Core Services', () => {
     });
 
     const stats = await dispatchIpc(runtime, 'db:stats');
-    expect(stats.schemaVersion).toBe('0006_phase7_autopilot');
+    expect(stats.schemaVersion).toBe('0007_outreach_and_platforms');
 
     await expect(
       dispatchIpc(runtime, 'settings:update', { ollamaBaseUrl: 'not-a-url' })

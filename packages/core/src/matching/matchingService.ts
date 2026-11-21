@@ -22,7 +22,7 @@ import type { SettingsStore } from '../settings';
 import type { ProfileVaultService } from '../vault/profileService';
 import type { ProjectVaultService } from '../vault/projectService';
 import {
-  estimateCandidateYears,
+  detectCandidateLevel,
   evaluateHardFilters,
   extractYearsRangeFromText,
 } from '../discovery/hardFilter';
@@ -380,19 +380,34 @@ export class MatchingEngineService {
     profile: CandidateProfile,
     skills: SkillRecord[]
   ): number {
-    const candidateYears = estimateCandidateYears(profile, skills);
+    const level = detectCandidateLevel(profile, skills);
+    const candidateYears = level.candidateYears;
+
     if (reqs.minYearsExperience === null && reqs.maxYearsExperience === null) {
+      if (level.isFresherOrEntry) {
+        if (reqs.seniority === 'intern' || reqs.seniority === 'junior') return 100;
+        if (
+          reqs.seniority === 'senior' ||
+          reqs.seniority === 'staff' ||
+          reqs.seniority === 'lead'
+        ) {
+          return 15;
+        }
+        return 92;
+      }
       if (reqs.seniority === 'intern' && candidateYears > 3) return 55;
       if (reqs.seniority === 'staff' && candidateYears < 5) return 50;
-      if (reqs.seniority === 'senior' && candidateYears < 3) return 60;
+      if (reqs.seniority === 'senior' && candidateYears < 3) return 45;
       return 85;
     }
+
     const min = reqs.minYearsExperience ?? 0;
     const max = reqs.maxYearsExperience ?? min + 5;
+    if (level.isFresherOrEntry && min <= 1) return 100;
     if (candidateYears >= min && candidateYears <= max + 2) return 100;
     if (candidateYears < min) {
       const gap = min - candidateYears;
-      return Math.max(20, Math.round(100 - gap * 18));
+      return Math.max(15, Math.round(100 - gap * 22));
     }
     return 82;
   }
@@ -408,10 +423,15 @@ export class MatchingEngineService {
       const targetTokens = tokenize(target);
       const tokenOverlap = jaccardOverlap(titleTokens, targetTokens);
       const dice = diceSimilarity(title, target);
-      const combined = Math.max(tokenOverlap, dice);
+      const substringHit =
+        title.toLowerCase().includes(target.toLowerCase()) ||
+        target.toLowerCase().includes(title.toLowerCase())
+          ? 0.85
+          : 0;
+      const combined = Math.max(tokenOverlap, dice, substringHit);
       if (combined > best) best = combined;
     }
-    return Math.min(100, Math.round(40 + best * 60));
+    return Math.min(100, Math.round(45 + best * 55));
   }
 
   private selectTopProjects(params: {
@@ -661,18 +681,38 @@ export class MatchingEngineService {
       }
     }
 
+    const experienceFit = this.computeExperienceFit(reqs, profile, skills);
+    const locationRemoteFit = this.computeLocationRemoteFit(job, profile);
+    const titleSimilarity = this.computeTitleSimilarity(job.title, profile);
+
+    const hasCandidateContext =
+      skills.length > 0 ||
+      projects.length > 0 ||
+      profile.experience.length > 0 ||
+      profile.preferences.targetRoles.length > 0 ||
+      Boolean(profile.headline.trim());
+
     const mustHaveCoverage =
       evalSkills.length === 0
-        ? 78
-        : Math.round((matchedSkills.length / evalSkills.length) * 100);
+        ? !hasCandidateContext
+          ? 25
+          : titleSimilarity >= 70
+            ? 75
+            : 45
+        : Math.min(
+            100,
+            Math.round((matchedSkills.length / Math.min(evalSkills.length, 6)) * 100)
+          );
 
     // Profile + project embedding similarity against JD
     const profileCorpus = [
       profile.headline,
       profile.summary,
+      profile.preferences.targetRoles.join(' '),
       skills.map((s) => `${s.name} (${s.years}y)`).join(' '),
       projects.map((p) => `${p.title} ${p.oneLineSummary} ${p.techStackTags.join(' ')}`).join(' '),
       profile.experience.map((e) => `${e.title} ${e.bullets.join(' ')}`).join(' '),
+      profile.education.map((ed) => `${ed.degree} ${ed.field} ${ed.school}`).join(' '),
     ]
       .filter(Boolean)
       .join(' | ');
@@ -684,12 +724,9 @@ export class MatchingEngineService {
           computeLocalDeterministicEmbedding(profileCorpus, 128)
         )
       : 0.25;
-    // Calibrate sparse cosine values into intuitive 0-100 scale
-    const embeddingSimilarity = Math.min(100, Math.max(0, Math.round(rawEmbSim * 165)));
-
-    const experienceFit = this.computeExperienceFit(reqs, profile, skills);
-    const locationRemoteFit = this.computeLocationRemoteFit(job, profile);
-    const titleSimilarity = this.computeTitleSimilarity(job.title, profile);
+    // Calibrate sparse cosine values into intuitive 0-100 scale when real skill/title alignment exists
+    const alignmentBonus = matchedSkills.length > 0 || titleSimilarity >= 72 ? Math.min(18, matchedSkills.length * 4) : 0;
+    const embeddingSimilarity = Math.min(100, Math.max(0, Math.round(rawEmbSim * 185 + alignmentBonus)));
 
     const breakdown: MatchScoreBreakdown = {
       embeddingSimilarity,
@@ -700,10 +737,10 @@ export class MatchingEngineService {
     };
 
     const weightedScore = Math.round(
-      breakdown.embeddingSimilarity * 0.3 +
-        breakdown.mustHaveCoverage * 0.3 +
-        breakdown.experienceFit * 0.15 +
-        breakdown.locationRemoteFit * 0.15 +
+      breakdown.embeddingSimilarity * 0.28 +
+        breakdown.mustHaveCoverage * 0.32 +
+        breakdown.experienceFit * 0.16 +
+        breakdown.locationRemoteFit * 0.14 +
         breakdown.titleSimilarity * 0.1
     );
 
@@ -718,6 +755,10 @@ export class MatchingEngineService {
         salaryMin: job.salaryMin,
         salaryMax: job.salaryMax,
         salaryCurrency: job.salaryCurrency,
+        applyUrl: job.applyUrl || job.canonicalUrl || job.url,
+        applyEmail: job.applyEmail ?? '',
+        postedAt: job.postedAt || undefined,
+        source: job.source,
       },
       profile,
       skills,
@@ -738,8 +779,12 @@ export class MatchingEngineService {
             candidates: initialProjects,
           });
 
+    const hasDisqualifyingRedFlag = reqs.redFlags.some((rf) =>
+      /clearance|citizenship|no visa sponsorship|unpaid|commission/i.test(rf)
+    );
+
     let eligibilityDecision: EligibilityDecision = 'skipped';
-    if (!hardFilter.passed) {
+    if (!hardFilter.passed || hasDisqualifyingRedFlag) {
       eligibilityDecision = 'skipped';
     } else if (weightedScore >= settings.matchEligibilityThreshold) {
       eligibilityDecision = 'eligible';

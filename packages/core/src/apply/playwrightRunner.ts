@@ -90,48 +90,24 @@ export async function extractVisibleFormFields(page: Page): Promise<DiscoveredFo
     const results: DiscoveredFormField[] = [];
     const elements = Array.from(document.querySelectorAll('input, select, textarea'));
 
-    const isVisible = (el: Element): boolean => {
-      const hasHiddenAncestor = (start: Element | null): boolean => {
-        let curr: Element | null = start;
-        while (curr) {
-          const s = window.getComputedStyle(curr);
-          if (s.display === 'none' || s.visibility === 'hidden') return true;
-          curr = curr.parentElement;
-        }
-        return false;
-      };
-
-      if ((el as HTMLInputElement).type === 'file') {
-        return !hasHiddenAncestor(el.parentElement);
-      }
-      if (hasHiddenAncestor(el)) return false;
-      const rect = el.getBoundingClientRect();
-      return rect.width > 0 || rect.height > 0;
-    };
-
-    const getLabelText = (el: Element): string => {
-      const id = el.getAttribute('id');
-      if (id) {
-        const explicit = document.querySelector(`label[for="${CSS.escape(id)}"]`);
-        if (explicit?.textContent?.trim()) return explicit.textContent.trim();
-      }
-      const wrapped = el.closest('label');
-      if (wrapped?.textContent?.trim()) return wrapped.textContent.trim();
-      const aria = el.getAttribute('aria-label');
-      if (aria?.trim()) return aria.trim();
-      const group = el.closest('[role="group"], .field, .form-group, .application-question, fieldset');
-      const legendOrLabel = group?.querySelector('label, legend, .label, h3, h4, p');
-      if (legendOrLabel?.textContent?.trim()) return legendOrLabel.textContent.trim();
-      return (
-        el.getAttribute('placeholder') ||
-        el.getAttribute('name') ||
-        el.getAttribute('id') ||
-        ''
-      ).trim();
-    };
-
     elements.forEach((el, idx) => {
-      if (!isVisible(el)) return;
+      const inputTypeCheck = (el.getAttribute('type') || '').toLowerCase();
+      let hidden = false;
+      let curr: Element | null = inputTypeCheck === 'file' ? el.parentElement : el;
+      while (curr) {
+        const s = window.getComputedStyle(curr);
+        if (s.display === 'none' || s.visibility === 'hidden') {
+          hidden = true;
+          break;
+        }
+        curr = curr.parentElement;
+      }
+      if (hidden) return;
+      if (inputTypeCheck !== 'file') {
+        const rect = el.getBoundingClientRect();
+        if (rect.width <= 0 && rect.height <= 0) return;
+      }
+
       const tag = el.tagName.toLowerCase() as 'input' | 'select' | 'textarea';
       const inputType = (el.getAttribute('type') || (tag === 'select' ? 'select' : tag)).toLowerCase();
       if (inputType === 'hidden' || inputType === 'submit' || inputType === 'button') return;
@@ -139,7 +115,29 @@ export async function extractVisibleFormFields(page: Page): Promise<DiscoveredFo
       const id = el.getAttribute('id') || '';
       const name = el.getAttribute('name') || '';
       const placeholder = el.getAttribute('placeholder') || '';
-      const label = getLabelText(el);
+
+      let label = '';
+      if (id) {
+        const explicit = document.querySelector(`label[for="${CSS.escape(id)}"]`);
+        if (explicit?.textContent?.trim()) label = explicit.textContent.trim();
+      }
+      if (!label) {
+        const wrapped = el.closest('label');
+        if (wrapped?.textContent?.trim()) label = wrapped.textContent.trim();
+      }
+      if (!label) {
+        const aria = el.getAttribute('aria-label');
+        if (aria?.trim()) label = aria.trim();
+      }
+      if (!label) {
+        const group = el.closest('[role="group"], .field, .form-group, .application-question, fieldset');
+        const legendOrLabel = group?.querySelector('label, legend, .label, h3, h4, p');
+        if (legendOrLabel?.textContent?.trim()) label = legendOrLabel.textContent.trim();
+      }
+      if (!label) {
+        label = (placeholder || name || id || '').trim();
+      }
+
       const required = el.hasAttribute('required') || el.getAttribute('aria-required') === 'true';
 
       let selector = '';

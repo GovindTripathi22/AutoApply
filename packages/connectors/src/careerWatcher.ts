@@ -95,7 +95,18 @@ export function extractPostingsFromCareerHtml(
     if (!looksLikeJobLink) return;
     let resolved = '';
     try {
-      resolved = new URL(href, pageUrl).toString();
+      const parsedUrl = new URL(href, pageUrl);
+      const baseHost = new URL(pageUrl).hostname.replace(/^www\./, '');
+      const linkHost = parsedUrl.hostname.replace(/^www\./, '');
+      const isKnownAts = /(greenhouse\.io|lever\.co|ashbyhq\.com|workable\.com|smartrecruiters\.com|recruitee\.com|bamboohr\.com|myworkdayjobs\.com)$/i.test(
+        linkHost
+      );
+      const isNonJobExternal =
+        /(substack\.com|medium\.com|youtube\.com|youtu\.be|twitter\.com|x\.com|github\.com|pragmaticengineer\.com|linkedin\.com\/company)/i.test(
+          parsedUrl.href
+        ) || (linkHost !== baseHost && !isKnownAts);
+      if (isNonJobExternal) return;
+      resolved = parsedUrl.toString();
     } catch {
       return;
     }

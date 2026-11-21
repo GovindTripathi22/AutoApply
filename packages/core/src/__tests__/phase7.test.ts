@@ -414,7 +414,7 @@ describe('Phase 7: Autopilot, Mission Control Dashboard, Review Queue & Backup Z
       schemaVersion: string;
       counts: { jobs: number };
     };
-    expect(manifestJson.schemaVersion).toBe('0006_phase7_autopilot');
+    expect(manifestJson.schemaVersion).toBe('0007_outreach_and_platforms');
     expect(manifestJson.counts.jobs).toBeGreaterThanOrEqual(3);
 
     const dbEntry = unzipped.find((e) => e.name === 'autoapply.db');
@@ -423,7 +423,7 @@ describe('Phase 7: Autopilot, Mission Control Dashboard, Review Queue & Backup Z
 
     // Verify db:stats schemaVersion & audit_logs entry
     const stats = await dispatchIpc(runtime, 'db:stats');
-    expect(stats.schemaVersion).toBe('0006_phase7_autopilot');
+    expect(stats.schemaVersion).toBe('0007_outreach_and_platforms');
 
     const auditRes = await dispatchIpc(runtime, 'audit:list', { limit: 30 });
     expect(auditRes.entries.some((e) => e.actionType === 'backup_export')).toBe(true);

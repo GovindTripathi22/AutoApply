@@ -103,7 +103,7 @@ export class BackupService {
     const settings = this.settingsStore.getSettings();
     const manifest = {
       exportedAt: now.toISOString(),
-      schemaVersion: '0006_phase7_autopilot',
+      schemaVersion: '0007_outreach_and_platforms',
       counts: {
         jobs: this.dbCtx.db.select().from(jobsTable).all().length,
         applications: this.dbCtx.db.select().from(applicationsTable).all().length,

@@ -11,6 +11,7 @@ import {
   AppSettingsSchema,
   AtsProviderTypeSchema,
   AuditLogRecordSchema,
+  AutonomousApplyStatusSchema,
   AutopilotStatusSummarySchema,
   AutopilotTaskRecordSchema,
   BackupExportResultSchema,
@@ -30,6 +31,7 @@ import {
   DocumentVersionRecordSchema,
   EmailClassificationSchema,
   EnqueueApplyInputSchema,
+  FounderOutreachRecordSchema,
   GenerateDocumentsInputSchema,
   GitHubRepoSummarySchema,
   InboxEmailRecordSchema,
@@ -47,8 +49,12 @@ import {
   LogQuerySchema,
   ManualJobInputSchema,
   NormalizedJobRecordSchema,
+  OutreachChannelSchema,
+  OutreachStatusSchema,
   ParsedResumeDraftSchema,
   PartialAppSettingsSchema,
+  PlatformConnectionKeySchema,
+  PlatformConnectionRecordSchema,
   PlatformInfoSchema,
   ProjectInputSchema,
   ProjectListQuerySchema,
@@ -61,8 +67,13 @@ import {
   SemanticSearchInputSchema,
   SemanticSearchResultSchema,
   SetSecretInputSchema,
+  SetupReadinessSchema,
   SkillInputSchema,
   SkillRecordSchema,
+  SlmDraftResultSchema,
+  SlmDraftTaskSchema,
+  SlmDraftToneSchema,
+  SlmStatusSchema,
   SubmitHumanResponseInputSchema,
   TailoredResumeContentSchema,
   TestConnectionInputSchema,
@@ -750,6 +761,198 @@ export const IPC_CONTRACT = {
   'backup:exportZip': {
     input: EmptyInputSchema,
     output: BackupExportResultSchema,
+  },
+
+  // Phase 8: Setup Readiness, Platform Login Connections & Startup Founder Outreach
+  'setup:getStatus': {
+    input: EmptyInputSchema,
+    output: SetupReadinessSchema,
+  },
+  'platforms:listConnections': {
+    input: EmptyInputSchema,
+    output: z.object({
+      connections: z.array(PlatformConnectionRecordSchema),
+    }),
+  },
+  'platforms:startLogin': {
+    input: z.object({
+      platform: PlatformConnectionKeySchema,
+    }),
+    output: z.object({
+      connection: PlatformConnectionRecordSchema,
+      launchedNativeBrowser: z.boolean(),
+      message: z.string(),
+    }),
+  },
+  'platforms:confirmConnected': {
+    input: z.object({
+      platform: PlatformConnectionKeySchema,
+      accountHint: z.string().max(120).optional(),
+    }),
+    output: PlatformConnectionRecordSchema,
+  },
+  'platforms:disconnect': {
+    input: z.object({
+      platform: PlatformConnectionKeySchema,
+    }),
+    output: PlatformConnectionRecordSchema,
+  },
+  'outreach:list': {
+    input: z
+      .object({
+        filter: z.enum(['all', 'yc', 'email_available', 'sent']).default('all'),
+        search: z.string().max(200).optional(),
+        limit: z.number().int().min(1).max(200).default(100),
+      })
+      .optional(),
+    output: z.object({
+      items: z.array(FounderOutreachRecordSchema),
+    }),
+  },
+  'outreach:discoverFounders': {
+    input: z
+      .object({
+        fetchLive: z.boolean().default(false),
+        limit: z.number().int().min(1).max(60).default(25),
+      })
+      .optional(),
+    output: z.object({
+      discoveredCount: z.number().int().nonnegative(),
+      createdCount: z.number().int().nonnegative(),
+      ycCount: z.number().int().nonnegative(),
+      items: z.array(FounderOutreachRecordSchema),
+      message: z.string(),
+    }),
+  },
+  'outreach:regenerateMessage': {
+    input: z.object({
+      outreachId: z.number().int(),
+      customNote: z.string().max(500).optional(),
+    }),
+    output: FounderOutreachRecordSchema,
+  },
+  'outreach:updateDraft': {
+    input: z.object({
+      outreachId: z.number().int(),
+      founderName: z.string().max(140).optional(),
+      founderTitle: z.string().max(140).optional(),
+      founderEmail: z.string().max(200).optional(),
+      founderLinkedinUrl: z.string().max(400).optional(),
+      linkedinConnectionNote: z.string().max(400).optional(),
+      linkedinMessage: z.string().max(4000).optional(),
+      emailSubject: z.string().max(300).optional(),
+      emailBody: z.string().max(10000).optional(),
+    }),
+    output: FounderOutreachRecordSchema,
+  },
+  'outreach:markAction': {
+    input: z.object({
+      outreachId: z.number().int(),
+      action: OutreachStatusSchema,
+      channel: OutreachChannelSchema.optional(),
+    }),
+    output: FounderOutreachRecordSchema,
+  },
+  'outreach:createCustom': {
+    input: z.object({
+      company: z.string().min(1).max(140),
+      roleTitle: z.string().min(1).max(160),
+      ycBatch: z.string().max(40).optional(),
+      location: z.string().max(120).optional(),
+      jobUrl: z.string().max(500).optional(),
+      founderName: z.string().max(140).optional(),
+      founderTitle: z.string().max(140).optional(),
+      founderEmail: z.string().max(200).optional(),
+      founderLinkedinUrl: z.string().max(400).optional(),
+      companyContext: z.string().max(2000).optional(),
+    }),
+    output: FounderOutreachRecordSchema,
+  },
+  'outreach:createForJob': {
+    input: z.object({
+      jobId: z.number().int(),
+    }),
+    output: FounderOutreachRecordSchema,
+  },
+  'outreach:sendEmail': {
+    input: z.object({
+      outreachId: z.number().int(),
+      toEmail: z.string().email().optional(),
+      subject: z.string().min(1).max(300).optional(),
+      body: z.string().min(10).max(10000).optional(),
+      accessToken: z.string().optional(),
+    }),
+    output: z.object({
+      item: FounderOutreachRecordSchema,
+      transportUsed: z.string(),
+    }),
+  },
+
+  // Phase 9: Autonomous One-by-One Auto-Apply, Custom Single Apply & Local SLM Hub
+  'apply:getAutonomousStatus': {
+    input: EmptyInputSchema,
+    output: AutonomousApplyStatusSchema,
+  },
+  'apply:startAutonomous': {
+    input: z
+      .object({
+        dryRun: z.boolean().optional(),
+        maxJobs: z.number().int().min(1).max(100).optional(),
+        pacingMs: z.number().int().min(0).max(15000).optional(),
+      })
+      .optional(),
+    output: AutonomousApplyStatusSchema,
+  },
+  'apply:stopAutonomous': {
+    input: EmptyInputSchema,
+    output: AutonomousApplyStatusSchema,
+  },
+  'apply:applySingleCustom': {
+    input: z.object({
+      jobId: z.number().int(),
+      templateId: ResumeTemplateIdSchema.default('classic-ats'),
+      customAngle: z.string().max(600).optional(),
+      customCoverLetter: z.string().max(8000).optional(),
+      dryRun: z.boolean().optional(),
+    }),
+    output: z.object({
+      queueItem: ApplyQueueItemRecordSchema,
+      documentVersionId: z.number().int(),
+      atsScore: z.number().min(0).max(100),
+      message: z.string(),
+    }),
+  },
+  'slm:getStatus': {
+    input: EmptyInputSchema,
+    output: SlmStatusSchema,
+  },
+  'slm:selectPreset': {
+    input: z.object({
+      modelId: z.string().min(2).max(120),
+    }),
+    output: SlmStatusSchema,
+  },
+  'slm:pullModel': {
+    input: z.object({
+      modelId: z.string().min(2).max(120),
+    }),
+    output: z.object({
+      ok: z.boolean(),
+      message: z.string(),
+      status: SlmStatusSchema,
+    }),
+  },
+  'slm:draftEmail': {
+    input: z.object({
+      task: SlmDraftTaskSchema,
+      company: z.string().min(1).max(160),
+      roleTitle: z.string().min(1).max(160),
+      recipientName: z.string().max(120).optional(),
+      tone: SlmDraftToneSchema.default('concise'),
+      context: z.string().max(2500).optional(),
+      customAngle: z.string().max(500).optional(),
+    }),
+    output: SlmDraftResultSchema,
   },
 } as const;
 

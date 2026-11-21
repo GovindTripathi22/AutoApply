@@ -108,23 +108,6 @@ const CLASSIFICATION_LABELS: Record<EmailClassification, string> = {
   other: 'Other',
 };
 
-function classificationBadgeClass(c: EmailClassification): string {
-  switch (c) {
-    case 'interview_invite':
-      return 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300';
-    case 'assessment':
-      return 'bg-amber-100 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300';
-    case 'offer':
-      return 'bg-blue-100 text-blue-800 dark:bg-blue-950/60 dark:text-blue-300';
-    case 'rejection':
-      return 'bg-red-100 text-red-800 dark:bg-red-950/60 dark:text-red-300';
-    case 'recruiter_reply':
-      return 'bg-indigo-100 text-indigo-800 dark:bg-indigo-950/60 dark:text-indigo-300';
-    default:
-      return 'bg-[var(--secondary)] text-[var(--muted-foreground)]';
-  }
-}
-
 function downloadTextFile(fileName: string, content: string, mime = 'text/calendar;charset=utf-8') {
   const blob = new Blob([content], { type: mime });
   const url = URL.createObjectURL(blob);
@@ -564,10 +547,10 @@ export function InboxView({ settings, onRefreshStats }: InboxViewProps) {
     <div className="space-y-6">
       <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4">
         <div>
-          <h1 className="text-2xl font-bold tracking-tight">Inbox Tracker &amp; Pipeline</h1>
+          <h1 className="text-2xl font-bold tracking-tight">Tracker &amp; Inbox</h1>
           <p className="text-sm text-[var(--muted-foreground)] mt-1">
-            Sync Gmail or IMAP every {settings.inboxPollMinutes}m, auto-classify responses, advance
-            Kanban stages, schedule interviews, and review weekly conversion metrics.
+            Follow every application from applied to offer, sync recruiter emails, and add
+            interviews to your calendar.
           </p>
         </div>
 
@@ -811,24 +794,23 @@ export function InboxView({ settings, onRefreshStats }: InboxViewProps) {
                             )}
                           </div>
 
-                          <div className="flex flex-wrap items-center gap-1.5 text-[10px]">
-                            <span className="px-1.5 py-0.5 rounded bg-[var(--secondary)] font-mono uppercase">
-                              {item.source}
-                            </span>
+                          <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-[var(--muted-foreground)]">
+                            <span className="font-mono uppercase">{item.source}</span>
                             {item.status === 'acknowledged' && (
-                              <span className="px-1.5 py-0.5 rounded bg-sky-100 text-sky-800 dark:bg-sky-950/60 dark:text-sky-300 font-medium">
-                                Acknowledged
-                              </span>
+                              <>
+                                <span aria-hidden="true">·</span>
+                                <span className="text-sky-600 dark:text-sky-400 font-medium">
+                                  Acknowledged
+                                </span>
+                              </>
                             )}
                             {item.latestClassification && (
-                              <span
-                                className={cn(
-                                  'px-1.5 py-0.5 rounded font-medium',
-                                  classificationBadgeClass(item.latestClassification)
-                                )}
-                              >
-                                {CLASSIFICATION_LABELS[item.latestClassification]}
-                              </span>
+                              <>
+                                <span aria-hidden="true">·</span>
+                                <span className="font-medium text-[var(--foreground)]">
+                                  {CLASSIFICATION_LABELS[item.latestClassification]}
+                                </span>
+                              </>
                             )}
                           </div>
 
@@ -887,21 +869,31 @@ export function InboxView({ settings, onRefreshStats }: InboxViewProps) {
                 <CardContent className="p-4 space-y-3">
                   <div className="flex flex-col sm:flex-row sm:items-start sm:justify-between gap-2">
                     <div className="min-w-0 space-y-0.5">
-                      <div className="flex flex-wrap items-center gap-2">
+                      <div className="flex flex-wrap items-center gap-2 text-xs">
                         <span
                           className={cn(
-                            'text-[11px] font-medium px-2 py-0.5 rounded',
-                            classificationBadgeClass(em.classification)
+                            'font-semibold',
+                            em.classification === 'offer'
+                              ? 'text-emerald-600 dark:text-emerald-400'
+                              : em.classification === 'interview_invite' || em.classification === 'assessment'
+                                ? 'text-[var(--accent)]'
+                                : em.classification === 'rejection'
+                                  ? 'text-red-600 dark:text-red-400'
+                                  : 'text-[var(--foreground)]'
                           )}
                         >
                           {CLASSIFICATION_LABELS[em.classification]}
                         </span>
                         {em.extractedDetails.platformNotice && (
-                          <span className="text-[11px] font-mono px-2 py-0.5 rounded bg-[var(--secondary)]">
-                            {em.extractedDetails.platformNotice}
-                          </span>
+                          <>
+                            <span className="text-[var(--muted-foreground)]" aria-hidden="true">·</span>
+                            <span className="font-mono text-[var(--muted-foreground)]">
+                              {em.extractedDetails.platformNotice}
+                            </span>
+                          </>
                         )}
-                        <span className="text-xs font-mono text-[var(--muted-foreground)]">
+                        <span className="text-[var(--muted-foreground)]" aria-hidden="true">·</span>
+                        <span className="font-mono text-[var(--muted-foreground)]">
                           via {em.provider}
                         </span>
                       </div>
