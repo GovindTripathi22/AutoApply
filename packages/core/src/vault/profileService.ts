@@ -14,6 +14,7 @@ import type { AutoApplyDb } from '../db/client';
 import { answerBankTable, skillsTable, userProfileTable } from '../db/schema';
 import type { EmbeddingService } from '../embeddings';
 import type { StructuredLogger } from '../logger';
+import { cleanEducationItem, formatCandidateDisplayName } from './resumeParser';
 
 function safeJsonParse<T>(raw: string | null | undefined, fallback: T): T {
   if (!raw) return fallback;
@@ -75,6 +76,126 @@ export class ProfileVaultService {
     this.logger = options.logger;
   }
 
+  private sanitizeProfile(profile: CandidateProfile): {
+    profile: CandidateProfile;
+    changed: boolean;
+  } {
+    let changed = false;
+    let fullName = profile.fullName;
+    let headline = profile.headline;
+    let linkedinUrl = profile.linkedinUrl;
+    let githubUrl = profile.githubUrl;
+
+    const formattedName = formatCandidateDisplayName(fullName);
+    if (formattedName && formattedName !== fullName) {
+      fullName = formattedName;
+      changed = true;
+    }
+
+    const normalizeUrl = (u: string): string =>
+      /^https?:\/\//i.test(u.trim()) ? u.trim() : `https://${u.trim()}`;
+
+    // Extract bare github/linkedin URLs accidentally stored inside headline
+    if (headline && /(?:github\.com|linkedin\.com\/in\/)/i.test(headline)) {
+      if (!githubUrl) {
+        const gh = headline.match(/(?:https?:\/\/)?(?:www\.)?github\.com\/[a-zA-Z0-9_-]+(?:\/[a-zA-Z0-9_.-]+)?/i)?.[0];
+        if (gh) {
+          githubUrl = normalizeUrl(gh);
+          changed = true;
+        }
+      }
+      if (!linkedinUrl) {
+        const li = headline.match(/(?:https?:\/\/)?(?:www\.)?linkedin\.com\/in\/[a-zA-Z0-9_%-]+/i)?.[0];
+        if (li) {
+          linkedinUrl = normalizeUrl(li);
+          changed = true;
+        }
+      }
+      headline = '';
+      changed = true;
+    }
+
+    // Normalize bare linkedinUrl / githubUrl if missing protocol
+    if (linkedinUrl && !/^https?:\/\//i.test(linkedinUrl) && /linkedin\.com/i.test(linkedinUrl)) {
+      linkedinUrl = normalizeUrl(linkedinUrl);
+      changed = true;
+    }
+    if (githubUrl && !/^https?:\/\//i.test(githubUrl) && /github\.com/i.test(githubUrl)) {
+      githubUrl = normalizeUrl(githubUrl);
+      changed = true;
+    }
+
+    // Remove URL-like / contact-like garbage from targetRoles
+    const urlLikeRe =
+      /@|https?:\/\/|(?:www\.)?(?:github|linkedin|gitlab|vercel|netlify)\.[a-z]{2,}|\b[a-z0-9-]+\.(?:com|io|dev|org|in|net)\/\S+/i;
+    const rawRoles = profile.preferences.targetRoles ?? [];
+    const cleanRoles = rawRoles.filter((r) => r.trim().length > 1 && !urlLikeRe.test(r));
+    let targetRoles = cleanRoles;
+
+    const isStudentOrFresher =
+      /\b(fresher|student|undergrad|graduating|b\.?tech|intern|entry[\s-]level)\b/i.test(
+        `${profile.summary} ${profile.education.map((e) => `${e.degree} ${e.endDate}`).join(' ')}`
+      );
+
+    if (cleanRoles.length !== rawRoles.length || (cleanRoles.length === 0 && profile.summary.trim().length > 10)) {
+      if (cleanRoles.length === 0) {
+        const inferred: string[] = [];
+        if (isStudentOrFresher) inferred.push('Software Engineer Intern');
+        inferred.push('Software Engineer');
+        if (/\b(full[-\s]?stack|react|next\.?js|node\.?js|typescript)\b/i.test(profile.summary)) {
+          inferred.push('Full-Stack Developer');
+        }
+        if (/\b(generative\s+ai|gen\s*ai|llm|rag|machine\s+learning|ai\b)\b/i.test(profile.summary)) {
+          inferred.push('AI Engineer');
+        }
+        targetRoles = inferred;
+      }
+      changed = true;
+    }
+
+    if (!headline && targetRoles.length > 0 && profile.summary.trim().length > 10) {
+      headline = targetRoles.slice(0, 2).join(' · ');
+      changed = true;
+    }
+
+    // Repair education entries (clean inline Coursework out of school, upgrade Bachelor -> B.Tech, fix graduation year)
+    const contextText = `${profile.summary} ${headline}`;
+    let education = profile.education.map((ed) => cleanEducationItem(ed, contextText));
+    if (JSON.stringify(education) !== JSON.stringify(profile.education)) {
+      changed = true;
+    }
+
+    const gradMatch = profile.summary.match(
+      /\b(?:graduating|graduation|expected|class\s+of|batch\s+of)\b[^.\n]{0,28}\b(202[5-9]|203[0-2])\b/i
+    );
+    if (gradMatch && education.length > 0) {
+      const gradYear = gradMatch[1];
+      const firstEnd = Number((education[0].endDate ?? '').match(/20\d{2}/)?.[0] ?? 0);
+      if (!firstEnd || firstEnd < Number(gradYear)) {
+        education = education.map((ed, idx) =>
+          idx === 0 ? { ...ed, endDate: gradYear } : ed
+        );
+        changed = true;
+      }
+    }
+
+    return {
+      changed,
+      profile: {
+        ...profile,
+        fullName,
+        headline,
+        linkedinUrl,
+        githubUrl,
+        education,
+        preferences: {
+          ...profile.preferences,
+          targetRoles,
+        },
+      },
+    };
+  }
+
   getProfile(): CandidateProfile {
     const row = this.db.select().from(userProfileTable).limit(1).get();
     if (!row) {
@@ -88,7 +209,7 @@ export class ProfileVaultService {
       otherLinks?: Array<{ label: string; url: string }>;
     }>(row.linksJson, {});
 
-    return {
+    const rawProfile: CandidateProfile = {
       fullName: row.fullName ?? '',
       email: row.email ?? '',
       phone: row.phone ?? '',
@@ -110,10 +231,41 @@ export class ProfileVaultService {
       },
       updatedAt: row.updatedAt,
     };
+
+    const { profile: cleanProfile, changed } = this.sanitizeProfile(rawProfile);
+    if (changed) {
+      this.db
+        .update(userProfileTable)
+        .set({
+          fullName: cleanProfile.fullName,
+          headline: cleanProfile.headline,
+          educationJson: JSON.stringify(cleanProfile.education),
+          linksJson: JSON.stringify({
+            linkedinUrl: cleanProfile.linkedinUrl,
+            githubUrl: cleanProfile.githubUrl,
+            portfolioUrl: cleanProfile.portfolioUrl,
+            otherLinks: cleanProfile.otherLinks,
+          }),
+          preferencesJson: JSON.stringify(cleanProfile.preferences),
+          updatedAt: new Date().toISOString(),
+        })
+        .where(eq(userProfileTable.id, row.id))
+        .run();
+    }
+
+    return cleanProfile;
   }
 
   saveProfile(rawInput: unknown): CandidateProfile {
-    const input = CandidateProfileInputSchema.parse(rawInput);
+    const parsed = CandidateProfileInputSchema.parse(rawInput);
+    const { profile: input } = this.sanitizeProfile({
+      ...DEFAULT_CANDIDATE_PROFILE,
+      ...parsed,
+      preferences: {
+        ...DEFAULT_CANDIDATE_PROFILE.preferences,
+        ...parsed.preferences,
+      },
+    });
     const now = new Date().toISOString();
     const existing = this.db.select().from(userProfileTable).limit(1).get();
 

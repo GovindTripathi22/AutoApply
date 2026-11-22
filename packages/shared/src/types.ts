@@ -153,6 +153,7 @@ export interface AppSettings {
   notifyOnInterview: boolean;
   notifyOnAttentionNeeded: boolean;
   notifyOnApplyFailure: boolean;
+  dailyApplicationGoal: number;
 }
 
 export interface SecretStatus {
@@ -238,6 +239,7 @@ export interface EducationItem {
   startDate: string;
   endDate: string;
   gpa?: string;
+  coursework?: string;
 }
 
 export interface ExperienceItem {
@@ -1160,6 +1162,10 @@ export interface AutonomousApplyResultItem {
   outcome: AutonomousApplyOutcome;
   message: string;
   timestamp: string;
+  applyUrl?: string;
+  atsScore?: number | null;
+  documentVersionId?: number | null;
+  queueItemId?: number | null;
 }
 
 export interface AutonomousApplyStatus {
@@ -1173,10 +1179,86 @@ export interface AutonomousApplyStatus {
   currentJobId: number | null;
   currentJobTitle: string | null;
   currentCompany: string | null;
+  currentAtsScore?: number | null;
+  remainingCount?: number;
   lastMessage: string;
   startedAt: string | null;
   updatedAt: string | null;
   recentResults: AutonomousApplyResultItem[];
+}
+
+export type DiscoverySourceRunStatus = 'pending' | 'running' | 'done' | 'skipped' | 'error';
+
+export interface DiscoverySourceProgress {
+  id: string;
+  label: string;
+  kind: ConnectorKind;
+  status: DiscoverySourceRunStatus;
+  fetched: number;
+  inserted: number;
+  eligible: number;
+  message: string;
+  durationMs: number;
+}
+
+export interface DiscoveryProgressSnapshot {
+  running: boolean;
+  startedAt: string | null;
+  finishedAt: string | null;
+  completedSources: number;
+  totalSources: number;
+  currentSource: string | null;
+  currentSourceLabel: string | null;
+  keywordsUsed: string;
+  totalFetched: number;
+  totalInserted: number;
+  totalEligible: number;
+  sources: DiscoverySourceProgress[];
+}
+
+export interface AutoApplyPreflightField {
+  key:
+    | 'fullName'
+    | 'email'
+    | 'phone'
+    | 'location'
+    | 'linkedinUrl'
+    | 'githubUrl'
+    | 'workAuthorization'
+    | 'noticePeriod'
+    | 'expectedCtc'
+    | 'graduationYear';
+  label: string;
+  required: boolean;
+  present: boolean;
+  value: string;
+  placeholder: string;
+  hint: string;
+}
+
+export interface AutoApplyPreflightStatus {
+  ready: boolean;
+  resumeReady: boolean;
+  eligibleJobsCount: number;
+  missingRequired: string[];
+  missingRecommended: string[];
+  fields: AutoApplyPreflightField[];
+  values: {
+    fullName: string;
+    email: string;
+    phone: string;
+    location: string;
+    linkedinUrl: string;
+    githubUrl: string;
+    portfolioUrl: string;
+    workAuthorization: string;
+    sponsorshipNeeded: 'no' | 'yes' | 'unsure';
+    noticePeriod: string;
+    expectedCtc: string;
+    graduationYear: string;
+    relocation: boolean;
+    remotePreference: 'remote' | 'hybrid' | 'onsite' | 'any';
+  };
 }
 
 export type SlmDraftTone = 'concise' | 'technical' | 'warm';
@@ -1215,4 +1297,42 @@ export interface SlmDraftResult {
   engineUsed: string;
   latencyMs: number;
 }
+
+// Phase 10: Local Authentication, Saved Jobs, Notifications & Daily Goal
+
+export interface AuthUser {
+  id: number;
+  email: string;
+  fullName: string;
+  role: 'owner' | 'member';
+  lastLoginAt: string | null;
+  createdAt: string;
+}
+
+export interface AuthStatus {
+  hasUsers: boolean;
+  suggestedEmail?: string;
+  suggestedName?: string;
+}
+
+export interface AuthSessionResult {
+  token: string;
+  user: AuthUser;
+  recoveryKey?: string;
+  expiresAt: string;
+}
+
+export type AppNotificationKind = 'info' | 'success' | 'warning' | 'interview';
+
+export interface AppNotificationRecord {
+  id: number;
+  kind: AppNotificationKind;
+  title: string;
+  message: string;
+  targetSection: NavSection;
+  read: boolean;
+  createdAt: string;
+}
+
+
 

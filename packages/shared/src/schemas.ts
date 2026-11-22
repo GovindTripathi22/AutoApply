@@ -120,6 +120,7 @@ export const AppSettingsSchema = z.object({
   notifyOnInterview: z.boolean(),
   notifyOnAttentionNeeded: z.boolean(),
   notifyOnApplyFailure: z.boolean(),
+  dailyApplicationGoal: z.number().int().min(1).max(100).default(5),
 });
 
 export const PartialAppSettingsSchema = AppSettingsSchema.partial();
@@ -206,6 +207,7 @@ export const DEFAULT_APP_SETTINGS: z.infer<typeof AppSettingsSchema> = {
   notifyOnInterview: true,
   notifyOnAttentionNeeded: true,
   notifyOnApplyFailure: false,
+  dailyApplicationGoal: 5,
 };
 
 export const SecretStatusSchema = z.object({
@@ -345,6 +347,7 @@ export const EducationItemSchema = z.object({
   startDate: z.string().default(''),
   endDate: z.string().default(''),
   gpa: z.string().optional(),
+  coursework: z.string().optional(),
 });
 
 export const ExperienceItemSchema = z.object({
@@ -1493,6 +1496,10 @@ export const AutonomousApplyResultItemSchema = z.object({
   outcome: AutonomousApplyOutcomeSchema,
   message: z.string(),
   timestamp: z.string(),
+  applyUrl: z.string().optional(),
+  atsScore: z.number().nullable().optional(),
+  documentVersionId: z.number().int().nullable().optional(),
+  queueItemId: z.number().int().nullable().optional(),
 });
 
 export const AutonomousApplyStatusSchema = z.object({
@@ -1506,11 +1513,98 @@ export const AutonomousApplyStatusSchema = z.object({
   currentJobId: z.number().int().nullable(),
   currentJobTitle: z.string().nullable(),
   currentCompany: z.string().nullable(),
+  currentAtsScore: z.number().nullable().optional(),
+  remainingCount: z.number().int().nonnegative().optional(),
   lastMessage: z.string(),
   startedAt: z.string().nullable(),
   updatedAt: z.string().nullable(),
   recentResults: z.array(AutonomousApplyResultItemSchema),
 });
+
+export const DiscoverySourceRunStatusSchema = z.enum([
+  'pending',
+  'running',
+  'done',
+  'skipped',
+  'error',
+]);
+
+export const DiscoverySourceProgressSchema = z.object({
+  id: z.string(),
+  label: z.string(),
+  kind: ConnectorKindSchema,
+  status: DiscoverySourceRunStatusSchema,
+  fetched: z.number().int().nonnegative(),
+  inserted: z.number().int().nonnegative(),
+  eligible: z.number().int().nonnegative(),
+  message: z.string(),
+  durationMs: z.number().nonnegative(),
+});
+
+export const DiscoveryProgressSnapshotSchema = z.object({
+  running: z.boolean(),
+  startedAt: z.string().nullable(),
+  finishedAt: z.string().nullable(),
+  completedSources: z.number().int().nonnegative(),
+  totalSources: z.number().int().nonnegative(),
+  currentSource: z.string().nullable(),
+  currentSourceLabel: z.string().nullable(),
+  keywordsUsed: z.string(),
+  totalFetched: z.number().int().nonnegative(),
+  totalInserted: z.number().int().nonnegative(),
+  totalEligible: z.number().int().nonnegative(),
+  sources: z.array(DiscoverySourceProgressSchema),
+});
+
+export const AutoApplyPreflightFieldSchema = z.object({
+  key: z.enum([
+    'fullName',
+    'email',
+    'phone',
+    'location',
+    'linkedinUrl',
+    'githubUrl',
+    'workAuthorization',
+    'noticePeriod',
+    'expectedCtc',
+    'graduationYear',
+  ]),
+  label: z.string(),
+  required: z.boolean(),
+  present: z.boolean(),
+  value: z.string(),
+  placeholder: z.string(),
+  hint: z.string(),
+});
+
+export const AutoApplyPreflightValuesSchema = z.object({
+  fullName: z.string().max(140),
+  email: z.string().max(180),
+  phone: z.string().max(60),
+  location: z.string().max(160),
+  linkedinUrl: z.string().max(400),
+  githubUrl: z.string().max(400),
+  portfolioUrl: z.string().max(400),
+  workAuthorization: z.string().max(240),
+  sponsorshipNeeded: z.enum(['no', 'yes', 'unsure']),
+  noticePeriod: z.string().max(120),
+  expectedCtc: z.string().max(120),
+  graduationYear: z.string().max(20),
+  relocation: z.boolean(),
+  remotePreference: z.enum(['remote', 'hybrid', 'onsite', 'any']),
+});
+
+export const AutoApplyPreflightStatusSchema = z.object({
+  ready: z.boolean(),
+  resumeReady: z.boolean(),
+  eligibleJobsCount: z.number().int().nonnegative(),
+  missingRequired: z.array(z.string()),
+  missingRecommended: z.array(z.string()),
+  fields: z.array(AutoApplyPreflightFieldSchema),
+  values: AutoApplyPreflightValuesSchema,
+});
+
+export const AutoApplyPreflightInputSchema = AutoApplyPreflightValuesSchema.partial();
 
 export const SlmDraftToneSchema = z.enum(['concise', 'technical', 'warm']);
 
@@ -1549,5 +1643,56 @@ export const SlmDraftResultSchema = z.object({
   engineUsed: z.string(),
   latencyMs: z.number().nonnegative(),
 });
+
+// Phase 10: Auth, Saved Jobs & Notifications Schemas
+
+export const AuthUserSchema = z.object({
+  id: z.number().int(),
+  email: z.string().email(),
+  fullName: z.string(),
+  role: z.enum(['owner', 'member']),
+  lastLoginAt: z.string().nullable(),
+  createdAt: z.string(),
+});
+
+export const AuthStatusSchema = z.object({
+  hasUsers: z.boolean(),
+  suggestedEmail: z.string().optional(),
+  suggestedName: z.string().optional(),
+});
+
+export const AuthSessionResultSchema = z.object({
+  token: z.string(),
+  user: AuthUserSchema,
+  recoveryKey: z.string().optional(),
+  expiresAt: z.string(),
+});
+
+export const NavSectionSchema = z.enum([
+  'dashboard',
+  'jobs',
+  'outreach',
+  'applications',
+  'review-queue',
+  'profile',
+  'projects',
+  'inbox',
+  'settings',
+  'logs',
+]);
+
+export const AppNotificationKindSchema = z.enum(['info', 'success', 'warning', 'interview']);
+
+export const AppNotificationRecordSchema = z.object({
+  id: z.number().int(),
+  kind: AppNotificationKindSchema,
+  title: z.string(),
+  message: z.string(),
+  targetSection: NavSectionSchema,
+  read: z.boolean(),
+  createdAt: z.string(),
+});
+
+
 
 

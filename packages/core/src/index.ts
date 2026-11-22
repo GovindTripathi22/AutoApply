@@ -19,6 +19,7 @@ export * from './inbox';
 export * from './outreach';
 export * from './autopilot';
 export * from './backup';
+export * from './auth/authService';
 export * from './runtime';
 export * from './ipcHandler';
 

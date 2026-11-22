@@ -20,6 +20,8 @@ import type {
   CompanyWatchTarget,
   ConnectorFrequencyTier,
   ConnectorStatusRecord,
+  DiscoveryProgressSnapshot,
+  DiscoverySourceProgress,
   DiscoverySyncSummary,
   JobStatus,
   NormalizedJobRecord,
@@ -58,6 +60,20 @@ export class DiscoveryService {
   private readonly logger?: StructuredLogger;
   private readonly registry: Map<string, Connector>;
   private readonly fetchFn: typeof fetch;
+  private progressState: DiscoveryProgressSnapshot = {
+    running: false,
+    startedAt: null,
+    finishedAt: null,
+    completedSources: 0,
+    totalSources: 0,
+    currentSource: null,
+    currentSourceLabel: null,
+    keywordsUsed: '',
+    totalFetched: 0,
+    totalInserted: 0,
+    totalEligible: 0,
+    sources: [],
+  };
 
   constructor(options: {
     db: AutoApplyDb;
@@ -643,6 +659,64 @@ export class DiscoveryService {
     };
   }
 
+  getDiscoveryProgress(): DiscoveryProgressSnapshot {
+    return {
+      ...this.progressState,
+      sources: this.progressState.sources.map((s) => ({ ...s })),
+    };
+  }
+
+  private countEligibleJobs(): number {
+    return this.db
+      .select({ id: jobsTable.id, status: jobsTable.status, hardFilterPassed: jobsTable.hardFilterPassed })
+      .from(jobsTable)
+      .all()
+      .filter((j) => j.status === 'eligible' && j.hardFilterPassed === 1).length;
+  }
+
+  private buildSmartSearchKeywords(
+    explicitKeywords?: string,
+    settingsKeywords?: string
+  ): string {
+    const profile = this.profileVault.getProfile();
+    const skills = this.profileVault.listSkills();
+    const stripUrlTerms = (val: string) =>
+      val
+        .replace(/https?:\/\/\S+/gi, ' ')
+        .replace(/\b(?:github|linkedin|gitlab|vercel|netlify)\.[a-z]{2,}\/\S+/gi, ' ')
+        .replace(/\b[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}\b/gi, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+
+    const explicit = stripUrlTerms(explicitKeywords ?? '');
+    if (explicit.length >= 2) return explicit;
+
+    const fromSettings = stripUrlTerms(settingsKeywords ?? '');
+    if (fromSettings.length >= 2) return fromSettings;
+
+    const cleanRoles = profile.preferences.targetRoles
+      .map((r) => stripUrlTerms(r))
+      .filter((r) => r.length >= 2);
+    const topSkills = skills
+      .slice(0, 6)
+      .map((s) => s.name.trim())
+      .filter((s) => s.length >= 2 && s.length <= 24);
+
+    const combined = Array.from(
+      new Set([
+        ...cleanRoles.slice(0, 3),
+        ...topSkills.slice(0, 5),
+        'software',
+        'engineer',
+        'developer',
+      ])
+    )
+      .join(' ')
+      .trim();
+
+    return combined || 'software engineer developer full stack intern';
+  }
+
   async syncNow(options?: {
     connectorId?: string;
     tier?: ConnectorFrequencyTier;
@@ -650,11 +724,12 @@ export class DiscoveryService {
   }): Promise<DiscoverySyncSummary> {
     const settings = this.settingsStore.getSettings();
     const profile = this.profileVault.getProfile();
-    const keywords =
-      options?.keywords?.trim() ||
-      settings.discoveryKeywords.trim() ||
-      profile.preferences.targetRoles[0] ||
-      'software engineer';
+    const keywords = this.buildSmartSearchKeywords(options?.keywords, settings.discoveryKeywords);
+
+    // Ensure open public ATS boards (Vercel, Stripe, Cloudflare, Linear, Notion, etc.) are seeded automatically
+    if (this.listCompanies().length === 0) {
+      this.seedOpenBoards();
+    }
 
     const connectorStates = this.db.select().from(connectorStatesTable).all();
     const stateMap = new Map(connectorStates.map((s) => [s.id, s]));
@@ -675,6 +750,9 @@ export class DiscoveryService {
       .all()
       .filter((w) => w.enabled);
 
+    const existingEligibleBefore = this.countEligibleJobs();
+    const freshFullFetch = existingEligibleBefore < 12;
+
     const summary: DiscoverySyncSummary = {
       connectorsRun: [],
       fetchedCount: 0,
@@ -686,11 +764,47 @@ export class DiscoveryService {
       errors: [],
     };
 
-    for (const conn of connectorsToRun) {
+    const sourceRows: DiscoverySourceProgress[] = connectorsToRun.map((conn) => ({
+      id: conn.id,
+      label: conn.name
+        .replace(/\s+(Public\s+Boards|Postings\s+API|Public\s+Job\s+Board|Public\s+JSON|Jobs\s+API|RSS|\(Algolia\)|Job\s+Board\s+API|Free\s+API)$/i, '')
+        .trim() || conn.name,
+      kind: conn.kind,
+      status: 'pending',
+      fetched: 0,
+      inserted: 0,
+      eligible: 0,
+      message: 'Queued...',
+      durationMs: 0,
+    }));
+
+    const startedAtIso = new Date().toISOString();
+    this.progressState = {
+      running: true,
+      startedAt: startedAtIso,
+      finishedAt: null,
+      completedSources: 0,
+      totalSources: connectorsToRun.length,
+      currentSource: connectorsToRun[0]?.id ?? null,
+      currentSourceLabel: sourceRows[0]?.label ?? null,
+      keywordsUsed: keywords,
+      totalFetched: 0,
+      totalInserted: 0,
+      totalEligible: existingEligibleBefore,
+      sources: sourceRows,
+    };
+
+    const runOneConnector = async (conn: Connector, idx: number): Promise<void> => {
       const state = stateMap.get(conn.id);
-      const since = state?.lastRunAt ? new Date(state.lastRunAt) : null;
+      const since = freshFullFetch ? null : state?.lastRunAt ? new Date(state.lastRunAt) : null;
+      const startedMs = Date.now();
       summary.connectorsRun.push(conn.id);
       let statusNote = '';
+
+      this.progressState.currentSource = conn.id;
+      this.progressState.currentSourceLabel = sourceRows[idx].label;
+      sourceRows[idx].status = 'running';
+      sourceRows[idx].message = 'Fetching live openings...';
 
       try {
         const rawJobs = await this.rateLimiter.guardExternalAction(
@@ -698,8 +812,8 @@ export class DiscoveryService {
             actionType: 'discovery_sync',
             target: conn.id,
             limits: {
-              maxPerMinute: Math.max(20, settings.maxExternalActionsPerMinute * 6),
-              maxPerDay: Math.max(400, settings.maxExternalActionsPerDay * 20),
+              maxPerMinute: Math.max(25, settings.maxExternalActionsPerMinute * 6),
+              maxPerDay: Math.max(500, settings.maxExternalActionsPerDay * 20),
             },
           },
           () =>
@@ -713,8 +827,8 @@ export class DiscoveryService {
                 atsType: c.atsType,
                 slug: c.slug,
                 careersUrl: c.careersUrl,
-                etag: c.etag,
-                lastModified: c.lastModified,
+                etag: freshFullFetch ? undefined : c.etag,
+                lastModified: freshFullFetch ? undefined : c.lastModified,
               })),
               watcherTargets: watcherTargets.map((w) => ({
                 id: w.id,
@@ -728,8 +842,8 @@ export class DiscoveryService {
                 adzunaAppKey: this.settingsStore.getSecret('adzuna_app_key'),
                 joobleApiKey: this.settingsStore.getSecret('jooble_api_key'),
               },
-              etag: state?.etag,
-              lastModified: state?.lastModified,
+              etag: freshFullFetch ? undefined : state?.etag,
+              lastModified: freshFullFetch ? undefined : state?.lastModified,
               fetchFn: this.fetchFn,
               onHttpCacheUpdate: (info) => {
                 if (info.targetKey === conn.id) {
@@ -778,6 +892,15 @@ export class DiscoveryService {
         );
 
         const ingested = await this.ingestNormalizedJobs(rawJobs);
+        const newlyEligibleFromSource = ingested.insertedIds.filter((id) => {
+          const row = this.db
+            .select({ status: jobsTable.status, hardFilterPassed: jobsTable.hardFilterPassed })
+            .from(jobsTable)
+            .where(eq(jobsTable.id, id))
+            .get();
+          return row?.status === 'eligible' && row?.hardFilterPassed === 1;
+        }).length;
+
         summary.fetchedCount += rawJobs.length;
         summary.insertedCount += ingested.insertedIds.length;
         summary.dedupedCount += ingested.dedupedCount;
@@ -801,6 +924,17 @@ export class DiscoveryService {
           })
           .where(eq(connectorStatesTable.id, conn.id))
           .run();
+
+        sourceRows[idx].status = statusNote ? 'skipped' : 'done';
+        sourceRows[idx].fetched = rawJobs.length;
+        sourceRows[idx].inserted = ingested.insertedIds.length;
+        sourceRows[idx].eligible = newlyEligibleFromSource;
+        sourceRows[idx].message =
+          statusNote ||
+          (rawJobs.length > 0
+            ? `${rawJobs.length} live · ${ingested.insertedIds.length} new`
+            : 'No matching openings right now');
+        sourceRows[idx].durationMs = Date.now() - startedMs;
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
         summary.errors.push({ source: conn.id, message });
@@ -813,9 +947,30 @@ export class DiscoveryService {
           })
           .where(eq(connectorStatesTable.id, conn.id))
           .run();
+        sourceRows[idx].status = 'error';
+        sourceRows[idx].message = message.slice(0, 120);
+        sourceRows[idx].durationMs = Date.now() - startedMs;
         this.logger?.warn('discovery', `Connector ${conn.id} failed`, { error: message });
+      } finally {
+        this.progressState.completedSources += 1;
+        this.progressState.totalFetched = summary.fetchedCount;
+        this.progressState.totalInserted = summary.insertedCount;
+        this.progressState.totalEligible = this.countEligibleJobs();
       }
+    };
+
+    // Run independent live sources in parallel batches of 3 for fast streaming progress
+    const batchSize = 3;
+    for (let i = 0; i < connectorsToRun.length; i += batchSize) {
+      const slice = connectorsToRun.slice(i, i + batchSize);
+      await Promise.all(slice.map((conn, offset) => runOneConnector(conn, i + offset)));
     }
+
+    this.progressState.running = false;
+    this.progressState.finishedAt = new Date().toISOString();
+    this.progressState.currentSource = null;
+    this.progressState.currentSourceLabel = null;
+    this.progressState.totalEligible = this.countEligibleJobs();
 
     this.logger?.info('discovery', 'Completed discovery sync', summary as unknown as Record<string, unknown>);
     return summary;
@@ -1027,6 +1182,23 @@ export class DiscoveryService {
           j.description.toLowerCase().includes(q)
       );
     }
+
+    const statusRank = (s: string): number => {
+      if (s === 'eligible') return 0;
+      if (s === 'review_queue') return 1;
+      if (s === 'applied') return 2;
+      if (s === 'discovered') return 3;
+      return 4;
+    };
+    rows.sort((a, b) => {
+      const ra = statusRank(a.status);
+      const rb = statusRank(b.status);
+      if (ra !== rb) return ra - rb;
+      const sa = a.matchScore ?? 0;
+      const sb = b.matchScore ?? 0;
+      if (sa !== sb) return sb - sa;
+      return b.id - a.id;
+    });
 
     return rows.slice(0, query?.limit ?? 150);
   }

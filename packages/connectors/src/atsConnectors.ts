@@ -3,12 +3,16 @@ import { conditionalFetchJson } from './http';
 import type { CompanyBoardTarget, Connector, ConnectorQuery, RawJob } from './types';
 
 function matchesKeywords(job: { title: string; description: string }, keywords: string): boolean {
-  const q = keywords.trim().toLowerCase();
-  if (!q) return true;
-  const terms = q
-    .split(/[\s,]+/)
+  const cleaned = keywords
+    .replace(/https?:\/\/\S+/gi, ' ')
+    .replace(/\b(?:github|linkedin|gitlab)\.com\/\S+/gi, ' ')
+    .trim()
+    .toLowerCase();
+  if (!cleaned) return true;
+  const terms = cleaned
+    .split(/[\s,/|]+/)
     .map((t) => t.trim())
-    .filter((t) => t.length >= 2);
+    .filter((t) => t.length >= 2 && !['the', 'and', 'for', 'with', 'role', 'job'].includes(t));
   if (terms.length === 0) return true;
   const hay = `${job.title} ${job.description}`.toLowerCase();
   return terms.some((t) => hay.includes(t));
@@ -33,47 +37,54 @@ export class GreenhouseConnector implements Connector {
     const results: RawJob[] = [];
 
     for (const target of targets) {
-      const url = `https://boards-api.greenhouse.io/v1/boards/${encodeURIComponent(target.slug)}/jobs?content=true`;
-      const res = await conditionalFetchJson<{
-        jobs?: Array<{
-          id: number;
-          title: string;
-          absolute_url: string;
-          location?: { name?: string };
-          content?: string;
-          updated_at?: string;
-        }>;
-      }>(url, {
-        etag: target.etag,
-        lastModified: target.lastModified,
-        fetchFn: query.fetchFn,
-      });
-
-      query.onHttpCacheUpdate?.({
-        targetKey: `greenhouse:${target.slug}`,
-        etag: res.etag,
-        lastModified: res.lastModified,
-        notModified: res.notModified,
-      });
-
-      if (res.notModified || !res.data?.jobs) continue;
-      for (const job of res.data.jobs) {
-        const description = job.content ?? '';
-        if (!matchesKeywords({ title: job.title, description }, query.keywords)) continue;
-        if (!isAfterSince(job.updated_at, since)) continue;
-        results.push({
-          externalId: String(job.id),
-          title: job.title,
-          company: target.companyName,
-          location: job.location?.name ?? '',
-          description,
-          postedAt: job.updated_at,
-          source: this.id,
-          url: job.absolute_url,
-          applyUrl: job.absolute_url,
-          applyMethod: 'external_form',
-          raw: job as unknown as Record<string, unknown>,
+      try {
+        const url = `https://boards-api.greenhouse.io/v1/boards/${encodeURIComponent(target.slug)}/jobs?content=true`;
+        const res = await conditionalFetchJson<{
+          jobs?: Array<{
+            id: number;
+            title: string;
+            absolute_url: string;
+            location?: { name?: string };
+            content?: string;
+            updated_at?: string;
+          }>;
+        }>(url, {
+          etag: target.etag,
+          lastModified: target.lastModified,
+          fetchFn: query.fetchFn,
         });
+
+        query.onHttpCacheUpdate?.({
+          targetKey: `greenhouse:${target.slug}`,
+          etag: res.etag,
+          lastModified: res.lastModified,
+          notModified: res.notModified,
+        });
+
+        if (res.notModified || !res.data?.jobs) continue;
+        let addedForCompany = 0;
+        for (const job of res.data.jobs) {
+          const description = job.content ?? '';
+          if (!matchesKeywords({ title: job.title, description }, query.keywords)) continue;
+          if (!isAfterSince(job.updated_at, since)) continue;
+          results.push({
+            externalId: String(job.id),
+            title: job.title,
+            company: target.companyName,
+            location: job.location?.name ?? '',
+            description,
+            postedAt: job.updated_at,
+            source: this.id,
+            url: job.absolute_url,
+            applyUrl: job.absolute_url,
+            applyMethod: 'external_form',
+            raw: job as unknown as Record<string, unknown>,
+          });
+          addedForCompany++;
+          if (addedForCompany >= 25) break;
+        }
+      } catch {
+        // Ignore single company board error so other live boards still succeed
       }
     }
 
@@ -93,65 +104,72 @@ export class LeverConnector implements Connector {
     const results: RawJob[] = [];
 
     for (const target of targets) {
-      const url = `https://api.lever.co/v0/postings/${encodeURIComponent(target.slug)}?mode=json`;
-      const res = await conditionalFetchJson<
-        Array<{
-          id: string;
-          text: string;
-          hostedUrl: string;
-          applyUrl?: string;
-          createdAt?: number;
-          descriptionPlain?: string;
-          description?: string;
-          categories?: { location?: string; commitment?: string; team?: string };
-          lists?: Array<{ text: string; content: string }>;
-          workplaceType?: string;
-        }>
-      >(url, {
-        etag: target.etag,
-        lastModified: target.lastModified,
-        fetchFn: query.fetchFn,
-      });
-
-      query.onHttpCacheUpdate?.({
-        targetKey: `lever:${target.slug}`,
-        etag: res.etag,
-        lastModified: res.lastModified,
-        notModified: res.notModified,
-      });
-
-      if (res.notModified || !Array.isArray(res.data)) continue;
-      for (const job of res.data) {
-        const listHtml = (job.lists ?? [])
-          .map((l) => `<h3>${l.text}</h3>${l.content}`)
-          .join('\n');
-        const description = `${job.descriptionPlain || job.description || ''}\n${listHtml}`;
-        const postedAt = job.createdAt ? new Date(job.createdAt).toISOString() : undefined;
-        if (!matchesKeywords({ title: job.text, description }, query.keywords)) continue;
-        if (!isAfterSince(postedAt, since)) continue;
-
-        results.push({
-          externalId: job.id,
-          title: job.text,
-          company: target.companyName,
-          location: job.categories?.location ?? '',
-          remoteType:
-            job.workplaceType === 'remote'
-              ? 'remote'
-              : job.workplaceType === 'hybrid'
-                ? 'hybrid'
-                : job.workplaceType === 'onsite'
-                  ? 'onsite'
-                  : 'unknown',
-          remoteFlag: job.workplaceType === 'remote',
-          description,
-          postedAt,
-          source: this.id,
-          url: job.hostedUrl,
-          applyUrl: job.applyUrl ?? job.hostedUrl,
-          applyMethod: 'external_form',
-          raw: job as unknown as Record<string, unknown>,
+      try {
+        const url = `https://api.lever.co/v0/postings/${encodeURIComponent(target.slug)}?mode=json`;
+        const res = await conditionalFetchJson<
+          Array<{
+            id: string;
+            text: string;
+            hostedUrl: string;
+            applyUrl?: string;
+            createdAt?: number;
+            descriptionPlain?: string;
+            description?: string;
+            categories?: { location?: string; commitment?: string; team?: string };
+            lists?: Array<{ text: string; content: string }>;
+            workplaceType?: string;
+          }>
+        >(url, {
+          etag: target.etag,
+          lastModified: target.lastModified,
+          fetchFn: query.fetchFn,
         });
+
+        query.onHttpCacheUpdate?.({
+          targetKey: `lever:${target.slug}`,
+          etag: res.etag,
+          lastModified: res.lastModified,
+          notModified: res.notModified,
+        });
+
+        if (res.notModified || !Array.isArray(res.data)) continue;
+        let added = 0;
+        for (const job of res.data) {
+          const listHtml = (job.lists ?? [])
+            .map((l) => `<h3>${l.text}</h3>${l.content}`)
+            .join('\n');
+          const description = `${job.descriptionPlain || job.description || ''}\n${listHtml}`;
+          const postedAt = job.createdAt ? new Date(job.createdAt).toISOString() : undefined;
+          if (!matchesKeywords({ title: job.text, description }, query.keywords)) continue;
+          if (!isAfterSince(postedAt, since)) continue;
+
+          results.push({
+            externalId: job.id,
+            title: job.text,
+            company: target.companyName,
+            location: job.categories?.location ?? '',
+            remoteType:
+              job.workplaceType === 'remote'
+                ? 'remote'
+                : job.workplaceType === 'hybrid'
+                  ? 'hybrid'
+                  : job.workplaceType === 'onsite'
+                    ? 'onsite'
+                    : 'unknown',
+            remoteFlag: job.workplaceType === 'remote',
+            description,
+            postedAt,
+            source: this.id,
+            url: job.hostedUrl,
+            applyUrl: job.applyUrl ?? job.hostedUrl,
+            applyMethod: 'external_form',
+            raw: job as unknown as Record<string, unknown>,
+          });
+          added++;
+          if (added >= 25) break;
+        }
+      } catch {
+        // Ignore single company board error so other live boards still succeed
       }
     }
 
@@ -171,52 +189,59 @@ export class AshbyConnector implements Connector {
     const results: RawJob[] = [];
 
     for (const target of targets) {
-      const url = `https://api.ashbyhq.com/posting-api/job-board/${encodeURIComponent(target.slug)}`;
-      const res = await conditionalFetchJson<{
-        jobs?: Array<{
-          id: string;
-          title: string;
-          location?: string;
-          isRemote?: boolean;
-          publishedAt?: string;
-          jobUrl?: string;
-          applyUrl?: string;
-          descriptionHtml?: string;
-          descriptionPlain?: string;
-        }>;
-      }>(url, {
-        etag: target.etag,
-        lastModified: target.lastModified,
-        fetchFn: query.fetchFn,
-      });
-
-      query.onHttpCacheUpdate?.({
-        targetKey: `ashby:${target.slug}`,
-        etag: res.etag,
-        lastModified: res.lastModified,
-        notModified: res.notModified,
-      });
-
-      if (res.notModified || !res.data?.jobs) continue;
-      for (const job of res.data.jobs) {
-        const description = job.descriptionPlain || job.descriptionHtml || '';
-        if (!matchesKeywords({ title: job.title, description }, query.keywords)) continue;
-        if (!isAfterSince(job.publishedAt, since)) continue;
-
-        results.push({
-          externalId: job.id,
-          title: job.title,
-          company: target.companyName,
-          location: job.location ?? '',
-          remoteFlag: Boolean(job.isRemote),
-          description,
-          postedAt: job.publishedAt,
-          source: this.id,
-          url: job.jobUrl || job.applyUrl || `https://jobs.ashbyhq.com/${target.slug}/${job.id}`,
-          applyUrl: job.applyUrl || job.jobUrl,
-          applyMethod: 'external_form',
-          raw: job as unknown as Record<string, unknown>,
+      try {
+        const url = `https://api.ashbyhq.com/posting-api/job-board/${encodeURIComponent(target.slug)}`;
+        const res = await conditionalFetchJson<{
+          jobs?: Array<{
+            id: string;
+            title: string;
+            location?: string;
+            isRemote?: boolean;
+            publishedAt?: string;
+            jobUrl?: string;
+            applyUrl?: string;
+            descriptionHtml?: string;
+            descriptionPlain?: string;
+          }>;
+        }>(url, {
+          etag: target.etag,
+          lastModified: target.lastModified,
+          fetchFn: query.fetchFn,
         });
+
+        query.onHttpCacheUpdate?.({
+          targetKey: `ashby:${target.slug}`,
+          etag: res.etag,
+          lastModified: res.lastModified,
+          notModified: res.notModified,
+        });
+
+        if (res.notModified || !res.data?.jobs) continue;
+        let added = 0;
+        for (const job of res.data.jobs) {
+          const description = job.descriptionPlain || job.descriptionHtml || '';
+          if (!matchesKeywords({ title: job.title, description }, query.keywords)) continue;
+          if (!isAfterSince(job.publishedAt, since)) continue;
+
+          results.push({
+            externalId: job.id,
+            title: job.title,
+            company: target.companyName,
+            location: job.location ?? '',
+            remoteFlag: Boolean(job.isRemote),
+            description,
+            postedAt: job.publishedAt,
+            source: this.id,
+            url: job.jobUrl || job.applyUrl || `https://jobs.ashbyhq.com/${target.slug}/${job.id}`,
+            applyUrl: job.applyUrl || job.jobUrl,
+            applyMethod: 'external_form',
+            raw: job as unknown as Record<string, unknown>,
+          });
+          added++;
+          if (added >= 25) break;
+        }
+      } catch {
+        // Ignore single company board error so other live boards still succeed
       }
     }
 
@@ -639,10 +664,40 @@ export const DEFAULT_OPEN_ATS_BOARDS: CompanyBoardTarget[] = [
     careersUrl: 'https://boards.greenhouse.io/stripe',
   },
   {
+    companyName: 'Cloudflare',
+    atsType: 'greenhouse',
+    slug: 'cloudflare',
+    careersUrl: 'https://boards.greenhouse.io/cloudflare',
+  },
+  {
+    companyName: 'Databricks',
+    atsType: 'greenhouse',
+    slug: 'databricks',
+    careersUrl: 'https://boards.greenhouse.io/databricks',
+  },
+  {
+    companyName: 'Anthropic',
+    atsType: 'greenhouse',
+    slug: 'anthropic',
+    careersUrl: 'https://boards.greenhouse.io/anthropic',
+  },
+  {
     companyName: 'Linear',
     atsType: 'ashby',
     slug: 'linear',
     careersUrl: 'https://jobs.ashbyhq.com/linear',
+  },
+  {
+    companyName: 'Perplexity',
+    atsType: 'ashby',
+    slug: 'perplexity',
+    careersUrl: 'https://jobs.ashbyhq.com/perplexity',
+  },
+  {
+    companyName: 'Notion',
+    atsType: 'ashby',
+    slug: 'notion',
+    careersUrl: 'https://jobs.ashbyhq.com/notion',
   },
   {
     companyName: 'Spotify',
@@ -651,3 +706,4 @@ export const DEFAULT_OPEN_ATS_BOARDS: CompanyBoardTarget[] = [
     careersUrl: 'https://jobs.lever.co/spotify',
   },
 ];
+

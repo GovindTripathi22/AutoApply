@@ -14,6 +14,8 @@ import type {
   ApplyQueueStatus,
   ApplySourceKey,
   ApplyStepScreenshot,
+  AutoApplyPreflightField,
+  AutoApplyPreflightStatus,
   AutonomousApplyOutcome,
   AutonomousApplyResultItem,
   AutonomousApplyStatus,
@@ -92,6 +94,8 @@ export class ApplyEngineService {
     currentJobId: null,
     currentJobTitle: null,
     currentCompany: null,
+    currentAtsScore: null,
+    remainingCount: 0,
     lastMessage: 'Ready to auto-apply across all eligible jobs.',
     startedAt: null,
     updatedAt: null,
@@ -1007,12 +1011,310 @@ export class ApplyEngineService {
   }
 
   // ---------------------------------------------------------------------------
+  // Phase 11: Auto-Apply Preflight Check (Ask Required Application Fields Once)
+  // ---------------------------------------------------------------------------
+
+  getPreflightStatus(): AutoApplyPreflightStatus {
+    const profile = this.profileVault.getProfile();
+    const skills = this.profileVault.listSkills();
+    const answers = this.profileVault.listAnswerBank();
+    const eligibleJobsCount = this.db
+      .select({ id: jobsTable.id, status: jobsTable.status, hardFilterPassed: jobsTable.hardFilterPassed })
+      .from(jobsTable)
+      .all()
+      .filter((j) => j.status === 'eligible' && j.hardFilterPassed === 1).length;
+
+    const findAnswer = (category: AnswerBankCategory, pattern: RegExp): string => {
+      const hit = answers.find(
+        (a) =>
+          (a.category === category || pattern.test(a.question)) &&
+          a.answer.trim().length > 0 &&
+          !/^update this entry/i.test(a.answer.trim())
+      );
+      return hit?.answer.trim() ?? '';
+    };
+
+    const noticeAnswer = findAnswer('notice_period', /notice\s*period|start\s*date|availability/i);
+    const visaAnswer = findAnswer('visa_status', /work\s*auth|visa|sponsorship/i);
+    const salaryAnswer = findAnswer('salary', /salary|ctc|compensation|expected/i);
+
+    const workAuthValue = profile.preferences.workAuthorization.trim() || visaAnswer;
+    const expectedCtcValue =
+      salaryAnswer ||
+      (profile.preferences.salaryFloor
+        ? `${profile.preferences.currency} ${profile.preferences.salaryFloor.toLocaleString()}`
+        : '');
+
+    const graduationYear =
+      profile.education
+        .map((e) => (e.endDate ?? '').match(/20\d{2}/)?.[0] ?? '')
+        .find(Boolean) ?? '';
+
+    const sponsorshipNeeded: 'no' | 'yes' | 'unsure' = /\b(need|require|yes)\s*(?:visa\s*)?sponsorship\b/i.test(
+      workAuthValue
+    )
+      ? 'yes'
+      : /\b(no\s*sponsorship|without\s*sponsorship|citizen|authorized|permanent\s*resident)\b/i.test(
+            workAuthValue
+          )
+        ? 'no'
+        : 'unsure';
+
+    const fields: AutoApplyPreflightField[] = [
+      {
+        key: 'fullName',
+        label: 'Full Name',
+        required: true,
+        present: profile.fullName.trim().length >= 2,
+        value: profile.fullName.trim(),
+        placeholder: 'e.g. Govind Tripathi',
+        hint: 'Filled into every application form header.',
+      },
+      {
+        key: 'email',
+        label: 'Email Address',
+        required: true,
+        present: /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(profile.email.trim()),
+        value: profile.email.trim(),
+        placeholder: 'you@example.com',
+        hint: 'Used for application confirmations and recruiter replies.',
+      },
+      {
+        key: 'phone',
+        label: 'Phone Number',
+        required: true,
+        present: profile.phone.replace(/\D/g, '').length >= 7,
+        value: profile.phone.trim(),
+        placeholder: '+91 98765 43210',
+        hint: 'Required by Greenhouse, Lever, Ashby, and company portals.',
+      },
+      {
+        key: 'location',
+        label: 'Current City / Location',
+        required: true,
+        present: profile.location.trim().length >= 2,
+        value: profile.location.trim(),
+        placeholder: 'e.g. Bengaluru, India',
+        hint: 'Used for city, timezone, and remote/onsite screening forms.',
+      },
+      {
+        key: 'workAuthorization',
+        label: 'Work Authorization',
+        required: true,
+        present: workAuthValue.trim().length >= 3,
+        value: workAuthValue.trim(),
+        placeholder: 'e.g. Authorized to work in India; open to remote roles worldwide',
+        hint: 'Automatically answers work-authorization screening questions.',
+      },
+      {
+        key: 'noticePeriod',
+        label: 'Notice Period / Earliest Start',
+        required: true,
+        present: noticeAnswer.trim().length >= 2,
+        value: noticeAnswer.trim(),
+        placeholder: 'e.g. Immediate / Available now (Student/Fresher)',
+        hint: 'Answers availability & start-date fields on every job form.',
+      },
+      {
+        key: 'expectedCtc',
+        label: 'Expected Compensation / Stipend',
+        required: true,
+        present: expectedCtcValue.trim().length >= 2,
+        value: expectedCtcValue.trim(),
+        placeholder: 'e.g. Open / Market rate (or 8-12 LPA / $3000/mo)',
+        hint: 'Answers required salary expectation inputs automatically.',
+      },
+      {
+        key: 'linkedinUrl',
+        label: 'LinkedIn Profile URL',
+        required: false,
+        present: /linkedin\.com\/in\//i.test(profile.linkedinUrl),
+        value: profile.linkedinUrl.trim(),
+        placeholder: 'https://linkedin.com/in/your-handle',
+        hint: 'Auto-filled into LinkedIn URL fields on ATS portals.',
+      },
+      {
+        key: 'githubUrl',
+        label: 'GitHub Profile URL',
+        required: false,
+        present: /github\.com\//i.test(profile.githubUrl),
+        value: profile.githubUrl.trim(),
+        placeholder: 'https://github.com/your-username',
+        hint: 'Auto-filled into engineering portfolio fields.',
+      },
+      {
+        key: 'graduationYear',
+        label: 'Graduation Year',
+        required: false,
+        present: /^\d{4}$/.test(graduationYear),
+        value: graduationYear,
+        placeholder: 'e.g. 2027',
+        hint: 'Used for student, intern, and new-grad eligibility fields.',
+      },
+    ];
+
+    const missingRequired = fields.filter((f) => f.required && !f.present).map((f) => f.label);
+    const missingRecommended = fields.filter((f) => !f.required && !f.present).map((f) => f.label);
+    const resumeReady =
+      Boolean(profile.fullName.trim()) &&
+      (skills.length > 0 || profile.education.length > 0 || profile.experience.length > 0);
+
+    return {
+      ready: resumeReady && missingRequired.length === 0,
+      resumeReady,
+      eligibleJobsCount,
+      missingRequired,
+      missingRecommended,
+      fields,
+      values: {
+        fullName: profile.fullName.trim(),
+        email: profile.email.trim(),
+        phone: profile.phone.trim(),
+        location: profile.location.trim(),
+        linkedinUrl: profile.linkedinUrl.trim(),
+        githubUrl: profile.githubUrl.trim(),
+        portfolioUrl: profile.portfolioUrl.trim(),
+        workAuthorization: workAuthValue.trim(),
+        sponsorshipNeeded,
+        noticePeriod: noticeAnswer.trim(),
+        expectedCtc: expectedCtcValue.trim(),
+        graduationYear,
+        relocation: profile.preferences.relocation,
+        remotePreference: profile.preferences.remotePreference,
+      },
+    };
+  }
+
+  savePreflightInfo(input: {
+    fullName?: string;
+    email?: string;
+    phone?: string;
+    location?: string;
+    linkedinUrl?: string;
+    githubUrl?: string;
+    portfolioUrl?: string;
+    workAuthorization?: string;
+    sponsorshipNeeded?: 'no' | 'yes' | 'unsure';
+    noticePeriod?: string;
+    expectedCtc?: string;
+    graduationYear?: string;
+    relocation?: boolean;
+    remotePreference?: 'remote' | 'hybrid' | 'onsite' | 'any';
+  }): AutoApplyPreflightStatus {
+    const current = this.profileVault.getProfile();
+    const normalizeUrl = (raw?: string): string => {
+      const s = (raw ?? '').trim();
+      if (!s) return '';
+      return /^https?:\/\//i.test(s) ? s : `https://${s}`;
+    };
+
+    let education = [...current.education];
+    if (input.graduationYear && /^\d{4}$/.test(input.graduationYear.trim())) {
+      const yr = input.graduationYear.trim();
+      if (education.length > 0) {
+        education = education.map((ed, idx) => (idx === 0 ? { ...ed, endDate: yr } : ed));
+      } else {
+        education = [
+          {
+            id: 'edu-1',
+            school: '',
+            degree: 'B.Tech',
+            field: 'Computer Science',
+            startDate: '',
+            endDate: yr,
+            gpa: '',
+          },
+        ];
+      }
+    }
+
+    const workAuthCombined = (() => {
+      const base = (input.workAuthorization ?? current.preferences.workAuthorization).trim();
+      if (!base) return '';
+      if (input.sponsorshipNeeded === 'no' && !/sponsorship/i.test(base)) {
+        return `${base} (No visa sponsorship required)`;
+      }
+      if (input.sponsorshipNeeded === 'yes' && !/sponsorship/i.test(base)) {
+        return `${base} (Will require visa sponsorship for relocation)`;
+      }
+      return base;
+    })();
+
+    this.profileVault.saveProfile({
+      ...current,
+      fullName: input.fullName?.trim() || current.fullName,
+      email: input.email?.trim() || current.email,
+      phone: input.phone?.trim() ?? current.phone,
+      location: input.location?.trim() ?? current.location,
+      linkedinUrl:
+        input.linkedinUrl !== undefined ? normalizeUrl(input.linkedinUrl) : current.linkedinUrl,
+      githubUrl: input.githubUrl !== undefined ? normalizeUrl(input.githubUrl) : current.githubUrl,
+      portfolioUrl:
+        input.portfolioUrl !== undefined ? normalizeUrl(input.portfolioUrl) : current.portfolioUrl,
+      education,
+      preferences: {
+        ...current.preferences,
+        workAuthorization: workAuthCombined,
+        relocation: input.relocation ?? current.preferences.relocation,
+        remotePreference: input.remotePreference ?? current.preferences.remotePreference,
+      },
+    });
+
+    // Upsert screening Q&A entries in Answer Bank so Playwright fills every form automatically
+    const upsertBankEntry = (
+      category: AnswerBankCategory,
+      question: string,
+      answer: string,
+      tags: string[]
+    ) => {
+      const cleanAns = answer.trim();
+      if (!cleanAns) return;
+      const existing = this.profileVault
+        .listAnswerBank()
+        .find((e) => e.category === category || e.question.toLowerCase() === question.toLowerCase());
+      if (existing) {
+        this.profileVault.updateAnswer(existing.id, { answer: cleanAns, tags });
+      } else {
+        this.profileVault.createAnswer({ question, category, answer: cleanAns, tags });
+      }
+    };
+
+    if (input.noticePeriod?.trim()) {
+      upsertBankEntry(
+        'notice_period',
+        'What is your notice period / earliest start date?',
+        input.noticePeriod.trim(),
+        ['notice', 'availability', 'joining', 'start date']
+      );
+    }
+    if (workAuthCombined) {
+      upsertBankEntry(
+        'visa_status',
+        'What is your current work authorization / visa status?',
+        workAuthCombined,
+        ['visa', 'authorization', 'sponsorship', 'work permit']
+      );
+    }
+    if (input.expectedCtc?.trim()) {
+      upsertBankEntry(
+        'salary',
+        'What are your salary / compensation expectations?',
+        input.expectedCtc.trim(),
+        ['salary', 'ctc', 'compensation', 'stipend', 'expected']
+      );
+    }
+
+    return this.getPreflightStatus();
+  }
+
+  // ---------------------------------------------------------------------------
   // Phase 9: Autonomous One-by-One Auto-Apply & Custom Single-Job Apply
   // ---------------------------------------------------------------------------
 
   getAutonomousStatus(): AutonomousApplyStatus {
     return {
       ...this.autonomousState,
+      remainingCount: Math.max(0, this.autonomousState.totalEligible - this.autonomousState.processedCount),
       recentResults: [...this.autonomousState.recentResults],
     };
   }
@@ -1161,19 +1463,19 @@ export class ApplyEngineService {
         currentJobId: job.id,
         currentJobTitle: job.title,
         currentCompany: job.company,
-        lastMessage: `Tailoring ATS resume & cover letter for ${job.title} at ${job.company}...`,
+        lastMessage: `Tailoring 90+ ATS resume from your Universal Resume for ${job.title} at ${job.company}...`,
         updatedAt: nowIso,
       };
 
       try {
-        // 1. Ensure tailored document exists & auto-approve
-        let existingDocs = this.documentGenerator.listForJob(job.id);
+        // 1. Ensure tailored 90+ ATS document exists (up to 3 refinement passes) & auto-approve
+        const existingDocs = this.documentGenerator.listForJob(job.id);
         let doc = existingDocs[0];
-        if (!doc) {
+        if (!doc || doc.atsScore < 90) {
           doc = await this.documentGenerator.generateForJob({
             jobId: job.id,
             templateId: 'classic-ats',
-            maxIterations: 1,
+            maxIterations: 3,
           });
         }
         if (!doc.approved) {
@@ -1186,11 +1488,13 @@ export class ApplyEngineService {
           return;
         }
 
-        // 2. Apply autonomously in 'auto' mode (no per-job human review gate)
+        // 2. Apply autonomously in 'auto' mode (one-by-one across all eligible jobs)
         this.autonomousState = {
           ...this.autonomousState,
           currentStep: 'applying',
-          lastMessage: `Applying autonomously to ${job.title} at ${job.company}...`,
+          currentAtsScore: Math.round(doc.atsScore),
+          remainingCount: Math.max(0, this.autonomousState.totalEligible - this.autonomousState.processedCount),
+          lastMessage: `Applying to ${job.title} at ${job.company} (ATS ${Math.round(doc.atsScore)}/100)...`,
           updatedAt: this.nowFn().toISOString(),
         };
 
@@ -1216,44 +1520,23 @@ export class ApplyEngineService {
           outcome = 'skipped';
         } else if (item.status === 'succeeded') {
           outcome = 'applied';
-          msg = `Submitted application to ${job.company}.`;
+          msg = `Applied to ${job.company} with ${Math.round(doc.atsScore)}/100 ATS resume.`;
           this.autonomousState.appliedCount += 1;
         } else if (item.status === 'dry_run') {
           outcome = 'dry_run';
-          msg = `Prepared & verified application for ${job.company} (preview mode).`;
+          msg = `Prepared ${Math.round(doc.atsScore)}/100 ATS application for ${job.company} (preview mode).`;
           this.autonomousState.appliedCount += 1;
-          // Mark job applied in preview/dry-run tracking so user sees progress cleanly
           this.db
             .update(jobsTable)
             .set({ status: 'applied' })
             .where(eq(jobsTable.id, job.id))
             .run();
         } else if (item.status === 'needs_human') {
-          // If CAPTCHA / login challenge safety rail tripped, pause safely and alert user
-          if (item.humanPrompt && /captcha|otp|login|unusual/i.test(item.humanPrompt)) {
-            this.autonomousState.needsAttentionCount += 1;
-            const entry: AutonomousApplyResultItem = {
-              jobId: job.id,
-              title: job.title,
-              company: job.company,
-              outcome: 'needs_human',
-              message: item.humanPrompt,
-              timestamp: this.nowFn().toISOString(),
-            };
-            this.autonomousState = {
-              ...this.autonomousState,
-              running: false,
-              currentStep: 'paused_safety',
-              processedCount: this.autonomousState.processedCount + 1,
-              lastMessage: `Safety rail paused Auto-Apply: ${item.humanPrompt}`,
-              updatedAt: this.nowFn().toISOString(),
-              recentResults: [entry, ...this.autonomousState.recentResults].slice(0, 20),
-            };
-            return;
-          }
           outcome = 'needs_human';
           this.autonomousState.needsAttentionCount += 1;
-          msg = item.humanPrompt || 'Form pre-filled; awaiting quick check in Apply Queue.';
+          msg =
+            item.humanPrompt ||
+            'Your 90+ ATS resume is ready — click Review to open the application link.';
         } else if (item.status === 'cancelled') {
           outcome = 'skipped';
           msg = item.lastError || processed.blockedReason || 'Skipped by safety rail.';
@@ -1270,6 +1553,10 @@ export class ApplyEngineService {
           outcome,
           message: msg,
           timestamp: this.nowFn().toISOString(),
+          applyUrl: item?.applyUrl || job.applyUrl || job.canonicalUrl,
+          atsScore: Math.round(doc.atsScore),
+          documentVersionId: doc.id,
+          queueItemId: item?.id ?? queued.id,
         };
 
         this.autonomousState = {
@@ -1288,6 +1575,7 @@ export class ApplyEngineService {
           outcome: 'failed',
           message,
           timestamp: this.nowFn().toISOString(),
+          applyUrl: job.applyUrl || job.canonicalUrl,
         };
         this.autonomousState = {
           ...this.autonomousState,
@@ -1338,7 +1626,7 @@ export class ApplyEngineService {
       jobId: params.jobId,
       templateId,
       customInstructions: params.customAngle?.trim() ?? '',
-      maxIterations: 2,
+      maxIterations: 3,
     });
 
     if (params.customCoverLetter && params.customCoverLetter.trim().length >= 40) {

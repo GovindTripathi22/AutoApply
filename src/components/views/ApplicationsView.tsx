@@ -630,108 +630,44 @@ export function ApplicationsView({
                 <CardContent className="p-5">
                   {activeTab === 'resume' && (
                     <div className="grid grid-cols-1 xl:grid-cols-12 gap-5 items-start">
-                      {/* ATS Safe Resume Document Preview */}
-                      <div className="xl:col-span-7 bg-white text-neutral-900 border border-[var(--border)] rounded-md p-6 shadow-xs space-y-4 text-xs leading-relaxed">
-                        <div className="border-b border-neutral-300 pb-2.5">
-                          <div className="text-lg font-bold text-black">
-                            {activeVersion.resumeContent.fullName}
+                      {/* WYSIWYG Executive ATS-Safe Resume Sheet Preview */}
+                      <div className="xl:col-span-7">
+                        {activeVersion.resumeHtml ? (
+                          <div className="bg-white border border-[var(--border)] rounded-md shadow-xs overflow-hidden">
+                            <iframe
+                              title="Tailored ATS Resume Preview"
+                              srcDoc={activeVersion.resumeHtml}
+                              sandbox="allow-same-origin"
+                              className="w-full h-[880px] bg-white border-0 block"
+                            />
                           </div>
-                          {activeVersion.resumeContent.headline && (
-                            <div className="font-semibold text-neutral-800">
-                              {activeVersion.resumeContent.headline}
-                            </div>
-                          )}
-                          <div className="text-[11px] text-neutral-600 mt-0.5">
-                            {[
-                              activeVersion.resumeContent.email,
-                              activeVersion.resumeContent.phone,
-                              activeVersion.resumeContent.location,
-                              ...activeVersion.resumeContent.links,
-                            ]
-                              .filter(Boolean)
-                              .join(' | ')}
-                          </div>
-                        </div>
-
-                        <div>
-                          <div className="text-[11px] font-bold uppercase tracking-wider border-b border-neutral-800 pb-0.5 mb-1.5">
-                            Summary
-                          </div>
-                          <p>{activeVersion.resumeContent.summary}</p>
-                        </div>
-
-                        <div>
-                          <div className="text-[11px] font-bold uppercase tracking-wider border-b border-neutral-800 pb-0.5 mb-1.5">
-                            Skills
-                          </div>
-                          <p>{activeVersion.resumeContent.skills.join(', ')}</p>
-                        </div>
-
-                        {activeVersion.resumeContent.experience.length > 0 && (
-                          <div>
-                            <div className="text-[11px] font-bold uppercase tracking-wider border-b border-neutral-800 pb-0.5 mb-1.5">
-                              Experience
-                            </div>
-                            <div className="space-y-2.5">
-                              {activeVersion.resumeContent.experience.map((exp) => (
-                                <div key={exp.id}>
-                                  <div className="font-semibold text-black">
-                                    {exp.title} — {exp.company}
-                                    {exp.location ? ` | ${exp.location}` : ''}
-                                  </div>
-                                  <div className="text-[11px] text-neutral-600">
-                                    {exp.startDate} - {exp.current ? 'Present' : exp.endDate}
-                                  </div>
-                                  <ul className="list-disc pl-4 mt-1 space-y-0.5">
-                                    {exp.bullets.map((b, i) => (
-                                      <li key={i}>{b}</li>
-                                    ))}
-                                  </ul>
+                        ) : (
+                          <div className="bg-white text-neutral-900 border border-[var(--border)] rounded-md p-6 shadow-xs space-y-4 text-xs leading-relaxed">
+                            <div className="border-b border-neutral-300 pb-2.5">
+                              <div className="text-lg font-bold text-black">
+                                {activeVersion.resumeContent.fullName}
+                              </div>
+                              {activeVersion.resumeContent.headline && (
+                                <div className="font-semibold text-neutral-800">
+                                  {activeVersion.resumeContent.headline}
                                 </div>
-                              ))}
+                              )}
+                              <div className="text-[11px] text-neutral-600 mt-0.5">
+                                {[
+                                  activeVersion.resumeContent.email,
+                                  activeVersion.resumeContent.phone,
+                                  activeVersion.resumeContent.location,
+                                  ...activeVersion.resumeContent.links,
+                                ]
+                                  .filter(Boolean)
+                                  .join(' | ')}
+                              </div>
                             </div>
-                          </div>
-                        )}
-
-                        {activeVersion.resumeContent.projects.length > 0 && (
-                          <div>
-                            <div className="text-[11px] font-bold uppercase tracking-wider border-b border-neutral-800 pb-0.5 mb-1.5">
-                              Projects
-                            </div>
-                            <div className="space-y-2.5">
-                              {activeVersion.resumeContent.projects.map((proj) => (
-                                <div key={proj.projectId}>
-                                  <div className="font-semibold text-black">
-                                    {proj.title}
-                                    {proj.role ? ` — ${proj.role}` : ''}
-                                    {proj.techStackTags.length > 0
-                                      ? ` (${proj.techStackTags.join(', ')})`
-                                      : ''}
-                                  </div>
-                                  <ul className="list-disc pl-4 mt-1 space-y-0.5">
-                                    {proj.bullets.map((b, i) => (
-                                      <li key={i}>{b}</li>
-                                    ))}
-                                  </ul>
-                                </div>
-                              ))}
-                            </div>
-                          </div>
-                        )}
-
-                        {activeVersion.resumeContent.education.length > 0 && (
-                          <div>
-                            <div className="text-[11px] font-bold uppercase tracking-wider border-b border-neutral-800 pb-0.5 mb-1.5">
-                              Education
-                            </div>
-                            <div className="space-y-1">
-                              {activeVersion.resumeContent.education.map((edu) => (
-                                <div key={edu.id}>
-                                  <span className="font-semibold text-black">{edu.school}</span>
-                                  {edu.degree ? ` — ${edu.degree} ${edu.field}` : ''} (
-                                  {edu.startDate} - {edu.endDate})
-                                </div>
-                              ))}
+                            <div>
+                              <div className="text-[11px] font-bold uppercase tracking-wider border-b border-neutral-800 pb-0.5 mb-1.5">
+                                Summary
+                              </div>
+                              <p>{activeVersion.resumeContent.summary}</p>
                             </div>
                           </div>
                         )}

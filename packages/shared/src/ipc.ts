@@ -8,9 +8,15 @@ import {
   ApplicationTimelineEventSchema,
   ApplicationTrackingRecordSchema,
   ApplyQueueItemRecordSchema,
+  AppNotificationRecordSchema,
   AppSettingsSchema,
   AtsProviderTypeSchema,
   AuditLogRecordSchema,
+  AuthSessionResultSchema,
+  AuthStatusSchema,
+  AuthUserSchema,
+  AutoApplyPreflightInputSchema,
+  AutoApplyPreflightStatusSchema,
   AutonomousApplyStatusSchema,
   AutopilotStatusSummarySchema,
   AutopilotTaskRecordSchema,
@@ -26,6 +32,7 @@ import {
   CreateCalendarEventInputSchema,
   DailyCapUsageSchema,
   DashboardSnapshotSchema,
+  DiscoveryProgressSnapshotSchema,
   DiscoverySyncSummarySchema,
   DocumentJobSummarySchema,
   DocumentVersionRecordSchema,
@@ -294,6 +301,10 @@ export const IPC_CONTRACT = {
       })
       .optional(),
     output: DiscoverySyncSummarySchema,
+  },
+  'discovery:getProgress': {
+    input: EmptyInputSchema,
+    output: DiscoveryProgressSnapshotSchema,
   },
   'discovery:ingestAlert': {
     input: AlertIngestInputSchema,
@@ -907,6 +918,14 @@ export const IPC_CONTRACT = {
     input: EmptyInputSchema,
     output: AutonomousApplyStatusSchema,
   },
+  'apply:getPreflightStatus': {
+    input: EmptyInputSchema,
+    output: AutoApplyPreflightStatusSchema,
+  },
+  'apply:savePreflightInfo': {
+    input: AutoApplyPreflightInputSchema,
+    output: AutoApplyPreflightStatusSchema,
+  },
   'apply:applySingleCustom': {
     input: z.object({
       jobId: z.number().int(),
@@ -953,6 +972,95 @@ export const IPC_CONTRACT = {
       customAngle: z.string().max(500).optional(),
     }),
     output: SlmDraftResultSchema,
+  },
+
+  // Phase 10: Local Authentication, Saved Jobs, Notifications & CSV Export
+  'auth:getStatus': {
+    input: EmptyInputSchema,
+    output: AuthStatusSchema,
+  },
+  'auth:register': {
+    input: z.object({
+      fullName: z.string().trim().min(2, 'Please enter your full name').max(120),
+      email: z.string().trim().email('Please enter a valid email address').max(160),
+      password: z.string().min(8, 'Password must be at least 8 characters').max(128),
+    }),
+    output: AuthSessionResultSchema,
+  },
+  'auth:login': {
+    input: z.object({
+      email: z.string().trim().email('Please enter a valid email address').max(160),
+      password: z.string().min(1, 'Password is required').max(128),
+    }),
+    output: AuthSessionResultSchema,
+  },
+  'auth:resetPassword': {
+    input: z.object({
+      email: z.string().trim().email('Please enter a valid email address').max(160),
+      recoveryKey: z.string().trim().min(8, 'Recovery key is required').max(128),
+      newPassword: z.string().min(8, 'New password must be at least 8 characters').max(128),
+    }),
+    output: AuthSessionResultSchema,
+  },
+  'auth:me': {
+    input: z.object({ token: z.string().optional() }).optional(),
+    output: z.object({ user: AuthUserSchema.nullable() }),
+  },
+  'auth:logout': {
+    input: z.object({ token: z.string().optional() }).optional(),
+    output: z.object({ ok: z.boolean() }),
+  },
+  'auth:updateAccount': {
+    input: z.object({
+      token: z.string().optional(),
+      fullName: z.string().trim().min(2).max(120),
+    }),
+    output: z.object({ user: AuthUserSchema }),
+  },
+  'auth:changePassword': {
+    input: z.object({
+      token: z.string().optional(),
+      currentPassword: z.string().min(1).max(128),
+      newPassword: z.string().min(8, 'New password must be at least 8 characters').max(128),
+    }),
+    output: z.object({ ok: z.boolean(), recoveryKey: z.string() }),
+  },
+  'jobs:listSaved': {
+    input: EmptyInputSchema,
+    output: z.object({ jobIds: z.array(z.number().int()) }),
+  },
+  'jobs:toggleSaved': {
+    input: z.object({
+      jobId: z.number().int(),
+      note: z.string().max(400).optional(),
+    }),
+    output: z.object({
+      jobId: z.number().int(),
+      saved: z.boolean(),
+      savedJobIds: z.array(z.number().int()),
+    }),
+  },
+  'notifications:list': {
+    input: EmptyInputSchema,
+    output: z.object({
+      notifications: z.array(AppNotificationRecordSchema),
+      unreadCount: z.number().int().nonnegative(),
+    }),
+  },
+  'notifications:markRead': {
+    input: z.object({
+      id: z.number().int().optional(),
+      all: z.boolean().optional(),
+    }),
+    output: z.object({ unreadCount: z.number().int().nonnegative() }),
+  },
+  'applications:exportCsv': {
+    input: EmptyInputSchema,
+    output: z.object({
+      fileName: z.string(),
+      csv: z.string(),
+      rowCount: z.number().int().nonnegative(),
+    }),
   },
 } as const;
 

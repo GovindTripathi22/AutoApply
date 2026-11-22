@@ -3,13 +3,31 @@ import { conditionalFetch, conditionalFetchJson } from './http';
 import { cleanHtmlToText } from './normalize';
 import type { Connector, ConnectorQuery, RawJob } from './types';
 
+const QUERY_STOP_WORDS = new Set([
+  'the',
+  'and',
+  'for',
+  'with',
+  'role',
+  'job',
+  'jobs',
+  'or',
+  'of',
+  'in',
+  'at',
+]);
+
 function matchesQueryTerms(text: string, keywords: string): boolean {
-  const q = keywords.trim().toLowerCase();
-  if (!q) return true;
-  const terms = q
-    .split(/[\s,]+/)
+  const cleaned = keywords
+    .replace(/https?:\/\/\S+/gi, ' ')
+    .replace(/\b(?:github|linkedin|gitlab)\.com\/\S+/gi, ' ')
+    .trim()
+    .toLowerCase();
+  if (!cleaned) return true;
+  const terms = cleaned
+    .split(/[\s,/|]+/)
     .map((t) => t.trim())
-    .filter((t) => t.length >= 2);
+    .filter((t) => t.length >= 2 && !QUERY_STOP_WORDS.has(t));
   if (terms.length === 0) return true;
   const hay = text.toLowerCase();
   return terms.some((t) => hay.includes(t));
@@ -94,9 +112,15 @@ export class RemotiveConnector implements Connector {
   readonly requiresAuthOrKey = false;
 
   async fetchNew(since: Date | null, query: ConnectorQuery): Promise<RawJob[]> {
-    const searchParam = query.keywords.trim()
-      ? `?search=${encodeURIComponent(query.keywords.trim())}`
-      : '';
+    const isTechQuery =
+      !query.keywords.trim() ||
+      /\b(software|engineer|developer|full[-\s]?stack|frontend|backend|react|node|python|typescript|javascript|ai|ml|data|intern|sde|devops)\b/i.test(
+        query.keywords
+      );
+    const endpoint = isTechQuery
+      ? 'https://remotive.com/api/remote-jobs?category=software-dev&limit=80'
+      : `https://remotive.com/api/remote-jobs?search=${encodeURIComponent(query.keywords.trim().split(/[\s,]+/)[0] ?? '')}&limit=60`;
+
     const res = await conditionalFetchJson<{
       jobs?: Array<{
         id: number;
@@ -107,8 +131,9 @@ export class RemotiveConnector implements Connector {
         salary?: string;
         publication_date?: string;
         description?: string;
+        tags?: string[];
       }>;
-    }>(`https://remotive.com/api/remote-jobs${searchParam}`, {
+    }>(endpoint, {
       etag: query.etag,
       lastModified: query.lastModified,
       fetchFn: query.fetchFn,
@@ -128,7 +153,8 @@ export class RemotiveConnector implements Connector {
         if (since && j.publication_date && Date.parse(j.publication_date) < since.getTime()) {
           return false;
         }
-        return true;
+        const hay = `${j.title} ${j.company_name} ${(j.tags ?? []).join(' ')} ${j.description ?? ''}`;
+        return matchesQueryTerms(hay, query.keywords);
       })
       .slice(0, 60)
       .map((j) => ({

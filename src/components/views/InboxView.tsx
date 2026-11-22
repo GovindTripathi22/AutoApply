@@ -48,6 +48,7 @@ import { WeeklyAnalyticsPanel } from './inbox/WeeklyAnalyticsPanel';
 interface InboxViewProps {
   settings: AppSettings;
   onRefreshStats: () => Promise<void>;
+  onExportCsv?: () => Promise<void>;
 }
 
 type InboxTab = 'kanban' | 'emails' | 'analytics';
@@ -120,7 +121,7 @@ function downloadTextFile(fileName: string, content: string, mime = 'text/calend
   URL.revokeObjectURL(url);
 }
 
-export function InboxView({ settings, onRefreshStats }: InboxViewProps) {
+export function InboxView({ settings, onRefreshStats, onExportCsv }: InboxViewProps) {
   const [activeTab, setActiveTab] = useState<InboxTab>('kanban');
   const [boardItems, setBoardItems] = useState<ApplicationBoardItem[]>([]);
   const [emails, setEmails] = useState<InboxEmailRecord[]>([]);
@@ -577,6 +578,23 @@ export function InboxView({ settings, onRefreshStats }: InboxViewProps) {
             />
           )}
 
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={() => {
+              if (onExportCsv) {
+                void onExportCsv();
+              } else {
+                void ipcClient.invoke('applications:exportCsv').then((res) => {
+                  downloadTextFile(res.fileName, res.csv, 'text/csv;charset=utf-8');
+                  setFeedback(`Exported ${res.rowCount} application(s) to ${res.fileName}.`);
+                });
+              }
+            }}
+          >
+            <Download className="h-3.5 w-3.5" />
+            Export CSV
+          </Button>
           <Button
             variant="outline"
             size="sm"

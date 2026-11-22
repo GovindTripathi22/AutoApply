@@ -263,9 +263,141 @@ describe('Phase 9: Relative Posted Time, Local SLM Engine, Autonomous Auto-Apply
     expect(finalStatus.running).toBe(false);
     expect(finalStatus.processedCount).toBeGreaterThanOrEqual(1);
     expect(['completed', 'stopped', 'paused_safety']).toContain(finalStatus.currentStep);
+    expect(finalStatus.recentResults.length).toBeGreaterThanOrEqual(1);
+    expect(finalStatus.recentResults[0].applyUrl).toBeTruthy();
+    expect(finalStatus.recentResults[0].atsScore).toBeGreaterThan(0);
+    expect(finalStatus.recentResults[0].documentVersionId).toBeGreaterThan(0);
+    expect(finalStatus.recentResults[0].queueItemId).toBeGreaterThan(0);
 
     // Stopping when idle is safe and idempotent
     const stopped = await dispatchIpc(runtime, 'apply:stopAutonomous');
     expect(stopped.running).toBe(false);
+  });
+
+  it('builds a custom 90+ ATS resume from a comprehensive Universal Resume in 2-3 passes with zero fabrication', async () => {
+    const dir = makeTempDir();
+    const runtime = createCoreRuntime({
+      dbPath: path.join(dir, 'phase9-ats90.db'),
+      logPath: path.join(dir, 'phase9-ats90.log'),
+      renderPdfFn: async ({ outputPath }) => {
+        const buf = Buffer.from('%PDF-1.4\n%AutoApply 90+ ATS test pdf\n');
+        fs.mkdirSync(path.dirname(outputPath), { recursive: true });
+        fs.writeFileSync(outputPath, buf);
+        return buf;
+      },
+      getPlatformInfo: () => ({
+        runtime: 'web',
+        platform: 'linux',
+        traySupported: false,
+        safeStorageAvailable: false,
+      }),
+    });
+
+    // Offline LLM -> tests deterministic 3-pass Universal Resume refinement engine
+    vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('ECONNREFUSED'));
+
+    runtime.profileVault.saveProfile({
+      fullName: 'Govind Tiwari',
+      email: 'govindtripathi662@gmail.com',
+      phone: '+91 98765 43210',
+      location: 'Lucknow, India',
+      linkedinUrl: 'https://linkedin.com/in/govindtiwari',
+      githubUrl: 'https://github.com/govindtiwari',
+      headline: 'B.Tech Computer Science Student · Full-Stack TypeScript, React, Node.js & SQL',
+      summary:
+        'Computer Science student (Class of 2027) building scalable REST APIs, React frontends, SQL databases, and automated CI/CD testing pipelines with Docker and Git.',
+      education: [
+        {
+          id: 'edu-1',
+          school: 'Institute of Engineering and Technology, Lucknow',
+          degree: 'B.Tech',
+          field: 'Computer Science and Engineering',
+          startDate: '2023-08',
+          endDate: '2027-05',
+          gpa: '8.7/10',
+        },
+      ],
+      experience: [],
+      preferences: {
+        workAuthorization: 'India & Remote',
+        noticePeriod: 'Immediate',
+        currentCtc: '',
+        expectedCtc: '',
+        salaryFloor: null,
+        currency: 'USD',
+        preferredLocations: ['Remote', 'India'],
+        relocation: true,
+        remotePreference: 'any',
+        targetRoles: ['Software Engineer Intern', 'Full-Stack Developer'],
+        blacklistCompanies: [],
+        blacklistKeywords: [],
+      },
+    });
+
+    const skills = [
+      'TypeScript',
+      'JavaScript',
+      'React',
+      'Node.js',
+      'Express',
+      'SQL',
+      'PostgreSQL',
+      'Tailwind CSS',
+      'REST APIs',
+      'Git',
+      'Docker',
+      'Unit Testing',
+    ];
+    for (const s of skills) {
+      await runtime.profileVault.upsertSkill({ name: s, category: 'Framework', years: 1 });
+    }
+
+    await runtime.projectVault.createProject({
+      title: 'CloudNotes Collaborative Workspace',
+      oneLineSummary: 'Real-time TypeScript, React, Node.js, and PostgreSQL study platform.',
+      detailedDescription:
+        'Built full-stack TypeScript and React web application backed by Node.js REST APIs, PostgreSQL database indexing, Docker containers, and GitHub Actions CI/CD.',
+      techStackTags: ['TypeScript', 'React', 'Node.js', 'PostgreSQL', 'Docker', 'REST APIs'],
+      metricsImpact: [
+        'Engineered real-time collaborative editor serving 450+ active students with 99.8% uptime',
+        'Reduced PostgreSQL API response latency by 42% through composite indexing and query batching',
+        'Automated 60+ unit and integration tests in CI/CD, cutting regression bugs by 55%',
+      ],
+    });
+
+    await runtime.projectVault.createProject({
+      title: 'DevTrack Issue & Sprint Board',
+      oneLineSummary: 'Responsive React, TypeScript, and Express project tracker.',
+      detailedDescription:
+        'Designed accessible Tailwind CSS UI and Express REST API with role-based auth and SQLite/SQL persistence.',
+      techStackTags: ['React', 'TypeScript', 'Express', 'SQL', 'Tailwind CSS', 'Git'],
+      metricsImpact: [
+        'Shipped 18 reusable React components improving frontend Lighthouse performance score to 98/100',
+        'Implemented clean REST API pagination handling 10,000+ task records in under 45ms',
+      ],
+    });
+
+    const job = await dispatchIpc(runtime, 'jobs:createManual', {
+      title: 'Full-Stack Software Engineer Intern',
+      company: 'Horizon DevTools',
+      location: 'Remote',
+      remoteType: 'remote',
+      applyUrl: 'https://horizon.example.com/apply',
+      description:
+        'We are hiring a Full-Stack Software Engineer Intern to build modern React and TypeScript web applications, Node.js REST APIs, and PostgreSQL SQL queries. Experience with Git, Docker, Tailwind CSS, and unit testing is strongly preferred.',
+    });
+
+    const doc = await dispatchIpc(runtime, 'documents:generate', {
+      jobId: job.id,
+      templateId: 'classic-ats',
+      maxIterations: 3,
+    });
+
+    expect(doc.atsScore).toBeGreaterThanOrEqual(90);
+    expect(doc.truthfulness.passed).toBe(true);
+    expect(doc.resumeContent.projects.length).toBeGreaterThanOrEqual(2);
+    // Quantified metrics preserved cleanly
+    const allBullets = doc.resumeContent.projects.flatMap((p) => p.bullets).join(' ');
+    expect(allBullets).toMatch(/450\+|42%|98\/100/);
   });
 });

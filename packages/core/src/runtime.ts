@@ -2,6 +2,7 @@ import path from 'path';
 import type { BrowserScrapeFn } from '@autoapply/connectors';
 import type { InboxNotificationAlert, PlatformInfo } from '@autoapply/shared';
 import { ApplyEngineService, PlatformAuthService, type EmailSendFn } from './apply';
+import { AuthService } from './auth/authService';
 import { AutopilotService } from './autopilot';
 import { BackupService } from './backup';
 import { createDatabase, type DatabaseContext } from './db/client';
@@ -38,6 +39,7 @@ export interface CoreRuntime {
   autopilot: AutopilotService;
   backup: BackupService;
   slm: LocalSlmService;
+  auth: AuthService;
   getPlatformInfo: () => PlatformInfo;
   onTrayBackgroundChange?: (enabled: boolean) => void;
   onLaunchAtLoginChange?: (enabled: boolean) => void;
@@ -194,6 +196,12 @@ export function createCoreRuntime(options: {
     fetchFn: options.fetchFn,
   });
 
+  const auth = new AuthService({
+    db: dbCtx.db,
+    profileVault,
+    logger,
+  });
+
   profileVault.ensureDefaultAnswerTemplates();
   autopilot.recoverOnStartupOrWake();
 
@@ -222,6 +230,7 @@ export function createCoreRuntime(options: {
     autopilot,
     backup,
     slm,
+    auth,
     getPlatformInfo: options.getPlatformInfo,
     onTrayBackgroundChange: options.onTrayBackgroundChange,
     onLaunchAtLoginChange: options.onLaunchAtLoginChange,

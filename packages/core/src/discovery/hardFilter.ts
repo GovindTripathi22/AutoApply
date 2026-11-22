@@ -6,6 +6,20 @@ export interface HardFilterResult {
   reasons: string[];
 }
 
+export function stripHtmlForFiltering(raw: string): string {
+  if (!raw) return '';
+  return raw
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;|&apos;/gi, "'")
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&amp;/gi, '&')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
 const SCAM_OR_SPAM_PATTERNS: Array<{ pattern: RegExp; reason: string }> = [
   {
     pattern:
@@ -21,6 +35,11 @@ const SCAM_OR_SPAM_PATTERNS: Array<{ pattern: RegExp; reason: string }> = [
     pattern:
       /\b(mlm|multi[-\s]?level\s+marketing|pyramid\s+scheme|network\s+marketing|100%\s+commission|commission[-\s]?only|unlimited\s+earning\s+potential|earn\s+\$?\d{3,5}\s*(?:per|a|\/)\s*(?:day|week))\b/i,
     reason: 'Non-genuine / commission-only / unrealistic income claim',
+  },
+  {
+    pattern:
+      /\b(don['’]t\s+see\s+(?:the\s+right|your)\s+role|join\s+our\s+talent\s+(?:community|network|pool)|general\s+interest\s+application|speculative\s+application)\b/i,
+    reason: 'Generic talent community / placeholder listing rather than an active opening',
   },
 ];
 
@@ -46,10 +65,11 @@ interface UnrelatedRoleFamily {
 
 const UNRELATED_ROLE_FAMILIES: UnrelatedRoleFamily[] = [
   {
-    label: 'Sales / Account Executive',
+    label: 'Sales / Account Executive / Solutions / Customer Engineering',
     titlePattern:
-      /\b(account\s+executive|account\s+manager|sales\s+(?:rep|representative|development|associate|director|lead|manager)|business\s+development|bdr|sdr|inside\s+sales|enterprise\s+sales)\b/i,
-    candidateAllowedPattern: /\b(sales|account\s+executive|business\s+development|bdr|sdr|revenue|gtm)\b/i,
+      /\b(account\s+executive|account\s+manager|account\s+development\s+representative|client\s+executive|sales\s+(?:rep|representative|development|associate|director|lead|manager|engineer)|business\s+development|bdr|sdr|adr\b|inside\s+sales|enterprise\s+sales|gtm\s+leader|go-to-market|customer\s+engineer(?:ing)?|solutions?\s+(?:engineer|consultant|architect)|commercial\s+solutions|presales|pre-sales|junior\s+ae\b)\b/i,
+    candidateAllowedPattern:
+      /\b(sales|account\s+executive|business\s+development|bdr|sdr|revenue|gtm|solutions\s+engineer|customer\s+engineer|presales)\b/i,
   },
   {
     label: 'Customer Support / Helpdesk',
@@ -64,51 +84,57 @@ const UNRELATED_ROLE_FAMILIES: UnrelatedRoleFamily[] = [
     candidateAllowedPattern: /\b(recruit|talent|human\s+resources|people\s+ops|hr)\b/i,
   },
   {
-    label: 'Finance / Accounting / Legal',
+    label: 'Finance / Accounting / GRC / Compliance / Legal',
     titlePattern:
-      /\b(accountant|bookkeeper|controller|payroll|tax\s+(?:manager|associate)|financial\s+analyst|general\s+counsel|paralegal|attorney|legal\s+counsel)\b/i,
-    candidateAllowedPattern: /\b(accountant|finance|cpa|payroll|tax|legal|counsel|attorney)\b/i,
+      /\b(accountant|accounting|revenue\s+accounting|financial\s+reporting|bookkeeper|controller|payroll|tax\s+(?:manager|associate)|financial\s+analyst|finance\s*(?:&|and)\s*billing|billing\s+(?:associate|specialist|coordinator)|grc\s+analyst|compliance\s+(?:officer|analyst|manager|specialist|lead|director)|mlro\b|anti-money\s+laundering|aml\s+(?:officer|analyst)|risk\s+analyst|royalty\s+operations|general\s+counsel|legal\s+(?:engineering\s+)?counsel|paralegal|attorney)\b/i,
+    candidateAllowedPattern:
+      /\b(accountant|accounting|finance|billing|cpa|payroll|tax|grc|compliance|mlro|aml|audit|legal|counsel|attorney|royalty)\b/i,
   },
   {
-    label: 'Marketing / Content / Social Media',
+    label: 'Marketing / Content / Enablement / Creative Retouching',
     titlePattern:
-      /\b(social\s+media|content\s+(?:writer|marketing|strategist)|copywriter|seo\s+specialist|brand\s+manager|growth\s+marketer|digital\s+marketing)\b/i,
-    candidateAllowedPattern: /\b(marketing|seo|copywriter|content|brand|growth)\b/i,
+      /\b(social\s+media|content\s+(?:writer|marketing|strategist|reviewer|moderator|enablement)|sales\s+enablement|copywriter|freelance\s+writer|seo\s+specialist|brand\s+manager|growth\s+marketer|digital\s+marketing|retoucher|photo\s+editor|video\s+editor)\b/i,
+    candidateAllowedPattern: /\b(marketing|seo|copywriter|content|enablement|brand|growth|editorial|retouch|photo\s+edit|video\s+edit)\b/i,
   },
   {
-    label: 'Operations / Admin / Warehouse / Healthcare / Field Technician',
+    label: 'Data Annotation / AI Content Rater Gig',
     titlePattern:
-      /\b(executive\s+assistant|office\s+manager|receptionist|warehouse|delivery\s+driver|truck\s+driver|forklift|registered\s+nurse|nurse|pharmacist|physical\s+therapist|patient\s+engagement|clinical\s+coordinator|medical\s+assistant|(?:robot\s+)?delivery\s+technician|field\s+technician|service\s+technician|maintenance\s+technician|repair\s+technician)\b/i,
-    candidateAllowedPattern: /\b(assistant|office|warehouse|driver|nurse|clinical|medical|logistics|patient|health|technician|robotics)\b/i,
+      /\b(video\s+annotation|data\s+annotat(?:or|ion)|ai\s+trainer|search\s+quality\s+rater|ai\s+data\s+rater|audio\s+transcriber|transcriptionist)\b/i,
+    candidateAllowedPattern: /\b(annotat|rater|transcrib|content\s+moderat)\b/i,
   },
   {
-    label: 'Civil / Transport / Urban Planning',
+    label: 'Operations / Admin / Warehouse / Healthcare / Field & AV Technician',
     titlePattern:
-      /\b(transport\s+planner|urban\s+planner|town\s+planner|structural\s+engineer|civil\s+engineer|architectural\s+technician)\b/i,
-    candidateAllowedPattern: /\b(transport|urban|civil|structural|architecture|cad)\b/i,
+      /\b(executive\s+assistant|office\s+(?:manager|assistant)|administrative\s+assistant|virtual\s+assistant|data\s+entry|receptionist|warehouse|delivery\s+driver|truck\s+driver|forklift|registered\s+nurse|nurse|pharmacist|physical\s+therapist|therapist|psychologist|counselor|clinician|physician|md\/do|per\s+diem.*(?:np|md|do|clinician)|patient\s+engagement|clinical\s+coordinator|medical\s+assistant|(?:robot\s+)?delivery\s+technician|field\s+technician|service\s+technician|maintenance\s+technician|repair\s+technician|av\s+engineer|audio\s*visual|broadcast\s+engineer|business\s+operations|revenue\s+operations|sales\s+operations)\b/i,
+    candidateAllowedPattern:
+      /\b(assistant|office|admin|warehouse|driver|nurse|clinical|clinician|physician|therapist|medical|logistics|patient|health|technician|robotics|audio\s*visual|av\s+engineer)\b/i,
+  },
+  {
+    label: 'Civil / Construction / Transport / Urban Planning',
+    titlePattern:
+      /\b(transport\s+planner|urban\s+planner|town\s+planner|structural\s+engineer|civil\s+engineer|architectural\s+technician|draftsperson|construction\s+drawings|cad\s+drafter)\b/i,
+    candidateAllowedPattern: /\b(transport|urban|civil|structural|architecture|cad|draftsperson|construction)\b/i,
   },
   {
     label: 'Product / Partner / Project Admin Operations',
     titlePattern:
       /\b(director\s+of\s+product\s+management|product\s+manager|produktmanager|projektassistenz|projektleiter|partner\s+operations|marketing\s+automation|agentic\s+marketing)\b/i,
-    candidateAllowedPattern: /\b(product\s+manag|partner\s+ops|partner\s+operations|pm|marketing\s+automation)\b/i,
+    candidateAllowedPattern:
+      /\b(product\s+manag|partner\s+ops|partner\s+operations|pm|marketing\s+automation)\b/i,
   },
   {
     label: 'Non-English Regional / Vocational / Electrical Trade Role',
     titlePattern:
-      /(?:\(\s*[mwfdx]\s*\/\s*[mwfdx]\s*\/\s*[mwfdx]\s*\)|\b(werkstudent\*?in?|ausbildung|elektroniker|elektrotechnik|energietechnik|maschinenbau|ingenieur|schwerpunkt|entwickler|vertrieb|anlagenbau|technischer\s+zeichner|praktikum|kaufmann)\b)/i,
-    candidateAllowedPattern: /\b(germany|berlin|munich|deutsch|german|werkstudent|electrical|mechanical)\b/i,
+      /(?:\(\s*[mwfdx]\s*\/\s*[mwfdx]\s*\/\s*[mwfdx]\s*\)|\(\s*mensch\s*\)|\b(werkstudent\*?in?|ausbildung|elektroniker|elektrotechnik|energietechnik|maschinenbau|ingenieur|schwerpunkt|entwickler|vertrieb|anlagenbau|technischer\s+zeichner|praktikum|kaufmann|speditionskaufmann|spezialist|qualifizierung|softwarevalidierung|sachbearbeiter|mitarbeiter|berater|steuerfachangestellte)\b)/i,
+    candidateAllowedPattern:
+      /\b(germany|berlin|munich|deutsch|german|werkstudent|electrical|mechanical)\b/i,
   },
   {
-    label: 'Sales / Account Executive / PreSales',
+    label: 'Product / UX Design',
     titlePattern:
-      /\b(account\s+executive|junior\s+ae\b|sales\s+representative|sdr\b|bdr\b|presales\s+solutions|pre-sales)\b/i,
-    candidateAllowedPattern: /\b(account\s+executive|sales|presales|sdr|bdr)\b/i,
-  },
-  {
-    label: 'Legal / Counsel',
-    titlePattern: /\b(legal\s+(?:engineering\s+)?counsel|general\s+counsel|attorney|paralegal)\b/i,
-    candidateAllowedPattern: /\b(legal|counsel|attorney|law|paralegal)\b/i,
+      /\b(product\s+designer|ux\s+designer|ui\/ux\s+designer|graphic\s+designer|brand\s+designer)\b/i,
+    candidateAllowedPattern:
+      /\b(designer|ux|ui\/ux|figma|product\s+design|graphic\s+design)\b/i,
   },
 ];
 
@@ -123,7 +149,7 @@ export function evaluateJobGenuineness(
   const reasons: string[] = [];
   const title = (job.title ?? '').trim();
   const company = (job.company ?? '').trim();
-  const description = (job.description ?? '').trim();
+  const description = stripHtmlForFiltering(job.description ?? '');
   const combined = `${title}\n${description}`;
 
   if (!title || title.length < 2) {
@@ -157,12 +183,18 @@ export function evaluateJobGenuineness(
     }
   }
 
-  // Reject stale postings older than 60 days when a valid postedAt date exists
+  // Reject stale postings older than 60 days (allow 180 days for rolling ATS campus/internship/fellowship programs)
   if (job.postedAt) {
     const postedMs = Date.parse(job.postedAt);
     if (Number.isFinite(postedMs)) {
       const ageDays = (Date.now() - postedMs) / (1000 * 60 * 60 * 24);
-      if (ageDays > 60) {
+      const isRollingEntryBoard =
+        ['greenhouse', 'lever', 'ashby'].includes((job.source ?? '').toLowerCase()) &&
+        /\b(intern|internship|early\s+career|new\s*grad|graduate|fellows?\s+program|campus)\b/i.test(
+          title
+        );
+      const maxAgeDays = isRollingEntryBoard ? 180 : 60;
+      if (ageDays > maxAgeDays) {
         reasons.push(`Posting appears expired (posted ${Math.round(ageDays)} days ago)`);
       }
     }
@@ -204,32 +236,155 @@ export function estimateCandidateYears(
   return Math.max(maxSkillYears, Math.round(expYears * 10) / 10);
 }
 
-export function extractYearsRangeFromText(text: string): {
+const NON_EXPERIENCE_YEAR_CONTEXT_RE =
+  /\b(?:founded|established|ago|consecutive|residency|lived\s+in|history|warranty|grant|cohort|last\s+\d|past\s+\d|within\s+the\s+(?:last|past)|under\s+\d|less\s+than\s+\d|age|old|retention|vesting|cliff|pto|vacation|leave|sabbatical)\b/i;
+
+export function extractYearsRangeFromText(rawText: string): {
   minYears: number | null;
   maxYears: number | null;
 } {
-  const rangeMatch = text.match(/\b(\d{1,2})\s*(?:-|to|–)\s*(\d{1,2})\s*\+?\s*years?\b/i);
-  if (rangeMatch) {
-    const min = Number(rangeMatch[1]);
-    const max = Number(rangeMatch[2]);
-    if (min <= 30 && max <= 40 && max >= min) {
+  const text = stripHtmlForFiltering(rawText);
+  if (!text) return { minYears: null, maxYears: null };
+
+  // 1. Explicit range e.g. "2-5 years", "3 to 5+ yrs", "3–6 years of experience"
+  const rangeMatches = Array.from(
+    text.matchAll(/\b(\d{1,2})\s*(?:-|to|–|—)\s*(\d{1,2})\s*\+?\s*(?:years?|yrs?)\b/gi)
+  );
+  for (const m of rangeMatches) {
+    const idx = m.index ?? 0;
+    const ctx = text.slice(Math.max(0, idx - 35), Math.min(text.length, idx + m[0].length + 45));
+    if (NON_EXPERIENCE_YEAR_CONTEXT_RE.test(ctx)) continue;
+    const min = Number(m[1]);
+    const max = Number(m[2]);
+    if (min >= 0 && min <= 25 && max <= 35 && max >= min) {
       return { minYears: min, maxYears: max };
     }
   }
 
-  const singleMatches = Array.from(
-    text.matchAll(/\b(\d{1,2})\s*\+?\s*years?\s+(?:of\s+)?(?:experience|exp|software|engineering|professional)/gi)
-  );
-  if (singleMatches.length > 0) {
-    const mins = singleMatches
-      .map((m) => Number(m[1]))
-      .filter((n) => Number.isFinite(n) && n >= 0 && n <= 25);
-    if (mins.length > 0) {
-      return { minYears: Math.min(...mins), maxYears: null };
+  // 2. Single / minimum / bracketed phrasings:
+  //    "4+ years in offensive security", "5+ years of engineering", "3+ years supporting/building/developing/working",
+  //    "at least 3 years", "minimum of 2 years", "Experience: 4+ years", "[3yrs]", "(4+ yrs)"
+  const patterns: RegExp[] = [
+    /\b(?:at\s+least|minimum(?:\s+of)?|min\.?|requires?|with)\s+(\d{1,2})\s*\+?\s*(?:years?|yrs?)\b/gi,
+    /\b(\d{1,2})\s*\+\s*(?:years?|yrs?)\s*(?:of\s+|in\s+|building\b|developing\b|working\b|supporting\b|leading\b|managing\b|designing\b|shipping\b|coding\b|programming\b|software\b|engineering\b|experience\b|exp\b|hands-on\b|industry\b|professional\b|relevant\b|production\b|commercial\b|technical\b|with\b)/gi,
+    /\b(\d{1,2})\s*\+?\s*(?:years?|yrs?)(?:'s|’s)?\s+(?:of\s+)?(?:[a-z0-9/+#-]+\s+){0,3}(?:experience|exp\b|background|track\s+record)\b/gi,
+    /\bexperience\s*[:\-–]\s*(\d{1,2})\s*\+?\s*(?:years?|yrs?)\b/gi,
+    /[\[(]\s*(\d{1,2})\s*\+?\s*yrs?\s*[\])]/gi,
+  ];
+
+  const foundMins: number[] = [];
+  for (const re of patterns) {
+    for (const m of text.matchAll(re)) {
+      const idx = m.index ?? 0;
+      const ctx = text.slice(Math.max(0, idx - 35), Math.min(text.length, idx + m[0].length + 35));
+      if (NON_EXPERIENCE_YEAR_CONTEXT_RE.test(ctx)) continue;
+      const num = Number(m[1]);
+      if (Number.isFinite(num) && num >= 1 && num <= 25) {
+        foundMins.push(num);
+      }
     }
   }
 
+  if (foundMins.length > 0) {
+    return { minYears: Math.min(...foundMins), maxYears: null };
+  }
+
   return { minYears: null, maxYears: null };
+}
+
+export interface JobSenioritySignals {
+  level: 'intern' | 'junior' | 'mid' | 'senior' | 'staff' | 'lead' | 'unknown';
+  explicitEntry: boolean;
+  antiEntryInDescription: boolean;
+  seniorCue: string | null;
+}
+
+export function detectJobSeniority(title: string, rawDescription: string): JobSenioritySignals {
+  const titleClean = title.trim();
+  const titleLower = titleClean.toLowerCase();
+  const descPlain = stripHtmlForFiltering(rawDescription);
+  const descLower = descPlain.toLowerCase();
+
+  const explicitEntryTitle =
+    /\b(intern|internship|co-?op|junior|jr\.?|entry[\s-]?level|fresher|new\s*grad|graduate|early\s+career|trainee|apprentice|fellows?\s+program|campus)\b/i.test(
+      titleLower
+    );
+
+  const explicitEntryDesc =
+    /\b(regardless\s+of\s+previous\s+experience|open\s+to\s+(?:students|new\s+grads?|recent\s+graduates?|entry[\s-]?level)|no\s+prior\s+(?:industry\s+)?experience\s+required)\b/i.test(
+      descLower
+    );
+
+  const explicitEntry = explicitEntryTitle || explicitEntryDesc;
+
+  // Explicit exclusion of entry-level / interns / new grads in description
+  const antiEntryMatch = descPlain.match(
+    /\b(not\s+intended\s+for\s+(?:internship|interns|new\s+grad|entry[\s-]?level)[^.\n]{0,60}|not\s+an?\s+(?:entry[\s-]?level|junior|intern(?:ship)?)\s+(?:role|position)|intended\s+for\s+experienced\s+engineers|demonstrated\s+industry\s+experience\s+(?:designing|building|deploying)|technical\s+founder\s+or\s+a\s+staff-?level\s+engineer|looking\s+for\s+a\s+(?:bold,\s+strategic,\s+and\s+execution-oriented\s+)?(?:senior|staff|principal|lead)\b[^.\n]{0,40}|senior\s+manager|senior\s+executive|seasoned\s+(?:software\s+)?engineer|proven\s+industry\s+experience|solid\s+experience\s+building\s+and\s+running\s+[^.\n]{0,45}in\s+production|built\s+and\s+operated\s+distributed[^.\n]{0,45}in\s+production|extensive\s+years\s+of\s+(?:hands-on\s+)?industry|recognized\s+as\s+a\s+thought\s+leader|extensive\s+experience\s+(?:building|architecting|leading|designing))\b/i
+  );
+
+  // Title-based seniority patterns (careful NOT to match "Fellows Program" as "Fellow")
+  const isFellowsProgram = /\bfellows?\s+program\b/i.test(titleLower);
+  const staffMatch = titleLower.match(
+    /\b(staff|principal|distinguished|architect|member\s+of\s+technical\s+staff|mts\b)\b/i
+  );
+  const execLeadMatch = titleLower.match(
+    /\b(director|vp\b|vice\s+president|chief\b|cto\b|head\s+of|engineering\s+manager|manager|tech\s+lead|team\s+lead|\blead\b|leader|founding)\b/i
+  );
+  const seniorMatch = titleLower.match(
+    /\b(senior|sr\.?|mid[-\s]?senior|experienced|sde\s*[-–]?\s*(?:2|3|4|ii|iii|iv)|swe\s*[-–]?\s*(?:2|3|ii|iii)|engineer\s+(?:2|3|4|ii|iii|iv|v)|developer\s+(?:2|3|ii|iii)|level\s+[2-6]|l[4-7]\b|ic[3-6]\b|\biii\b|\biv\b)\b/i
+  );
+  const fellowExecMatch = !isFellowsProgram ? titleLower.match(/\b(fellow)\b/i) : null;
+  const midMatch = titleLower.match(/\b(mid[-\s]?level|\bii\b)\b/i);
+
+  if (/\b(intern|internship|co-?op)\b/i.test(titleLower)) {
+    return { level: 'intern', explicitEntry: true, antiEntryInDescription: false, seniorCue: null };
+  }
+
+  if (staffMatch && !explicitEntryTitle) {
+    return {
+      level: 'staff',
+      explicitEntry: false,
+      antiEntryInDescription: Boolean(antiEntryMatch),
+      seniorCue: staffMatch[0],
+    };
+  }
+  if ((execLeadMatch || fellowExecMatch) && !explicitEntryTitle) {
+    return {
+      level: 'lead',
+      explicitEntry: false,
+      antiEntryInDescription: Boolean(antiEntryMatch),
+      seniorCue: (execLeadMatch ?? fellowExecMatch)![0],
+    };
+  }
+  if (seniorMatch && !explicitEntryTitle) {
+    return {
+      level: 'senior',
+      explicitEntry: false,
+      antiEntryInDescription: Boolean(antiEntryMatch),
+      seniorCue: seniorMatch[0],
+    };
+  }
+  if (antiEntryMatch && !explicitEntry) {
+    return {
+      level: 'senior',
+      explicitEntry: false,
+      antiEntryInDescription: true,
+      seniorCue: antiEntryMatch[0].slice(0, 65),
+    };
+  }
+  if (explicitEntry) {
+    return { level: 'junior', explicitEntry: true, antiEntryInDescription: false, seniorCue: null };
+  }
+  if (midMatch) {
+    return {
+      level: 'mid',
+      explicitEntry: false,
+      antiEntryInDescription: false,
+      seniorCue: midMatch[0],
+    };
+  }
+
+  return { level: 'unknown', explicitEntry: false, antiEntryInDescription: false, seniorCue: null };
 }
 
 export interface CandidateLevelInfo {
@@ -287,7 +442,7 @@ export function detectCandidateLevel(
 
   const isFresherOrEntry =
     hasFutureGraduation ||
-    hasFresherCue ||
+    (hasFresherCue && profile.experience.length === 0) ||
     (hasExplicitYearsSignal && effectiveYears <= 1.5 && !hasSeniorTargetCue);
 
   return {
@@ -325,9 +480,10 @@ export function evaluateHardFilters(params: {
     reasons.push(...genuineCheck.reasons);
   }
 
+  const plainDesc = stripHtmlForFiltering(job.description);
   const companyLower = job.company.toLowerCase();
   const titleLower = job.title.toLowerCase();
-  const textLower = `${job.title}\n${job.description}`.toLowerCase();
+  const textLower = `${job.title}\n${plainDesc}`.toLowerCase();
   const locLower = job.location.toLowerCase();
 
   // 1. Company blacklist
@@ -362,31 +518,30 @@ export function evaluateHardFilters(params: {
   }
 
   if (
-    prefs.preferredLocations.length > 0 &&
     !job.remoteFlag &&
     job.remoteType !== 'remote' &&
     locLower !== 'unspecified'
   ) {
-    const matchesLoc = prefs.preferredLocations.some((prefLoc) => {
-      const token = prefLoc.trim().toLowerCase();
-      return token && (locLower.includes(token) || token.includes(locLower));
-    });
-    if (!matchesLoc) {
-      if (!prefs.relocation) {
-        reasons.push(`Location "${job.location}" is outside your preferred locations`);
-      } else if (job.remoteType === 'onsite') {
-        const prefCorpus = `${prefs.preferredLocations.join(' ')} ${prefs.workAuthorization} ${profile.location}`.toLowerCase();
-        const isEuropeOnsite =
-          /\b(germany|deutschland|berlin|munich|münchen|frankfurt|hamburg|stuttgart|cologne|köln|düsseldorf|gutach|breisgau|europe|eu|uk|london|france|paris|netherlands|amsterdam|switzerland|zürich|zurich|austria|vienna|spain|madrid|poland|italy|sweden)\b/i.test(
-            locLower
-          );
-        const candidateAllowsEurope =
-          /\b(germany|berlin|munich|europe|eu|uk|london|france|netherlands|switzerland|austria|spain|poland|italy|sweden|global|worldwide|anywhere)\b/i.test(
-            prefCorpus
-          );
-        if (isEuropeOnsite && !candidateAllowsEurope) {
-          reasons.push(`Onsite location "${job.location}" is outside your preferred countries/locations`);
-        }
+    const matchesLoc =
+      prefs.preferredLocations.length > 0 &&
+      prefs.preferredLocations.some((prefLoc) => {
+        const token = prefLoc.trim().toLowerCase();
+        return token && (locLower.includes(token) || token.includes(locLower));
+      });
+    if (prefs.preferredLocations.length > 0 && !matchesLoc && !prefs.relocation) {
+      reasons.push(`Location "${job.location}" is outside your preferred locations`);
+    } else if (job.remoteType === 'onsite' && !matchesLoc) {
+      const prefCorpus = `${prefs.preferredLocations.join(' ')} ${prefs.workAuthorization} ${profile.location}`.toLowerCase();
+      const isEuropeOnsite =
+        /\b(germany|deutschland|hessen|fulda|bergstraße|bergstrasse|berlin|munich|münchen|frankfurt|hamburg|stuttgart|cologne|köln|düsseldorf|gutach|breisgau|europe|eu|uk|london|france|paris|netherlands|amsterdam|switzerland|zürich|zurich|austria|vienna|spain|madrid|poland|italy|sweden)\b/i.test(
+          locLower
+        );
+      const candidateAllowsEurope =
+        /\b(germany|deutschland|berlin|munich|europe|eu|uk|london|france|netherlands|switzerland|austria|spain|poland|italy|sweden)\b/i.test(
+          prefCorpus
+        );
+      if (isEuropeOnsite && !candidateAllowsEurope && prefCorpus.trim().length > 0) {
+        reasons.push(`Onsite location "${job.location}" is outside your preferred countries/locations`);
       }
     }
   }
@@ -401,23 +556,29 @@ export function evaluateHardFilters(params: {
     reasons.push('Role requires relocation');
   }
 
-  // 4. Work authorization checks
+  // 4. Work authorization & security clearance checks
   const authLower = prefs.workAuthorization.trim().toLowerCase();
+  const locProfileLower = `${profile.location} ${prefs.workAuthorization}`.toLowerCase();
+  const requiresClearance =
+    /\b(requires?\s+(?:active\s+)?(?:security\s+)?clearance|eligibility\s+for\s+a\s+u\.?s\.?\s+government\s+secret\s+clearance|secret\s+clearance\s+(?:is|are)\s+required|ts\/sci|top\s+secret\s+clearance)\b/i.test(
+      textLower
+    );
+  const requiresUsCitizenship =
+    /\b(u\.?s\.?\s+citizens?\s+only|u\.?s\.?\s+citizenship\s+(?:and\s+[^.\n]{0,60}\s+)?(?:is|are)\s+required|must\s+be\s+a\s+u\.?s\.?\s+citizen)\b/i.test(
+      textLower
+    );
+
+  if (requiresClearance && !/clearance/i.test(authLower)) {
+    reasons.push('Requires government security clearance not listed in your profile');
+  }
+  if (
+    requiresUsCitizenship &&
+    !/u\.?s\.?\s*citizen|us\s*citizen|united\s+states\s+citizen/i.test(authLower) &&
+    (authLower.length > 0 || /\b(india|uk|canada|europe|germany|australia|singapore)\b/i.test(locProfileLower))
+  ) {
+    reasons.push('Requires US citizenship');
+  }
   if (authLower) {
-    if (
-      /\b(requires?\s+(?:active\s+)?(?:security\s+)?clearance|ts\/sci|top\s+secret)\b/i.test(
-        textLower
-      ) &&
-      !/clearance|citizen/i.test(authLower)
-    ) {
-      reasons.push('Requires security clearance not listed in your work authorization');
-    }
-    if (
-      /\b(u\.?s\.?\s+citizens?\s+only|us\s+citizenship\s+required)\b/i.test(textLower) &&
-      !/citizen/i.test(authLower)
-    ) {
-      reasons.push('Requires US citizenship');
-    }
     if (
       /\b(no\s+(?:visa\s+)?sponsorship|unable\s+to\s+sponsor|without\s+sponsorship)\b/i.test(
         textLower
@@ -451,35 +612,63 @@ export function evaluateHardFilters(params: {
     );
   }
 
-  // 6. Experience range & Seniority guard
+  // 6. Strict Experience-Tailored Seniority Guard (matches candidate's actual experience level)
   const level = detectCandidateLevel(profile, skills);
-  const { minYears } = extractYearsRangeFromText(`${job.title}\n${job.description}`);
-  const hasExplicitEntryTitle = /\b(intern|internship|junior|jr\.?|entry|fresher|new\s*grad|graduate|trainee|apprentice)\b/i.test(
-    titleLower
-  );
+  const { minYears } = extractYearsRangeFromText(`${job.title}\n${plainDesc}`);
+  const jobSeniority = detectJobSeniority(job.title, plainDesc);
 
   if (level.isFresherOrEntry) {
-    const seniorTitleMatch = titleLower.match(
-      /\b(senior|sr\.?|staff|principal|lead|tech\s+lead|team\s+lead|architect|engineering\s+manager|manager|director|head\s+of|vp|vice\s+president|chief|iii|iv|v|sde\s*[-–]?\s*(?:2|3|ii|iii)|engineer\s+(?:ii|iii))\b/i
+    const candidateHasPhd = profile.education.some((ed) =>
+      /\b(ph\.?d|doctorate|doctoral)\b/i.test(`${ed.degree} ${ed.field}`)
     );
-    if (seniorTitleMatch && !hasExplicitEntryTitle) {
+    if (/\b(ph\.?d|postdoc|post-doc|doctoral\s+researcher)\b/i.test(titleLower) && !candidateHasPhd) {
+      reasons.push('PhD / Doctoral researcher role requires a doctorate degree');
+    } else if (jobSeniority.antiEntryInDescription) {
       reasons.push(
-        `Senior/Lead role ("${seniorTitleMatch[0]}") is above your fresher/student experience level`
+        `Role requires experienced/senior background ("${jobSeniority.seniorCue || 'experienced-only'}") above your fresher/entry-level profile`
       );
-    } else if (minYears !== null && minYears >= 2 && !hasExplicitEntryTitle) {
+    } else if (
+      ['senior', 'staff', 'lead', 'mid'].includes(jobSeniority.level) &&
+      !jobSeniority.explicitEntry
+    ) {
       reasons.push(
-        `Requires ${minYears}+ years experience (your profile shows fresher / ${level.graduationYear ? `Class of ${level.graduationYear}` : `${level.candidateYears} yrs`})`
+        `Senior/Experienced role ("${jobSeniority.seniorCue || jobSeniority.level}") is above your fresher/student experience level`
+      );
+    } else if (minYears !== null && minYears >= 2 && !jobSeniority.explicitEntry) {
+      reasons.push(
+        `Requires ${minYears}+ years experience (your profile shows fresher / ${
+          level.graduationYear ? `Class of ${level.graduationYear}` : `${level.candidateYears} yrs`
+        })`
       );
     }
-  } else if (level.candidateYears > 0 && minYears !== null && minYears >= level.candidateYears + 4) {
-    reasons.push(
-      `Requires ${minYears}+ years experience (your profile shows ~${level.candidateYears} yrs)`
-    );
-  } else if (
-    level.candidateYears <= 1.5 &&
-    /\b(director|vp\s+of|vice\s+president|chief\s+\w+\s+officer)\b/i.test(titleLower)
-  ) {
-    reasons.push('Executive/Director seniority exceeds your current experience level');
+  } else {
+    // Experienced candidates: prevent both wildly over-leveled roles and irrelevant campus/intern roles
+    const wantsIntern = prefs.targetRoles.some((r) => /\b(intern|internship|fresher)\b/i.test(r));
+    if (level.candidateYears >= 4 && jobSeniority.level === 'intern' && !wantsIntern) {
+      reasons.push(
+        `Internship role is below your ${level.candidateYears}+ years of experience`
+      );
+    } else if (
+      level.candidateYears < 3 &&
+      ['staff', 'lead'].includes(jobSeniority.level)
+    ) {
+      reasons.push(
+        `Staff/Lead seniority ("${jobSeniority.seniorCue || jobSeniority.level}") exceeds your ~${level.candidateYears} yrs experience`
+      );
+    } else if (
+      level.candidateYears > 0 &&
+      minYears !== null &&
+      minYears >= level.candidateYears + 3
+    ) {
+      reasons.push(
+        `Requires ${minYears}+ years experience (your profile shows ~${level.candidateYears} yrs)`
+      );
+    } else if (
+      level.candidateYears <= 2 &&
+      /\b(director|vp\s+of|vice\s+president|chief\s+\w+\s+officer)\b/i.test(titleLower)
+    ) {
+      reasons.push('Executive/Director seniority exceeds your current experience level');
+    }
   }
 
   // 7. Target role relevance guard: filter out completely unrelated job families
@@ -541,4 +730,3 @@ export function evaluateHardFilters(params: {
     reasons,
   };
 }
-

@@ -1,31 +1,40 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { AnimatePresence, motion } from 'motion/react';
 import {
   AlertTriangle,
+  Bookmark,
   CheckCircle2,
   Clock,
   ExternalLink,
   Loader2,
   Play,
-  Plus,
+  Radio,
   RefreshCw,
   Search,
   Send,
+  ShieldCheck,
   SlidersHorizontal,
-  Sparkles,
   Square,
   Wand2,
   Zap,
 } from 'lucide-react';
 import {
   formatRelativePostedTime,
+  type ApplyQueueItemRecord,
+  type AutoApplyPreflightStatus,
   type AutonomousApplyStatus,
   type CareerWatcherTarget,
   type CompanyWatchTarget,
   type ConnectorStatusRecord,
+  type DiscoveryProgressSnapshot,
   type JobStatus,
   type NormalizedJobRecord,
 } from '@autoapply/shared';
 import { ipcClient } from '@/lib/ipcClient';
+import { AutoApplyPreflightModal } from '@/components/AutoApplyPreflightModal';
+import { AutoApplyProgressPanel } from '@/components/AutoApplyProgressPanel';
+import { LiveDiscoveryGraph } from '@/components/LiveDiscoveryGraph';
+import { NeedsReviewModal } from '@/components/NeedsReviewModal';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent } from '@/components/ui/card';
 import { Input } from '@/components/ui/input';
@@ -40,21 +49,22 @@ interface JobsViewProps {
   onTailorJob: (jobId: number) => void;
   onMessageFounder?: (jobId: number) => Promise<void>;
   onNavigateToProfile?: () => void;
+  onToast?: (message: string, kind?: 'success' | 'error' | 'info') => void;
 }
 
-type JobFeedTab = 'eligible' | 'review_queue' | 'active' | 'skipped' | 'closed';
+type JobFeedTab = 'eligible' | 'saved' | 'review_queue' | 'active' | 'skipped';
 
 const SOURCE_LABELS: Record<string, string> = {
-  greenhouse: 'Greenhouse ATS',
-  lever: 'Lever ATS',
-  ashby: 'Ashby ATS',
-  workable: 'Workable ATS',
+  greenhouse: 'Greenhouse',
+  lever: 'Lever',
+  ashby: 'Ashby',
+  workable: 'Workable',
   smartrecruiters: 'SmartRecruiters',
   recruitee: 'Recruitee',
   remotive: 'Remotive',
   remoteok: 'RemoteOK',
   weworkremotely: 'We Work Remotely',
-  hn_who_is_hiring: 'HN Who Is Hiring',
+  hn_who_is_hiring: 'HN Hiring',
   arbeitnow: 'Arbeitnow',
   themuse: 'The Muse',
   adzuna: 'Adzuna',
@@ -64,9 +74,9 @@ const SOURCE_LABELS: Record<string, string> = {
   foundit: 'Foundit',
   instahyre: 'Instahyre',
   wellfound: 'Wellfound',
-  career_watcher: 'Company Career Page',
+  career_watcher: 'Company Site',
   manual: 'Added Manually',
-  email: 'Job Alert Email',
+  email: 'Email Alert',
 };
 
 function formatSourceName(src: string): string {
@@ -83,16 +93,17 @@ export function JobsView({
   onTailorJob,
   onMessageFounder,
   onNavigateToProfile,
+  onToast,
 }: JobsViewProps) {
   const [jobs, setJobs] = useState<NormalizedJobRecord[]>([]);
+  const [savedJobIds, setSavedJobIds] = useState<number[]>([]);
   const [connectors, setConnectors] = useState<ConnectorStatusRecord[]>([]);
   const [companies, setCompanies] = useState<CompanyWatchTarget[]>([]);
   const [watchers, setWatchers] = useState<CareerWatcherTarget[]>([]);
+  const [needsReviewItems, setNeedsReviewItems] = useState<ApplyQueueItemRecord[]>([]);
   const [loading, setLoading] = useState(true);
   const [syncing, setSyncing] = useState(false);
-  const [rescoring, setRescoring] = useState(false);
   const [scoringJobId, setScoringJobId] = useState<number | null>(null);
-  const [checkingJobId, setCheckingJobId] = useState<number | null>(null);
   const [outreachJobId, setOutreachJobId] = useState<number | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
@@ -100,12 +111,14 @@ export function JobsView({
   const [activeTab, setActiveTab] = useState<JobFeedTab>('eligible');
   const [search, setSearch] = useState('');
   const [remoteFilter, setRemoteFilter] = useState('all');
-  const [sourceFilter, setSourceFilter] = useState('all');
-  const [newOnly, setNewOnly] = useState(false);
 
-  // Autonomous Auto-Apply state
+  // Autonomous Auto-Apply & Live Discovery Progress state
   const [autoStatus, setAutoStatus] = useState<AutonomousApplyStatus | null>(null);
   const [togglingAuto, setTogglingAuto] = useState(false);
+  const [discoveryProgress, setDiscoveryProgress] = useState<DiscoveryProgressSnapshot | null>(null);
+  const [showDiscoveryGraph, setShowDiscoveryGraph] = useState(false);
+  const [preflightModalOpen, setPreflightModalOpen] = useState(false);
+  const [preflightStatus, setPreflightStatus] = useState<AutoApplyPreflightStatus | null>(null);
   const lastProcessedRef = useRef<number>(0);
 
   // Drawers / Modals
@@ -113,32 +126,65 @@ export function JobsView({
   const [sourcesInitialTab, setSourcesInitialTab] = useState<DiscoveryModalTab>('connectors');
   const [selectedJobId, setSelectedJobId] = useState<number | null>(null);
   const [customApplyJobId, setCustomApplyJobId] = useState<number | null>(null);
+  const [reviewModalOpen, setReviewModalOpen] = useState(false);
 
   const loadAll = useCallback(async () => {
     try {
-      const [jobsRes, connRes, coRes, watchRes, autoRes] = await Promise.all([
-        ipcClient.invoke('jobs:list', { includeClosed: activeTab === 'closed', limit: 300 }),
-        ipcClient.invoke('discovery:listConnectors'),
-        ipcClient.invoke('companies:list'),
-        ipcClient.invoke('watchers:list'),
-        ipcClient.invoke('apply:getAutonomousStatus'),
-      ]);
+      const [jobsRes, savedRes, connRes, coRes, watchRes, autoRes, queueRes, progRes] =
+        await Promise.all([
+          ipcClient.invoke('jobs:list', { includeClosed: false, limit: 300 }),
+          ipcClient.invoke('jobs:listSaved'),
+          ipcClient.invoke('discovery:listConnectors'),
+          ipcClient.invoke('companies:list'),
+          ipcClient.invoke('watchers:list'),
+          ipcClient.invoke('apply:getAutonomousStatus'),
+          ipcClient.invoke('apply:listQueue', { limit: 60 }),
+          ipcClient.invoke('discovery:getProgress'),
+        ]);
       setJobs(jobsRes.jobs);
+      setSavedJobIds(savedRes.jobIds);
       setConnectors(connRes.connectors);
       setCompanies(coRes.companies);
       setWatchers(watchRes.watchers);
       setAutoStatus(autoRes);
+      setNeedsReviewItems(
+        queueRes.items.filter(
+          (item) => item.status === 'needs_human' || item.status === 'review_pending'
+        )
+      );
+      if (progRes.running) {
+        setDiscoveryProgress(progRes);
+        setShowDiscoveryGraph(true);
+        setSyncing(true);
+      }
       lastProcessedRef.current = autoRes.processedCount;
     } finally {
       setLoading(false);
     }
-  }, [activeTab]);
+  }, []);
 
   useEffect(() => {
     void loadAll();
   }, [loadAll]);
 
-  // Poll live status every 1.2s while Autonomous Auto-Apply is active
+  // Poll live discovery progress bar & source graph every 450ms while searching
+  useEffect(() => {
+    if (!syncing) return;
+    const poll = () => {
+      void ipcClient
+        .invoke('discovery:getProgress')
+        .then((snap) => {
+          setDiscoveryProgress(snap);
+          setShowDiscoveryGraph(true);
+        })
+        .catch(() => {});
+    };
+    poll();
+    const timer = setInterval(poll, 450);
+    return () => clearInterval(timer);
+  }, [syncing]);
+
+  // Poll live status every 1.1s while Autonomous Auto-Apply is active
   useEffect(() => {
     if (!autoStatus?.running) return;
     const timer = setInterval(() => {
@@ -153,24 +199,20 @@ export function JobsView({
           }
         })
         .catch(() => {});
-    }, 1200);
+    }, 1100);
     return () => clearInterval(timer);
   }, [autoStatus?.running, loadAll, onRefreshStats]);
 
-  const handleToggleAutoApply = async () => {
+  const startAutonomousNow = async () => {
     setTogglingAuto(true);
     setNotice(null);
     try {
-      if (autoStatus?.running) {
-        const next = await ipcClient.invoke('apply:stopAutonomous');
-        setAutoStatus(next);
-        setNotice(next.lastMessage || 'Auto-Apply stopped.');
+      const next = await ipcClient.invoke('apply:startAutonomous', {});
+      setAutoStatus(next);
+      if (!next.running && next.lastMessage) {
+        setNotice(next.lastMessage);
       } else {
-        const next = await ipcClient.invoke('apply:startAutonomous', {});
-        setAutoStatus(next);
-        if (!next.running && next.lastMessage) {
-          setNotice(next.lastMessage);
-        }
+        onToast?.(`Auto-Apply started across ${next.totalEligible} eligible job(s).`, 'success');
       }
       await loadAll();
       await onRefreshStats();
@@ -181,37 +223,61 @@ export function JobsView({
     }
   };
 
+  const handleToggleAutoApply = async () => {
+    setTogglingAuto(true);
+    setNotice(null);
+    try {
+      if (autoStatus?.running) {
+        const next = await ipcClient.invoke('apply:stopAutonomous');
+        setAutoStatus(next);
+        setNotice(next.lastMessage || 'Auto-Apply stopped.');
+        await loadAll();
+        await onRefreshStats();
+      } else {
+        // Check required application details before applying autonomously to every job
+        const preflight = await ipcClient.invoke('apply:getPreflightStatus');
+        setPreflightStatus(preflight);
+        if (!preflight.ready) {
+          setPreflightModalOpen(true);
+          return;
+        }
+        await startAutonomousNow();
+      }
+    } catch (err) {
+      setNotice(err instanceof Error ? err.message : String(err));
+    } finally {
+      setTogglingAuto(false);
+    }
+  };
+
+  const handleOpenPreflightEditor = async () => {
+    try {
+      const preflight = await ipcClient.invoke('apply:getPreflightStatus');
+      setPreflightStatus(preflight);
+      setPreflightModalOpen(true);
+    } catch (err) {
+      onToast?.(err instanceof Error ? err.message : 'Could not load auto-apply details.', 'error');
+    }
+  };
+
   const handleSyncAll = async () => {
     setSyncing(true);
+    setShowDiscoveryGraph(true);
     setNotice(null);
     try {
       const summary = await ipcClient.invoke('discovery:syncNow', {});
+      await ipcClient.invoke('matching:rescoreAll', { onlyStaleOrUnscored: false });
+      const finalProgress = await ipcClient.invoke('discovery:getProgress');
+      setDiscoveryProgress(finalProgress);
       await loadAll();
       await onRefreshStats();
       setNotice(
-        `Checked ${summary.connectorsRun.length} job sources: found ${summary.fetchedCount} listings, added ${summary.insertedCount} new (${summary.hardFilteredCount} hidden by your filters).`
+        `Scanned ${summary.connectorsRun.length} live sources: found ${summary.fetchedCount} live openings, added ${summary.insertedCount} new.`
       );
     } catch (err) {
       setNotice(err instanceof Error ? err.message : String(err));
     } finally {
       setSyncing(false);
-    }
-  };
-
-  const handleRescoreAll = async () => {
-    setRescoring(true);
-    setNotice(null);
-    try {
-      const res = await ipcClient.invoke('matching:rescoreAll', { onlyStaleOrUnscored: false });
-      await loadAll();
-      await onRefreshStats();
-      setNotice(
-        `Updated ${res.scoredCount} jobs: ${res.eligibleCount} eligible for you, ${res.reviewQueueCount} to check, ${res.skippedCount} filtered out.`
-      );
-    } catch (err) {
-      setNotice(err instanceof Error ? err.message : String(err));
-    } finally {
-      setRescoring(false);
     }
   };
 
@@ -226,36 +292,36 @@ export function JobsView({
     }
   };
 
-  const handleCheckFreshness = async (jobId: number) => {
-    setCheckingJobId(jobId);
-    try {
-      const res = await ipcClient.invoke('jobs:checkFreshness', { jobId });
-      setNotice(res.message);
-      await loadAll();
-      await onRefreshStats();
-    } finally {
-      setCheckingJobId(null);
-    }
-  };
-
   const handleChangeStatus = async (jobId: number, status: JobStatus) => {
     await ipcClient.invoke('jobs:setStatus', { jobId, status });
     await loadAll();
     await onRefreshStats();
   };
 
-  const availableSources = useMemo(() => {
-    const set = new Set(jobs.map((j) => j.source));
-    return Array.from(set).sort();
-  }, [jobs]);
+  const handleToggleSaveJob = async (job: NormalizedJobRecord) => {
+    try {
+      const res = await ipcClient.invoke('jobs:toggleSaved', { jobId: job.id });
+      setSavedJobIds(res.savedJobIds);
+      onToast?.(
+        res.saved ? `Saved "${job.title}" for later.` : `Removed "${job.title}" from Saved.`,
+        'success'
+      );
+    } catch (err) {
+      onToast?.(err instanceof Error ? err.message : 'Could not update bookmark.', 'error');
+    }
+  };
+
+  const savedSet = useMemo(() => new Set(savedJobIds), [savedJobIds]);
 
   const counts = useMemo(() => {
     let eligible = 0;
+    let saved = 0;
     let review = 0;
     let active = 0;
     let skipped = 0;
     for (const j of jobs) {
       if (j.status === 'closed') continue;
+      if (savedSet.has(j.id)) saved++;
       if (j.status === 'skipped' || !j.hardFilterPassed) {
         skipped++;
       } else {
@@ -264,13 +330,16 @@ export function JobsView({
         else if (j.status === 'review_queue') review++;
       }
     }
-    return { eligible, review, active, skipped };
-  }, [jobs]);
+    return { eligible, saved, review, active, skipped };
+  }, [jobs, savedSet]);
 
   const filteredJobs = useMemo(() => {
     const q = search.trim().toLowerCase();
     return jobs.filter((job) => {
       if (activeTab === 'eligible' && (job.status !== 'eligible' || !job.hardFilterPassed)) {
+        return false;
+      }
+      if (activeTab === 'saved' && !savedSet.has(job.id)) {
         return false;
       }
       if (activeTab === 'review_queue' && (job.status !== 'review_queue' || !job.hardFilterPassed)) {
@@ -285,20 +354,15 @@ export function JobsView({
       if (activeTab === 'skipped' && job.status !== 'skipped' && job.hardFilterPassed) {
         return false;
       }
-      if (activeTab === 'closed' && job.status !== 'closed') {
-        return false;
-      }
 
       if (remoteFilter !== 'all' && job.remoteType !== remoteFilter) return false;
-      if (sourceFilter !== 'all' && job.source !== sourceFilter) return false;
-      if (newOnly && !job.isNew) return false;
       if (q) {
         const hay = `${job.title} ${job.company} ${job.location} ${job.description}`.toLowerCase();
         if (!hay.includes(q)) return false;
       }
       return true;
     });
-  }, [jobs, activeTab, remoteFilter, sourceFilter, newOnly, search]);
+  }, [jobs, activeTab, remoteFilter, search, savedSet]);
 
   const selectedJob = useMemo(
     () => jobs.find((j) => j.id === selectedJobId) ?? null,
@@ -310,44 +374,30 @@ export function JobsView({
     [jobs, customApplyJobId]
   );
 
-  const autoProgressPct = useMemo(() => {
-    if (!autoStatus || autoStatus.totalEligible === 0) return 0;
-    return Math.min(100, Math.round((autoStatus.processedCount / autoStatus.totalEligible) * 100));
-  }, [autoStatus]);
+  const totalNeedsReview = Math.max(
+    needsReviewItems.length,
+    autoStatus?.needsAttentionCount ?? 0
+  );
 
   const tabs: Array<{ id: JobFeedTab; label: string; count?: number }> = [
     { id: 'eligible', label: 'Eligible for You', count: counts.eligible },
-    { id: 'review_queue', label: 'Needs Check', count: counts.review },
-    { id: 'active', label: 'All Matching', count: counts.active },
+    { id: 'saved', label: 'Saved', count: counts.saved },
+    { id: 'review_queue', label: 'Close Matches', count: counts.review },
+    { id: 'active', label: 'All', count: counts.active },
     { id: 'skipped', label: 'Filtered Out', count: counts.skipped },
   ];
 
   return (
-    <div className="space-y-6">
-      <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
+    <div className="space-y-5">
+      {/* Clean Minimal Header */}
+      <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
         <div>
-          <h1 className="text-2xl font-bold tracking-tight">Jobs Matched for You</h1>
-          <p className="text-sm text-[var(--muted-foreground)] mt-1">
-            Only genuine postings that fit your target roles, location, pay, and work eligibility.
+          <h1 className="text-2xl font-bold tracking-tight">Eligible Jobs</h1>
+          <p className="text-sm text-[var(--muted-foreground)] mt-0.5">
+            Genuine roles matched to your Universal Resume.
           </p>
         </div>
-        <div className="flex flex-wrap items-center gap-2 shrink-0">
-          {onNavigateToProfile && (
-            <Button variant="ghost" size="sm" onClick={onNavigateToProfile}>
-              Edit Preferences
-            </Button>
-          )}
-          <Button
-            variant="outline"
-            size="sm"
-            onClick={() => {
-              setSourcesInitialTab('alerts');
-              setSourcesOpen(true);
-            }}
-          >
-            <Plus className="h-3.5 w-3.5" />
-            Add Job
-          </Button>
+        <div className="flex items-center gap-2 shrink-0">
           <Button
             variant="outline"
             size="sm"
@@ -357,23 +407,15 @@ export function JobsView({
             }}
           >
             <SlidersHorizontal className="h-3.5 w-3.5" />
-            Job Sources
+            Sources &amp; Add
           </Button>
-          <Button variant="outline" size="sm" onClick={handleRescoreAll} disabled={rescoring}>
-            {rescoring ? (
-              <Loader2 className="h-3.5 w-3.5 animate-spin" />
-            ) : (
-              <Sparkles className="h-3.5 w-3.5" />
-            )}
-            Re-check Eligibility
-          </Button>
-          <Button variant="accent" size="sm" onClick={handleSyncAll} disabled={syncing}>
+          <Button variant="outline" size="sm" onClick={handleSyncAll} disabled={syncing}>
             {syncing ? (
               <Loader2 className="h-3.5 w-3.5 animate-spin" />
             ) : (
               <RefreshCw className="h-3.5 w-3.5" />
             )}
-            Find Jobs Now
+            Find Jobs
           </Button>
         </div>
       </div>
@@ -391,16 +433,26 @@ export function JobsView({
         </div>
       )}
 
-      {/* Master Autonomous Auto-Apply Command Bar (Above All Jobs) */}
+      {/* Animated Live Job Search Progress Bar & Source Bar Graph */}
+      <AnimatePresence>
+        {showDiscoveryGraph && discoveryProgress && (
+          <LiveDiscoveryGraph
+            progress={discoveryProgress}
+            onDismiss={() => setShowDiscoveryGraph(false)}
+          />
+        )}
+      </AnimatePresence>
+
+      {/* Master Autonomous Auto-Apply Bar (Single Primary CTA Above All Jobs) */}
       <Card
         data-testid="autonomous-apply-bar"
         className={cn(
-          'overflow-hidden transition-shadow',
+          'overflow-hidden transition-shadow aa-hero-surface',
           autoStatus?.running && 'google-ai-glow'
         )}
       >
         {autoStatus?.running && <div className="h-1 w-full google-aurora-bar" />}
-        <CardContent className="p-4 sm:p-5 space-y-3">
+        <CardContent className="p-5 space-y-3">
           <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
             <div className="min-w-0 space-y-1">
               <div className="flex flex-wrap items-center gap-2">
@@ -411,24 +463,50 @@ export function JobsView({
                 )}
                 <h2 className="text-base font-semibold">
                   {autoStatus?.running
-                    ? 'Auto-Apply Running Autonomously'
-                    : 'Auto-Apply to All Eligible Jobs'}
+                    ? 'Auto-Apply Running One by One'
+                    : 'Auto-Apply to All Live Eligible Jobs'}
                 </h2>
                 <span className="text-xs font-mono tabular-nums text-[var(--muted-foreground)]">
-                  · {counts.eligible} eligible ready
+                  · {counts.eligible} live ready
                 </span>
               </div>
 
               <p className="text-xs text-[var(--muted-foreground)] leading-relaxed">
                 {autoStatus?.running
                   ? autoStatus.currentJobTitle
-                    ? `${autoStatus.currentStep === 'tailoring' ? 'Tailoring resume for' : autoStatus.currentStep === 'applying' ? 'Applying to' : 'Processing'} ${autoStatus.currentJobTitle}${autoStatus.currentCompany ? ` at ${autoStatus.currentCompany}` : ''} (${Math.min(autoStatus.processedCount + 1, Math.max(1, autoStatus.totalEligible))} of ${autoStatus.totalEligible}) — runs one by one until you turn it off.`
+                    ? `${autoStatus.currentStep === 'tailoring' ? 'Creating 90+ ATS resume for' : 'Applying to'} ${autoStatus.currentJobTitle}${autoStatus.currentCompany ? ` at ${autoStatus.currentCompany}` : ''} (${Math.min(autoStatus.processedCount + 1, Math.max(1, autoStatus.totalEligible))} of ${autoStatus.totalEligible})`
                     : autoStatus.lastMessage
-                  : 'One click starts autonomous one-by-one applying across all eligible jobs with tailored resumes — zero manual clicks needed until you turn it off. Use "Custom Apply" on any job below to customize a single application.'}
+                  : 'Builds a custom 90+ ATS resume from your Universal Resume and applies to every eligible live job one by one.'}
               </p>
             </div>
 
-            <div className="flex items-center gap-2.5 shrink-0">
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              {!autoStatus?.running && (
+                <Button
+                  variant="outline"
+                  size="sm"
+                  data-testid="edit-auto-apply-details"
+                  onClick={() => void handleOpenPreflightEditor()}
+                >
+                  <ShieldCheck className="h-3.5 w-3.5 text-[var(--accent)]" />
+                  Apply Details
+                </Button>
+              )}
+
+              {totalNeedsReview > 0 && (
+                <Button
+                  variant="outline"
+                  size="default"
+                  data-testid="needs-review-trigger"
+                  onClick={() => setReviewModalOpen(true)}
+                  className="border-amber-500/40 text-amber-700 dark:text-amber-300 hover:bg-amber-500/10"
+                >
+                  <AlertTriangle className="h-4 w-4 text-amber-500" />
+                  {totalNeedsReview} Needs Review
+                  <ExternalLink className="h-3.5 w-3.5" />
+                </Button>
+              )}
+
               {autoStatus?.running ? (
                 <Button
                   variant="destructive"
@@ -463,48 +541,18 @@ export function JobsView({
             </div>
           </div>
 
-          {autoStatus && (autoStatus.running || autoStatus.processedCount > 0) && (
-            <div className="space-y-2 pt-2 border-t border-[var(--border)]">
-              <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-                <div className="flex flex-wrap items-center gap-3 text-[var(--muted-foreground)]">
-                  <span className="font-mono tabular-nums text-[var(--foreground)] font-medium">
-                    {autoStatus.processedCount} / {autoStatus.totalEligible} processed
-                  </span>
-                  <span className="text-emerald-600 dark:text-emerald-400 font-medium">
-                    {autoStatus.appliedCount} applied
-                  </span>
-                  {autoStatus.needsAttentionCount > 0 && (
-                    <span className="text-amber-600 dark:text-amber-400 font-medium">
-                      {autoStatus.needsAttentionCount} needs review
-                    </span>
-                  )}
-                  {autoStatus.failedCount > 0 && (
-                    <span className="text-red-600 dark:text-red-400 font-medium">
-                      {autoStatus.failedCount} failed
-                    </span>
-                  )}
-                </div>
-                <span className="text-[11px] text-[var(--muted-foreground)] truncate max-w-md">
-                  {autoStatus.lastMessage}
-                </span>
-              </div>
-
-              <div className="h-1.5 w-full rounded-full bg-[var(--secondary)] overflow-hidden">
-                <div
-                  className={cn(
-                    'h-full rounded-full transition-all duration-300',
-                    autoStatus.running ? 'google-aurora-bar' : 'bg-[var(--accent)]'
-                  )}
-                  style={{ width: `${autoStatus.running ? Math.max(8, autoProgressPct) : autoProgressPct}%` }}
-                />
-              </div>
-            </div>
+          {autoStatus && (
+            <AutoApplyProgressPanel
+              status={autoStatus}
+              totalNeedsReview={totalNeedsReview}
+              onOpenNeedsReview={() => setReviewModalOpen(true)}
+            />
           )}
         </CardContent>
       </Card>
 
-      {/* Primary Segmented View Tabs */}
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+      {/* Clean Tabs + Search on One Row */}
+      <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
         <div
           className="flex flex-wrap items-center gap-1 p-1 bg-[var(--secondary)] rounded-lg w-fit"
           role="tablist"
@@ -532,68 +580,32 @@ export function JobsView({
           ))}
         </div>
 
-        <div className="text-xs text-[var(--muted-foreground)]">
-          Showing <span className="font-mono font-semibold text-[var(--foreground)]">{filteredJobs.length}</span>{' '}
-          {activeTab === 'eligible'
-            ? 'verified eligible job(s)'
-            : activeTab === 'skipped'
-              ? 'hidden or ineligible posting(s)'
-              : 'job(s)'}
+        <div className="flex items-center gap-2 w-full lg:w-auto">
+          <div className="relative flex-1 lg:w-64">
+            <Search className="h-3.5 w-3.5 text-[var(--muted-foreground)] absolute left-3 top-1/2 -translate-y-1/2" />
+            <Input
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              placeholder="Search role, company, skill..."
+              className="pl-8 h-9 text-xs"
+              aria-label="Search jobs"
+            />
+          </div>
+          <Select
+            value={remoteFilter}
+            onChange={(e) => setRemoteFilter(e.target.value)}
+            aria-label="Filter by work mode"
+            className="w-36 h-9 text-xs"
+          >
+            <option value="all">Any Mode</option>
+            <option value="remote">Remote</option>
+            <option value="hybrid">Hybrid</option>
+            <option value="onsite">On-site</option>
+          </Select>
         </div>
       </div>
 
-      {/* Simple Search & Filter Strip */}
-      <Card>
-        <CardContent className="p-3.5">
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3">
-            <div className="lg:col-span-2 relative">
-              <Search className="h-3.5 w-3.5 text-[var(--muted-foreground)] absolute left-3 top-1/2 -translate-y-1/2" />
-              <Input
-                value={search}
-                onChange={(e) => setSearch(e.target.value)}
-                placeholder="Search title, company, or skill..."
-                className="pl-8"
-                aria-label="Search jobs"
-              />
-            </div>
-            <Select
-              value={remoteFilter}
-              onChange={(e) => setRemoteFilter(e.target.value)}
-              aria-label="Filter by work mode"
-            >
-              <option value="all">Any Work Mode</option>
-              <option value="remote">Remote Only</option>
-              <option value="hybrid">Hybrid</option>
-              <option value="onsite">On-site</option>
-            </Select>
-            <Select
-              value={sourceFilter}
-              onChange={(e) => setSourceFilter(e.target.value)}
-              aria-label="Filter by source"
-            >
-              <option value="all">All Verified Sources</option>
-              {availableSources.map((src) => (
-                <option key={src} value={src}>
-                  {formatSourceName(src)}
-                </option>
-              ))}
-            </Select>
-            <div className="flex items-center gap-2">
-              <Button
-                variant={newOnly ? 'accent' : 'outline'}
-                size="sm"
-                onClick={() => setNewOnly((prev) => !prev)}
-                aria-pressed={newOnly}
-                className="w-full"
-              >
-                {newOnly ? 'Showing New Only' : 'Only New Jobs'}
-              </Button>
-            </div>
-          </div>
-        </CardContent>
-      </Card>
-
-      {/* Job Cards */}
+      {/* Clean Job List */}
       <Card>
         <CardContent className="p-0">
           {loading ? (
@@ -606,27 +618,20 @@ export function JobsView({
             <div className="py-14 px-6 text-center space-y-3">
               <div className="text-sm font-semibold">
                 {activeTab === 'eligible'
-                  ? 'No eligible jobs match your current filters yet'
+                  ? 'No eligible jobs match your current filters'
                   : 'No jobs in this view'}
               </div>
               <p className="text-xs text-[var(--muted-foreground)] max-w-md mx-auto leading-relaxed">
-                {activeTab === 'eligible' && counts.review > 0
-                  ? `You have ${counts.review} close match(es) in "Needs Check" and ${counts.skipped} listing(s) hidden because they didn't meet your preferences or role filters.`
-                  : 'Click "Find Jobs Now" to pull fresh verified openings, or review your target roles and location preferences in My Profile.'}
+                Click Find Jobs to fetch fresh verified roles or update your Universal Resume preferences.
               </p>
               <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
-                {activeTab === 'eligible' && counts.review > 0 && (
-                  <Button variant="outline" size="sm" onClick={() => setActiveTab('review_queue')}>
-                    View Needs Check ({counts.review})
-                  </Button>
-                )}
                 {onNavigateToProfile && (
                   <Button variant="outline" size="sm" onClick={onNavigateToProfile}>
-                    Check My Preferences
+                    Edit Preferences
                   </Button>
                 )}
                 <Button variant="accent" size="sm" onClick={handleSyncAll} disabled={syncing}>
-                  Find Jobs Now
+                  Find Jobs
                 </Button>
               </div>
             </div>
@@ -634,7 +639,6 @@ export function JobsView({
             <div className="divide-y divide-[var(--border)]">
               {filteredJobs.map((job) => {
                 const matchedSkills = job.matchResult?.matchedSkills ?? [];
-                const topProjects = job.matchResult?.selectedProjects ?? [];
                 const postedLabel = formatRelativePostedTime(job.postedAt, job.discoveredAt);
                 const exactTimestamp = new Date(job.postedAt ?? job.discoveredAt).toLocaleString();
                 const isActiveAutoJob = Boolean(autoStatus?.running && autoStatus.currentJobId === job.id);
@@ -649,25 +653,38 @@ export function JobsView({
                   >
                     <div className="min-w-0 space-y-1.5">
                       <div className="flex flex-wrap items-baseline gap-2">
-                        <h3 className="text-base font-semibold text-[var(--foreground)]">
-                          {job.title}
-                        </h3>
+                        {job.applyUrl.startsWith('http') ? (
+                          <a
+                            href={job.applyUrl}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="text-base font-semibold text-[var(--foreground)] hover:text-[var(--accent)] hover:underline inline-flex items-center gap-1.5"
+                          >
+                            {job.title}
+                            <ExternalLink className="h-3.5 w-3.5 text-[var(--muted-foreground)] shrink-0" />
+                          </a>
+                        ) : (
+                          <h3 className="text-base font-semibold text-[var(--foreground)]">
+                            {job.title}
+                          </h3>
+                        )}
                         <span className="text-sm text-[var(--muted-foreground)]">
                           at <span className="font-medium text-[var(--foreground)]">{job.company}</span>
                         </span>
                         {isActiveAutoJob && (
                           <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-[var(--accent)]">
                             <span className="google-live-pulse h-2 w-2 rounded-full bg-[var(--accent)] text-[var(--accent)]" />
-                            Auto-applying now...
+                            Auto-applying...
                           </span>
                         )}
                       </div>
 
-                      {/* Clean unboxed metadata row with relative posted time */}
                       <div className="flex flex-wrap items-center gap-2 text-xs text-[var(--muted-foreground)]">
                         <span>{job.location}</span>
                         <span aria-hidden="true">·</span>
-                        <span className="capitalize">{job.remoteType === 'unknown' ? 'Flexible' : job.remoteType}</span>
+                        <span className="capitalize">
+                          {job.remoteType === 'unknown' ? 'Flexible' : job.remoteType}
+                        </span>
                         {job.salary && (
                           <>
                             <span aria-hidden="true">·</span>
@@ -675,70 +692,44 @@ export function JobsView({
                           </>
                         )}
                         <span aria-hidden="true">·</span>
-                        <span>{formatSourceName(job.source)}</span>
+                        <span className="inline-flex items-center gap-1 text-emerald-600 dark:text-emerald-400 font-medium">
+                          <Radio className="h-3 w-3" />
+                          Live · {formatSourceName(job.source)}
+                        </span>
                         <span aria-hidden="true">·</span>
                         <span
                           className="inline-flex items-center gap-1 text-[var(--foreground)] font-medium"
-                          title={`Posted / discovered: ${exactTimestamp}`}
+                          title={`Posted: ${exactTimestamp}`}
                         >
                           <Clock className="h-3 w-3 text-[var(--muted-foreground)]" />
                           {postedLabel}
                         </span>
                       </div>
 
-                      {/* Plain-English reason why eligible OR why blocked */}
                       {!job.hardFilterPassed && job.hardFilterReasons.length > 0 ? (
-                        <div className="flex items-center gap-1.5 text-xs text-red-600 dark:text-red-400 pt-0.5">
+                        <div className="flex items-center gap-1.5 text-xs text-red-600 dark:text-red-400">
                           <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
                           <span>Hidden: {job.hardFilterReasons[0]}</span>
                         </div>
                       ) : (
-                        <div className="flex flex-wrap items-center gap-2 text-xs text-emerald-700 dark:text-emerald-400 pt-0.5">
+                        <div className="flex flex-wrap items-center gap-1.5 text-xs text-emerald-700 dark:text-emerald-400">
                           <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
                           <span>
-                            Verified genuine
                             {matchedSkills.length > 0
-                              ? ` · Matches: ${matchedSkills.slice(0, 4).join(', ')}`
-                              : ' · Fits your preferences'}
-                          </span>
-                        </div>
-                      )}
-
-                      {topProjects.length > 0 && job.hardFilterPassed && (
-                        <div className="text-xs text-[var(--muted-foreground)] truncate">
-                          Best projects to highlight:{' '}
-                          <span className="text-[var(--foreground)]">
-                            {topProjects.slice(0, 3).map((p) => p.title).join(', ')}
+                              ? `Matches ${matchedSkills.slice(0, 4).join(', ')}`
+                              : 'Verified genuine match'}
                           </span>
                         </div>
                       )}
                     </div>
 
-                    <div className="flex flex-wrap items-center gap-2.5 shrink-0">
-                      <div className="text-right min-w-[80px] mr-1">
+                    <div className="flex flex-wrap items-center gap-2 shrink-0">
+                      <div className="text-right min-w-[68px] mr-1">
                         <div className="text-sm font-bold font-mono tabular-nums">
-                          {job.matchScore !== null ? `${Math.round(job.matchScore)}% fit` : 'Pending'}
+                          {job.matchScore !== null ? `${Math.round(job.matchScore)}%` : '—'}
                         </div>
-                        <div
-                          className={
-                            job.status === 'eligible'
-                              ? 'text-[11px] font-medium text-emerald-600 dark:text-emerald-400'
-                              : job.status === 'review_queue'
-                                ? 'text-[11px] font-medium text-amber-600 dark:text-amber-400'
-                                : job.status === 'applied'
-                                  ? 'text-[11px] font-medium text-[var(--accent)]'
-                                  : 'text-[11px] text-[var(--muted-foreground)]'
-                          }
-                        >
-                          {job.status === 'eligible'
-                            ? 'Eligible'
-                            : job.status === 'review_queue'
-                              ? 'Needs Check'
-                              : job.status === 'applied'
-                                ? 'Applied'
-                                : job.status === 'skipped'
-                                  ? 'Filtered Out'
-                                  : job.status}
+                        <div className="text-[11px] text-[var(--muted-foreground)]">
+                          {job.status === 'applied' ? 'Applied' : 'Match'}
                         </div>
                       </div>
 
@@ -758,7 +749,7 @@ export function JobsView({
                             </Button>
                             {onMessageFounder && (
                               <Button
-                                variant="outline"
+                                variant="ghost"
                                 size="sm"
                                 disabled={outreachJobId === job.id}
                                 onClick={async () => {
@@ -776,7 +767,7 @@ export function JobsView({
                                 ) : (
                                   <Send className="h-3.5 w-3.5" />
                                 )}
-                                Message Founder
+                                Founder
                               </Button>
                             )}
                           </>
@@ -784,43 +775,39 @@ export function JobsView({
 
                       <Button
                         variant="ghost"
-                        size="sm"
-                        onClick={() => {
-                          setSelectedJobId(job.id);
-                          if (job.isNew) {
-                            void ipcClient.invoke('jobs:markSeen', { ids: [job.id] }).then(() => loadAll());
-                          }
-                        }}
+                        size="icon"
+                        data-testid={`bookmark-job-${job.id}`}
+                        onClick={() => void handleToggleSaveJob(job)}
+                        aria-label={
+                          savedSet.has(job.id)
+                            ? `Remove ${job.title} from saved jobs`
+                            : `Save ${job.title} for later`
+                        }
+                        title={savedSet.has(job.id) ? 'Saved' : 'Save for later'}
+                        className={cn(
+                          'h-8 w-8',
+                          savedSet.has(job.id) && 'text-[var(--accent)]'
+                        )}
                       >
-                        Why this fits
+                        <Bookmark
+                          className={cn('h-4 w-4', savedSet.has(job.id) && 'fill-current')}
+                        />
                       </Button>
 
                       <Button
                         variant="ghost"
                         size="sm"
-                        onClick={() => handleCheckFreshness(job.id)}
-                        disabled={checkingJobId === job.id}
-                        aria-label={`Check if ${job.title} is still open`}
+                        onClick={() => {
+                          setSelectedJobId(job.id);
+                          if (job.isNew) {
+                            void ipcClient
+                              .invoke('jobs:markSeen', { ids: [job.id] })
+                              .then(() => loadAll());
+                          }
+                        }}
                       >
-                        {checkingJobId === job.id ? (
-                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                        ) : (
-                          'Still Open?'
-                        )}
+                        Details
                       </Button>
-
-                      {job.applyUrl.startsWith('http') && (
-                        <a
-                          href={job.applyUrl}
-                          target="_blank"
-                          rel="noreferrer"
-                          className="inline-flex items-center gap-1 text-xs font-medium text-[var(--accent)] hover:underline px-2 py-1"
-                          aria-label={`Open job posting for ${job.title}`}
-                        >
-                          View Post
-                          <ExternalLink className="h-3 w-3" />
-                        </a>
-                      )}
                     </div>
                   </div>
                 );
@@ -865,6 +852,24 @@ export function JobsView({
           await onRefreshStats();
         }}
         onOpenFullTailor={(jobId) => onTailorJob(jobId)}
+      />
+
+      <NeedsReviewModal
+        open={reviewModalOpen}
+        onClose={() => setReviewModalOpen(false)}
+        onUpdated={async () => {
+          await loadAll();
+          await onRefreshStats();
+        }}
+      />
+
+      <AutoApplyPreflightModal
+        open={preflightModalOpen}
+        initialStatus={preflightStatus}
+        onClose={() => setPreflightModalOpen(false)}
+        onConfirmedAndStart={async () => {
+          await startAutonomousNow();
+        }}
       />
     </div>
   );

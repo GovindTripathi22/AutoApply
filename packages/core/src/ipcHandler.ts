@@ -516,6 +516,11 @@ export async function dispatchIpc<C extends IpcChannel>(
       break;
     }
 
+    case 'discovery:getProgress': {
+      result = runtime.discoveryService.getDiscoveryProgress();
+      break;
+    }
+
     case 'discovery:ingestAlert': {
       result = await runtime.discoveryService.ingestAlert(
         input as IpcInput<'discovery:ingestAlert'>
@@ -977,10 +982,11 @@ export async function dispatchIpc<C extends IpcChannel>(
         Boolean(profile.fullName.trim()) &&
         (skills.length > 0 || profile.education.length > 0 || profile.experience.length > 0);
       const profileComplete = Boolean(profile.fullName.trim() && profile.email.trim());
-      const preferencesComplete = profile.preferences.targetRoles.length > 0;
+      const preferencesComplete =
+        profile.preferences.targetRoles.length > 0 || (resumeUploaded && skills.length >= 3);
       const missingSteps: string[] = [];
-      if (!resumeUploaded) missingSteps.push('Upload your resume or add education & skills');
-      if (!profileComplete) missingSteps.push('Complete your Full Name and Email in My Profile');
+      if (!resumeUploaded) missingSteps.push('Upload your Universal Resume');
+      if (!profileComplete) missingSteps.push('Add your Full Name and Email');
       if (!preferencesComplete) missingSteps.push('Add at least one Target Role in Preferences');
 
       result = {
@@ -1103,6 +1109,17 @@ export async function dispatchIpc<C extends IpcChannel>(
       break;
     }
 
+    case 'apply:getPreflightStatus': {
+      result = runtime.applyEngine.getPreflightStatus();
+      break;
+    }
+
+    case 'apply:savePreflightInfo': {
+      const payload = (input as IpcInput<'apply:savePreflightInfo'>) ?? {};
+      result = runtime.applyEngine.savePreflightInfo(payload);
+      break;
+    }
+
     case 'apply:applySingleCustom': {
       const payload = contract.input.parse(input) as {
         jobId: number;
@@ -1143,6 +1160,85 @@ export async function dispatchIpc<C extends IpcChannel>(
         customAngle?: string;
       };
       result = await runtime.slm.draftEmail(payload);
+      break;
+    }
+
+    // Phase 10: Local Authentication, Saved Jobs, Notifications & CSV Export
+    case 'auth:getStatus': {
+      result = runtime.auth.getStatus();
+      break;
+    }
+
+    case 'auth:register': {
+      const payload = input as IpcInput<'auth:register'>;
+      result = runtime.auth.register(payload);
+      break;
+    }
+
+    case 'auth:login': {
+      const payload = input as IpcInput<'auth:login'>;
+      result = runtime.auth.login(payload);
+      break;
+    }
+
+    case 'auth:resetPassword': {
+      const payload = input as IpcInput<'auth:resetPassword'>;
+      result = runtime.auth.resetPassword(payload);
+      break;
+    }
+
+    case 'auth:me': {
+      const payload = (input ?? {}) as { token?: string };
+      result = { user: runtime.auth.verifySession(payload.token) };
+      break;
+    }
+
+    case 'auth:logout': {
+      const payload = (input ?? {}) as { token?: string };
+      result = runtime.auth.logout(payload.token);
+      break;
+    }
+
+    case 'auth:updateAccount': {
+      const payload = input as { token?: string; fullName: string };
+      result = runtime.auth.updateAccount(payload);
+      break;
+    }
+
+    case 'auth:changePassword': {
+      const payload = input as {
+        token?: string;
+        currentPassword: string;
+        newPassword: string;
+      };
+      result = runtime.auth.changePassword(payload);
+      break;
+    }
+
+    case 'jobs:listSaved': {
+      result = { jobIds: runtime.auth.listSavedJobIds() };
+      break;
+    }
+
+    case 'jobs:toggleSaved': {
+      const payload = input as IpcInput<'jobs:toggleSaved'>;
+      result = runtime.auth.toggleSavedJob(payload.jobId, payload.note ?? '');
+      break;
+    }
+
+    case 'notifications:list': {
+      result = runtime.auth.listNotifications();
+      break;
+    }
+
+    case 'notifications:markRead': {
+      const payload = input as IpcInput<'notifications:markRead'>;
+      result = runtime.auth.markNotificationsRead(payload);
+      break;
+    }
+
+    case 'applications:exportCsv': {
+      result = runtime.auth.exportApplicationsCsv();
       break;
     }
   }

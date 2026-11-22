@@ -20,7 +20,13 @@ import {
 } from '@autoapply/shared';
 import type { AutoApplyDb } from '../db/client';
 import { applicationsTable, documentVersionsTable, jobsTable } from '../db/schema';
-import { estimateCandidateYears } from '../discovery/hardFilter';
+import {
+  cleanEducationItem,
+  cleanProjectTitle,
+  formatCandidateDisplayName,
+  isLikelyTechStackLine,
+} from '../vault/resumeParser';
+import { detectCandidateLevel, estimateCandidateYears } from '../discovery/hardFilter';
 import { createLlmProvider, type LlmProvider } from '../llm';
 import type { StructuredLogger } from '../logger';
 import type { MatchingEngineService } from '../matching/matchingService';
@@ -39,15 +45,18 @@ import {
 import { runRuleBasedTruthfulnessCheck, verifyTruthfulness } from './truthfulnessGuard';
 
 const STRONG_ACTION_VERBS = [
-  'Architected',
   'Engineered',
   'Built',
+  'Designed',
   'Implemented',
+  'Developed',
+  'Architected',
   'Delivered',
   'Optimized',
-  'Automated',
-  'Designed',
 ];
+
+const ALREADY_ACTION_LED_RE =
+  /^(?:Shipped|Built|Designed|Implemented|Trained|Engineered|Architected|Developed|Created|Deployed|Integrated|Optimized|Automated|Launched|Led|Crafted|Established|Reduced|Improved|Scaled|Constructed|Maintained|Migrated|Delivered|Drove|Streamlined|Spearheaded|Orchestrated|Refactored|Published|Authored|Formulated|Modeled|Evaluated|Resolved|Accelerated)\b/;
 
 const LlmResumeRewriteSchema = z.object({
   summary: z.string(),
@@ -75,32 +84,267 @@ const LlmCoverLetterSchema = z.object({
 });
 
 function ensureStrongBulletVerb(bullet: string, index: number): string {
-  const trimmed = bullet.trim().replace(/^[-•*]\s*/, '');
+  const trimmed = bullet
+    .replace(/\s+/g, ' ')
+    .trim()
+    .replace(/^[-•*]\s*/, '');
   if (!trimmed) return '';
-  if (/^[A-Z][a-z]+ed\b/.test(trimmed) || /^(Built|Led|Designed|Shipped|Created|Drove)\b/.test(trimmed)) {
-    return trimmed;
+  const withPeriod = /[.!?]$/.test(trimmed) ? trimmed : `${trimmed}.`;
+  if (ALREADY_ACTION_LED_RE.test(withPeriod) || /^[A-Z][a-z]+ed\b/.test(withPeriod)) {
+    return withPeriod;
   }
   const verb = STRONG_ACTION_VERBS[index % STRONG_ACTION_VERBS.length];
-  const loweredFirst = trimmed.charAt(0).toLowerCase() + trimmed.slice(1);
+  const loweredFirst =
+    /^[A-Z]{2,}\b/.test(withPeriod) || /^(?:Next\.js|Node\.js|TypeScript|JavaScript|Python|React|SQL|API|LLM|RAG|MCP|FAISS|Scikit-Learn|Firebase)/.test(withPeriod)
+      ? withPeriod
+      : withPeriod.charAt(0).toLowerCase() + withPeriod.slice(1);
   return `${verb} ${loweredFirst}`;
+}
+
+function truncateAtSentenceBoundary(text: string, maxChars: number): string {
+  const clean = text.replace(/\s+/g, ' ').trim();
+  if (!clean) return '';
+  const ensured = /[.!?]$/.test(clean) ? clean : `${clean}.`;
+  if (ensured.length <= maxChars) return ensured;
+
+  const sentences = ensured.match(/[^.!?]+[.!?]+/g) ?? [ensured];
+  let out = '';
+  for (const sentence of sentences) {
+    const candidate = out ? `${out} ${sentence.trim()}` : sentence.trim();
+    if (candidate.length <= maxChars) {
+      out = candidate;
+    } else {
+      break;
+    }
+  }
+  if (out.length >= 60) return out;
+  // Clean word-boundary fallback if a single sentence is longer than maxChars
+  const slice = ensured.slice(0, maxChars).replace(/\s+\S*$/, '').replace(/[,;:\s]+$/, '');
+  return /[.!?]$/.test(slice) ? slice : `${slice}.`;
+}
+
+function normalizeForDedup(text: string): string {
+  return text
+    .toLowerCase()
+    .replace(/[^a-z0-9\s]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function deduplicateBullets(candidates: string[]): string[] {
+  // Keep longer, more complete bullets when one is a prefix/substring of another
+  const cleaned = candidates
+    .map((b) => b.replace(/\s+/g, ' ').trim().replace(/^[-•*]\s*/, ''))
+    .filter((b) => b.length >= 16 && !isLikelyTechStackLine(b));
+
+  const kept: string[] = [];
+  for (const item of cleaned) {
+    const normItem = normalizeForDedup(item);
+    if (!normItem) continue;
+
+    let replacedOrDuplicate = false;
+    for (let i = 0; i < kept.length; i++) {
+      const normKept = normalizeForDedup(kept[i]);
+      if (normKept === normItem || normKept.includes(normItem)) {
+        replacedOrDuplicate = true;
+        break;
+      }
+      if (normItem.includes(normKept)) {
+        // Incoming bullet is a fuller version of the kept truncated bullet
+        kept[i] = item;
+        replacedOrDuplicate = true;
+        break;
+      }
+      // Check high token overlap (>75%) to prevent near-duplicate bullets
+      const tokensA = new Set(normItem.split(' ').filter((w) => w.length > 2));
+      const tokensB = new Set(normKept.split(' ').filter((w) => w.length > 2));
+      if (tokensA.size >= 5 && tokensB.size >= 5) {
+        let overlap = 0;
+        for (const t of tokensA) if (tokensB.has(t)) overlap++;
+        const ratio = overlap / Math.min(tokensA.size, tokensB.size);
+        if (ratio >= 0.78) {
+          if (item.length > kept[i].length) kept[i] = item;
+          replacedOrDuplicate = true;
+          break;
+        }
+      }
+    }
+    if (!replacedOrDuplicate) {
+      kept.push(item);
+    }
+  }
+  return kept;
+}
+
+function extractCleanProjectBullets(proj: ProjectRecord, maxBullets: number): string[] {
+  const rawLines: string[] = [];
+
+  const pushLines = (block: string) => {
+    if (!block) return;
+    for (const part of block.split(/\r?\n/)) {
+      const s = part.trim();
+      if (!s || isLikelyTechStackLine(s)) continue;
+      // Split accidental "TechStackShipped..." concatenation if still present
+      const cleaned = s.replace(
+        /^.*?(?:Tailwind CSS|Web Speech API|AI Agents|Multi-Agent|Vite)\s*(?=(?:Shipped|Built|Designed|Implemented|Trained|Engineered)\b)/i,
+        ''
+      ).trim();
+      if (cleaned && !isLikelyTechStackLine(cleaned)) {
+        rawLines.push(cleaned);
+      }
+    }
+  };
+
+  // Prefer complete detailedDescription lines first, then solution, metricsImpact, oneLineSummary
+  pushLines(proj.detailedDescription);
+  pushLines(proj.solution);
+  for (const m of proj.metricsImpact) pushLines(m);
+  pushLines(proj.oneLineSummary);
+
+  const deduped = deduplicateBullets(rawLines);
+  // Sort quantified bullets higher while preserving narrative order for ties
+  const scored = deduped.map((b, idx) => ({
+    bullet: b,
+    idx,
+    quant: scoreBulletQuantification(b),
+  }));
+  scored.sort((a, b) => (b.quant !== a.quant ? b.quant - a.quant : a.idx - b.idx));
+
+  return scored
+    .slice(0, maxBullets)
+    .map((item, idx) => ensureStrongBulletVerb(item.bullet, idx))
+    .filter(Boolean);
+}
+
+function buildTailoredHeadline(
+  profile: CandidateProfile,
+  orderedSkills: string[],
+  isFresherOrEntry: boolean
+): string {
+  const raw = (profile.headline ?? '').trim();
+  const isRedundantDefault =
+    !raw ||
+    /^software engineer intern\s*[·|/-]\s*software engineer$/i.test(raw) ||
+    /github\.com|linkedin\.com/i.test(raw);
+
+  if (!isRedundantDefault && raw.length <= 85) {
+    return raw;
+  }
+
+  const corpus = `${profile.summary} ${orderedSkills.join(' ')}`.toLowerCase();
+  const hasFullStack = /\b(full[-\s]?stack|next\.?js|react|typescript|node\.?js)\b/i.test(corpus);
+  const hasAi = /\b(generative\s+ai|gen\s*ai|llm|rag|agentic|multi-agent|mcp|machine\s+learning|scikit-learn|pytorch)\b/i.test(
+    corpus
+  );
+
+  if (hasFullStack && hasAi) {
+    return isFresherOrEntry
+      ? 'Full-Stack & Generative AI Software Engineer'
+      : 'Full-Stack & AI Systems Engineer';
+  }
+  if (hasAi) return 'AI & Software Engineer';
+  if (hasFullStack) return 'Full-Stack Software Engineer';
+  return isFresherOrEntry ? 'Software Engineer · Computer Science' : 'Software Engineer';
+}
+
+function scoreBulletQuantification(bullet: string): number {
+  let score = 0;
+  if (/\d+(?:\.\d+)?%/.test(bullet)) score += 3;
+  if (/\b\d+(?:[.,]\d+)?(?:\+|x|k|m|ms|s|hrs?|users?|students?|requests?|routes?|tools?|stages?|tiers?|sources?)\b/i.test(bullet)) score += 2;
+  if (/\d/.test(bullet)) score += 1;
+  return score;
+}
+
+function extractUniversalVerifiedKeywords(params: {
+  profile: CandidateProfile;
+  skills: SkillRecord[];
+  projects: ProjectRecord[];
+  missingKeywords: string[];
+}): string[] {
+  const { profile, skills, projects, missingKeywords } = params;
+  if (missingKeywords.length === 0) return [];
+
+  // Build candidate's full Universal Resume verified text corpus (zero fabrication)
+  const corpus = [
+    profile.headline,
+    profile.summary,
+    ...skills.map((s) => `${s.name} ${s.category}`),
+    ...profile.experience.flatMap((e) => [e.title, e.company, ...e.bullets]),
+    ...projects.flatMap((p) => [
+      p.title,
+      p.role,
+      p.oneLineSummary,
+      p.detailedDescription,
+      p.problem,
+      p.solution,
+      ...p.techStackTags,
+      ...p.metricsImpact,
+    ]),
+    ...profile.education.map((ed) => `${ed.degree} ${ed.field} ${ed.school} ${ed.coursework ?? ''}`),
+    ...profile.certifications.map((c) => `${c.name} ${c.issuer}`),
+  ]
+    .filter(Boolean)
+    .join(' ')
+    .toLowerCase();
+
+  const verified: string[] = [];
+  for (const kw of missingKeywords) {
+    const clean = kw.trim();
+    if (!clean || clean.length < 2) continue;
+    const lower = clean.toLowerCase();
+    // Strict zero-fabrication: only surface keywords literally present in candidate's Universal Resume corpus
+    if (corpus.includes(lower)) {
+      verified.push(clean);
+    }
+  }
+  return Array.from(new Set(verified)).slice(0, 8);
 }
 
 function normalizeSkillOrder(
   candidateSkills: SkillRecord[],
   projects: ProjectRecord[],
-  reqs: ExtractedJobRequirements
+  reqs: ExtractedJobRequirements,
+  extraVerifiedTerms: string[] = []
 ): string[] {
   const allCandidate = new Map<string, string>();
-  for (const s of candidateSkills) {
-    const k = s.name.trim().toLowerCase();
-    if (k && !allCandidate.has(k)) allCandidate.set(k, s.name.trim());
-  }
-  for (const p of projects) {
-    for (const tag of p.techStackTags) {
-      const k = tag.trim().toLowerCase();
-      if (k && !allCandidate.has(k)) allCandidate.set(k, tag.trim());
+  const addSkill = (raw: string) => {
+    const display = raw.trim().replace(/[.;]+$/, '');
+    if (!display || display.length < 2 || display.length > 34) return;
+    const k = display.toLowerCase();
+    // Avoid noisy duplicate aliases & redundant versioned siblings (e.g., React + React 18, Next.js + Next.js 15)
+    if (k === 'tailwind' && allCandidate.has('tailwind css')) return;
+    if (k === 'tailwind css' && allCandidate.has('tailwind')) {
+      allCandidate.delete('tailwind');
     }
+    if (k === 'rest api' && allCandidate.has('rest apis')) return;
+    if (k === 'python microservices' && allCandidate.has('python')) {
+      if (!allCandidate.has('microservices')) allCandidate.set('microservices', 'Microservices');
+      return;
+    }
+    if (k === 'python' && allCandidate.has('python microservices')) {
+      allCandidate.delete('python microservices');
+      if (!allCandidate.has('microservices')) allCandidate.set('microservices', 'Microservices');
+    }
+    if (/^react\s+\d+$/i.test(k) && allCandidate.has('react')) return;
+    if (/^next\.?js\s+\d+$/i.test(k) && allCandidate.has('next.js')) return;
+    if (k === 'react') {
+      for (const existing of Array.from(allCandidate.keys())) {
+        if (/^react\s+\d+$/i.test(existing)) allCandidate.delete(existing);
+      }
+    }
+    if (k === 'next.js') {
+      for (const existing of Array.from(allCandidate.keys())) {
+        if (/^next\.?js\s+\d+$/i.test(existing)) allCandidate.delete(existing);
+      }
+    }
+    if (!allCandidate.has(k)) allCandidate.set(k, display);
+  };
+
+  for (const s of candidateSkills) addSkill(s.name);
+  for (const p of projects) {
+    for (const tag of p.techStackTags) addSkill(tag);
   }
+  for (const term of extraVerifiedTerms) addSkill(term);
 
   const jdPriority = [
     ...reqs.mustHaveSkills,
@@ -128,7 +372,7 @@ function normalizeSkillOrder(
     }
   }
 
-  return ordered.slice(0, 22);
+  return ordered.slice(0, 26);
 }
 
 function countWords(text: string): number {
@@ -339,82 +583,163 @@ export class DocumentGeneratorService {
     selectedProjects: SelectedProjectMatch[];
     requirements: ExtractedJobRequirements;
     compactPass?: boolean;
+    missingKeywords?: string[];
+    passNumber?: number;
   }): TailoredResumeContent {
-    const { jobTitle, profile, skills, projects, selectedProjects, requirements, compactPass } =
-      params;
+    const {
+      jobTitle,
+      profile,
+      skills,
+      projects,
+      selectedProjects,
+      requirements,
+      compactPass,
+      missingKeywords = [],
+      passNumber = 1,
+    } = params;
 
-    const orderedSkills = normalizeSkillOrder(skills, projects, requirements);
+    // On Pass 2 & Pass 3, surface additional JD keywords ONLY when truthfully backed by the candidate's Universal Resume
+    const verifiedMissingTerms =
+      passNumber >= 2
+        ? extractUniversalVerifiedKeywords({
+            profile,
+            skills,
+            projects,
+            missingKeywords,
+          })
+        : [];
+
+    const orderedSkills = normalizeSkillOrder(skills, projects, requirements, verifiedMissingTerms);
+    const jdTargetTerms = [
+      ...requirements.mustHaveSkills,
+      ...requirements.niceToHaveSkills,
+      ...requirements.keywords,
+    ];
     const matchedTruthfulSkills = orderedSkills.filter((sk) =>
-      [...requirements.mustHaveSkills, ...requirements.niceToHaveSkills, ...requirements.keywords].some(
-        (jd) => jd.toLowerCase() === sk.toLowerCase()
+      jdTargetTerms.some(
+        (jd) =>
+          jd.toLowerCase() === sk.toLowerCase() ||
+          sk.toLowerCase().includes(jd.toLowerCase()) ||
+          jd.toLowerCase().includes(sk.toLowerCase())
       )
     );
 
-    const years = estimateCandidateYears(profile, skills);
+    const level = detectCandidateLevel(profile, skills);
+    const headline = buildTailoredHeadline(profile, orderedSkills, level.isFresherOrEntry);
     const focusSkills = (
       matchedTruthfulSkills.length > 0 ? matchedTruthfulSkills : orderedSkills
-    ).slice(0, 6);
+    ).slice(0, passNumber >= 2 ? 7 : 5);
 
-    const baseSummary = profile.summary.trim();
-    const roleFocusLine = `${profile.headline || jobTitle}${
-      years > 0 ? ` with ${years}+ years of hands-on experience` : ''
-    }${focusSkills.length > 0 ? ` specializing in ${focusSkills.join(', ')}` : ''}.`;
-
-    const summary = compactPass
-      ? roleFocusLine
-      : [roleFocusLine, baseSummary].filter(Boolean).join(' ').slice(0, 480);
+    // Craft a crisp, cohesive, recruiter-grade summary — NEVER prepend robotic "with 1 years" prefixes or truncate mid-sentence
+    const baseSummary = profile.summary.replace(/\s+/g, ' ').trim();
+    let summary = '';
+    if (baseSummary.length >= 60) {
+      const verifiedAddon =
+        passNumber >= 2 && verifiedMissingTerms.length > 0
+          ? ` Core technical strengths include ${verifiedMissingTerms.slice(0, 5).join(', ')}.`
+          : focusSkills.length >= 2 && !focusSkills.every((s) => baseSummary.toLowerCase().includes(s.toLowerCase()))
+            ? ` Core stack: ${focusSkills.slice(0, 5).join(', ')}.`
+            : '';
+      summary = truncateAtSentenceBoundary(
+        `${baseSummary}${verifiedAddon}`,
+        compactPass ? 390 : 580
+      );
+    } else {
+      const yearsPhrase =
+        !level.isFresherOrEntry && level.candidateYears >= 2
+          ? ` with ${level.candidateYears} years of hands-on engineering experience`
+          : level.graduationYear
+            ? ` (Class of ${level.graduationYear})`
+            : '';
+      const rawFallback = `${headline}${yearsPhrase} focused on building reliable production software${
+        focusSkills.length > 0 ? ` with ${focusSkills.join(', ')}` : ''
+      }.`;
+      summary = truncateAtSentenceBoundary(rawFallback, compactPass ? 340 : 480);
+    }
 
     const expLimit = compactPass ? 2 : 3;
     const bulletLimit = compactPass ? 2 : 4;
     const tailoredExperience: TailoredExperienceItem[] = profile.experience
       .slice(0, expLimit)
-      .map((exp) => ({
-        id: exp.id,
-        company: exp.company,
-        title: exp.title,
-        location: exp.location,
-        startDate: exp.startDate,
-        endDate: exp.endDate,
-        current: exp.current,
-        bullets: exp.bullets
-          .slice(0, bulletLimit)
-          .map((b, idx) => ensureStrongBulletVerb(b, idx))
-          .filter(Boolean),
-      }));
-
-    const projectById = new Map(projects.map((p) => [p.id, p]));
-    const pickedProjects =
-      selectedProjects.length > 0
-        ? selectedProjects
-            .map((sp) => projectById.get(sp.projectId))
-            .filter((p): p is ProjectRecord => Boolean(p))
-        : projects.slice(0, 3);
-
-    const projCountLimit = compactPass ? 2 : 3;
-    const tailoredProjects: TailoredProjectItem[] = pickedProjects
-      .slice(0, projCountLimit)
-      .map((proj) => {
-        const rawBullets: string[] = [];
-        if (proj.oneLineSummary) rawBullets.push(proj.oneLineSummary);
-        if (proj.solution) rawBullets.push(proj.solution);
-        for (const m of proj.metricsImpact) {
-          if (m.trim()) rawBullets.push(m.trim());
-        }
-        const deduped = Array.from(new Set(rawBullets))
-          .slice(0, compactPass ? 2 : 3)
-          .map((b, idx) => ensureStrongBulletVerb(b, idx));
+      .map((exp) => {
+        const cleanBullets = deduplicateBullets(exp.bullets);
+        const prioritizedBullets = [...cleanBullets].sort(
+          (a, b) => scoreBulletQuantification(b) - scoreBulletQuantification(a)
+        );
         return {
-          projectId: proj.id,
-          title: proj.title,
-          role: proj.role,
-          startDate: proj.startDate,
-          endDate: proj.endDate,
-          techStackTags: proj.techStackTags.slice(0, 6),
-          githubUrl: proj.githubUrl,
-          demoUrl: proj.demoUrl,
-          bullets: deduped,
+          id: exp.id,
+          company: exp.company,
+          title: exp.title,
+          location: exp.location,
+          startDate: exp.startDate,
+          endDate: exp.endDate,
+          current: exp.current,
+          bullets: prioritizedBullets
+            .slice(0, bulletLimit)
+            .map((b, idx) => ensureStrongBulletVerb(b, idx))
+            .filter(Boolean),
         };
       });
+
+    // Order projects: JD-selected projects first, then remaining strong projects so freshers have a rich 1-page portfolio
+    const projectById = new Map(projects.map((p) => [p.id, p]));
+    const orderedProjects: ProjectRecord[] = [];
+    const seenProjIds = new Set<number>();
+    for (const sp of selectedProjects) {
+      const found = projectById.get(sp.projectId);
+      if (found && !seenProjIds.has(found.id)) {
+        seenProjIds.add(found.id);
+        orderedProjects.push(found);
+      }
+    }
+    for (const p of projects) {
+      if (!seenProjIds.has(p.id)) {
+        seenProjIds.add(p.id);
+        orderedProjects.push(p);
+      }
+    }
+
+    const hasExperience = tailoredExperience.length > 0;
+    const projCountLimit = compactPass ? (hasExperience ? 2 : 4) : hasExperience ? 3 : 5;
+    const projBulletLimit = compactPass ? 2 : hasExperience ? 2 : 3;
+
+    const tailoredProjects: TailoredProjectItem[] = orderedProjects
+      .slice(0, projCountLimit)
+      .map((proj) => {
+        const cleanRole =
+          proj.role && !/^developer$/i.test(proj.role.trim()) ? proj.role.trim() : '';
+        const rawCleanTags = proj.techStackTags
+          .map((t) => t.trim())
+          .filter((t) => t && !/^github$/i.test(t) && !/^tailwind$/i.test(t));
+        const cleanTags = rawCleanTags
+          .filter((tag, idx, arr) => {
+            const lower = tag.toLowerCase();
+            if (arr.findIndex((other) => other.toLowerCase() === lower) !== idx) return false;
+            // Drop redundant short tag when a more specific compound tag already covers it (e.g. "Python" + "Python Microservices", "LLM" + "LLM Structured Outputs")
+            const escaped = lower.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+            const wordRe = new RegExp(`(?:^|\\s)${escaped}(?:\\s|$)`, 'i');
+            if (
+              !tag.includes(' ') &&
+              arr.some((other) => other.toLowerCase() !== lower && other.includes(' ') && wordRe.test(other))
+            ) {
+              return false;
+            }
+            return true;
+          })
+          .slice(0, 6);
+        return {
+          projectId: proj.id,
+          title: cleanProjectTitle(proj.title),
+          role: cleanRole,
+          startDate: proj.startDate,
+          endDate: proj.endDate,
+          techStackTags: cleanTags,
+          githubUrl: proj.githubUrl,
+          demoUrl: proj.demoUrl,
+          bullets: extractCleanProjectBullets(proj, projBulletLimit),
+        };
+      })
+      .filter((p) => p.title.length >= 2 && p.bullets.length > 0);
 
     const links = [
       profile.linkedinUrl,
@@ -426,18 +751,22 @@ export class DocumentGeneratorService {
       .filter(Boolean)
       .slice(0, 4);
 
+    const cleanEducation = profile.education.map((ed) =>
+      cleanEducationItem(ed, `${profile.summary} ${profile.headline}`)
+    );
+
     return TailoredResumeContentSchema.parse({
-      fullName: profile.fullName || 'Candidate',
+      fullName: formatCandidateDisplayName(profile.fullName) || 'Candidate',
       email: profile.email || 'candidate@example.com',
       phone: profile.phone,
       location: profile.location,
-      headline: profile.headline || jobTitle,
+      headline,
       links,
       summary,
       skills: orderedSkills,
       experience: tailoredExperience,
       projects: tailoredProjects,
-      education: profile.education,
+      education: cleanEducation,
       certifications: profile.certifications,
     });
   }
@@ -556,8 +885,9 @@ export class DocumentGeneratorService {
       `Tailor the candidate's summary, skill priority order, and STAR/impact bullets for "${params.jobTitle}" at ${params.company}.`,
       `STRICT RULES:`,
       `- NEVER invent or add any skill, employer, title, degree, date, or metric/number not present in BASE_RESUME.`,
+      `- Write a crisp, recruiter-ready 2–3 sentence summary (45–70 words) with complete sentences — never truncate mid-sentence.`,
       `- Integrate exact JD keywords ONLY where they truthfully reflect existing experience/projects.`,
-      `- Use strong action verbs in bullets.`,
+      `- Write punchy XYZ/STAR impact bullets led by strong past-tense action verbs; NEVER output raw tech-stack lists as bullets or duplicate bullets.`,
       params.customInstructions ? `User instructions: ${params.customInstructions}` : '',
       params.priorFixes.length > 0
         ? `ATS fixes to address: ${params.priorFixes.join(' | ')}`
@@ -601,20 +931,22 @@ export class DocumentGeneratorService {
 
     return {
       ...params.baseResume,
-      summary: parsed.summary.trim() || params.baseResume.summary,
+      summary: parsed.summary.trim()
+        ? truncateAtSentenceBoundary(parsed.summary.trim(), 580)
+        : params.baseResume.summary,
       skills: mergedSkills,
       experience: params.baseResume.experience.map((exp) => ({
         ...exp,
         bullets:
           (expMap.get(exp.id)?.length ?? 0) > 0
-            ? expMap.get(exp.id)!.slice(0, 4)
+            ? deduplicateBullets(expMap.get(exp.id)!).slice(0, 4)
             : exp.bullets,
       })),
       projects: params.baseResume.projects.map((proj) => ({
         ...proj,
         bullets:
           (projMap.get(proj.projectId)?.length ?? 0) > 0
-            ? projMap.get(proj.projectId)!.slice(0, 3)
+            ? deduplicateBullets(projMap.get(proj.projectId)!).slice(0, 3)
             : proj.bullets,
       })),
     };
@@ -665,14 +997,21 @@ export class DocumentGeneratorService {
       throw new Error(`Job #${params.jobId} not found`);
     }
 
-    let match = this.matchingEngine.getCachedMatch(params.jobId);
-    if (!match) {
-      match = await this.matchingEngine.scoreJob(params.jobId);
-    }
-
     const profile = this.profileVault.getProfile();
     const skills = this.profileVault.listSkills();
     const projects = this.projectVault.listProjects();
+    const validProjectIds = new Set(projects.map((p) => p.id));
+
+    let match = this.matchingEngine.getCachedMatch(params.jobId);
+    const hasStaleProjectRefs =
+      Boolean(match) &&
+      match!.selectedProjects.length > 0 &&
+      match!.selectedProjects.every((sp) => !validProjectIds.has(sp.projectId));
+
+    if (!match || hasStaleProjectRefs) {
+      match = await this.matchingEngine.scoreJob(params.jobId, { force: true, useLlm: false });
+    }
+
     const candidateYears = estimateCandidateYears(profile, skills);
     const templateId: ResumeTemplateId = params.templateId ?? 'classic-ats';
     const maxIterations = Math.min(3, Math.max(1, params.maxIterations ?? 3));
@@ -731,6 +1070,7 @@ export class DocumentGeneratorService {
     let iterationsRun = 0;
 
     let priorFixes: string[] = [];
+    let priorMissingKeywords: string[] = [];
     let priorViolations: string[] = [];
 
     for (let iter = 1; iter <= maxIterations; iter++) {
@@ -744,7 +1084,9 @@ export class DocumentGeneratorService {
         projects,
         selectedProjects: match.selectedProjects,
         requirements: match.extractedRequirements,
-        compactPass: priorFixes.some((f) => f.toLowerCase().includes('condense')) || iter >= 3,
+        compactPass: priorFixes.some((f) => f.toLowerCase().includes('condense')),
+        missingKeywords: priorMissingKeywords,
+        passNumber: iter,
       });
 
       if (llm) {
@@ -817,6 +1159,8 @@ export class DocumentGeneratorService {
             selectedProjects: match.selectedProjects,
             requirements: match.extractedRequirements,
             compactPass: false,
+            missingKeywords: priorMissingKeywords,
+            passNumber: iter,
           });
           candidateCoverLetter = this.buildDeterministicCoverLetter({
             jobTitle: job.title,
@@ -871,11 +1215,13 @@ export class DocumentGeneratorService {
         bestReport = atsReport;
       }
 
-      if (atsReport.score >= 85 && bestTruth.passed) {
+      // Target 90+ ATS across 2-3 refinement passes (never stop early below 90)
+      if (atsReport.score >= 90 && bestTruth.passed) {
         break;
       }
 
       priorFixes = atsReport.fixes;
+      priorMissingKeywords = atsReport.missingKeywords;
     }
 
     // Ensure final rendered outputs exist if all iterations were blocked early

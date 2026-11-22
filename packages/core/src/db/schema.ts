@@ -362,3 +362,46 @@ export const founderOutreachTable = sqliteTable('founder_outreach', {
   createdAt: text('created_at').notNull(),
   updatedAt: text('updated_at').notNull(),
 });
+
+export const usersTable = sqliteTable('users', {
+  id: integer('id').primaryKey({ autoIncrement: true }),
+  email: text('email').notNull().unique(),
+  fullName: text('full_name').notNull(),
+  passwordHash: text('password_hash').notNull(),
+  passwordSalt: text('password_salt').notNull(),
+  recoveryHash: text('recovery_hash').notNull(),
+  recoverySalt: text('recovery_salt').notNull(),
+  role: text('role').notNull().default('member'),
+  lastLoginAt: text('last_login_at'),
+  createdAt: text('created_at').notNull(),
+  updatedAt: text('updated_at').notNull(),
+});
+
+export const authSessionsTable = sqliteTable('auth_sessions', {
+  id: integer('id').primaryKey({ autoIncrement: true }),
+  userId: integer('user_id')
+    .notNull()
+    .references(() => usersTable.id, { onDelete: 'cascade' }),
+  tokenHash: text('token_hash').notNull().unique(),
+  expiresAt: text('expires_at').notNull(),
+  createdAt: text('created_at').notNull(),
+});
+
+export const savedJobsTable = sqliteTable('saved_jobs', {
+  jobId: integer('job_id')
+    .primaryKey()
+    .references(() => jobsTable.id, { onDelete: 'cascade' }),
+  note: text('note').notNull().default(''),
+  createdAt: text('created_at').notNull(),
+});
+
+export const appNotificationsTable = sqliteTable('app_notifications', {
+  id: integer('id').primaryKey({ autoIncrement: true }),
+  kind: text('kind').notNull().default('info'),
+  title: text('title').notNull(),
+  message: text('message').notNull(),
+  targetSection: text('target_section').notNull().default('dashboard'),
+  read: integer('read').notNull().default(0),
+  createdAt: text('created_at').notNull(),
+});
+

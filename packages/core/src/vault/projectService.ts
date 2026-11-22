@@ -1,4 +1,4 @@
-import { desc, eq } from 'drizzle-orm';
+import { asc, desc, eq } from 'drizzle-orm';
 import {
   ProjectInputSchema,
   type ProjectListQuerySchema,
@@ -9,6 +9,7 @@ import type { AutoApplyDb } from '../db/client';
 import { projectsTable } from '../db/schema';
 import type { EmbeddingService } from '../embeddings';
 import type { StructuredLogger } from '../logger';
+import { reassembleShatteredResumeProjects } from './resumeParser';
 
 function safeArray(raw: string | null | undefined): string[] {
   if (!raw) return [];
@@ -90,11 +91,88 @@ export class ProjectVaultService {
     };
   }
 
+  private repairShatteredResumeProjectsIfNeeded(): void {
+    const orderedAsc = this.db
+      .select()
+      .from(projectsTable)
+      .orderBy(asc(projectsTable.id))
+      .all();
+
+    const resumeRows = orderedAsc.filter((r) => r.sourceType === 'resume');
+    if (resumeRows.length < 3) return;
+
+    const rebuilt = reassembleShatteredResumeProjects(
+      resumeRows.map((r) => ({
+        title: r.name,
+        oneLineSummary: r.oneLineSummary,
+        detailedDescription: r.detailedDescription,
+        sourceType: r.sourceType,
+      }))
+    );
+
+    if (!rebuilt || rebuilt.length === 0) return;
+
+    const now = new Date().toISOString();
+    for (const oldRow of resumeRows) {
+      this.db.delete(projectsTable).where(eq(projectsTable.id, oldRow.id)).run();
+      this.embeddings.deleteEntityEmbedding('project', oldRow.id);
+    }
+
+    for (const proj of rebuilt) {
+      const inserted = this.db
+        .insert(projectsTable)
+        .values({
+          name: proj.title.trim(),
+          oneLineSummary: proj.oneLineSummary.trim(),
+          detailedDescription: proj.detailedDescription.trim(),
+          problem: proj.problem.trim(),
+          solution: proj.solution.trim(),
+          techStackJson: JSON.stringify(proj.techStackTags),
+          domainTagsJson: JSON.stringify(proj.domainTags),
+          role: proj.role.trim(),
+          highlightsJson: JSON.stringify(proj.metricsImpact),
+          url: proj.githubUrl.trim() || proj.demoUrl.trim() || null,
+          githubUrl: proj.githubUrl.trim(),
+          demoUrl: proj.demoUrl.trim(),
+          startDate: proj.startDate.trim(),
+          endDate: proj.endDate.trim(),
+          featured: proj.featured ? 1 : 0,
+          sourceType: 'resume',
+          createdAt: now,
+          updatedAt: now,
+        })
+        .returning()
+        .get();
+
+      void this.embeddings.upsertEntityEmbedding(
+        'project',
+        inserted.id,
+        this.buildEmbeddingText({
+          title: proj.title,
+          oneLineSummary: proj.oneLineSummary,
+          detailedDescription: proj.detailedDescription,
+          problem: proj.problem,
+          solution: proj.solution,
+          techStackTags: proj.techStackTags,
+          domainTags: proj.domainTags,
+          metricsImpact: proj.metricsImpact,
+          role: proj.role,
+        })
+      );
+    }
+
+    this.logger?.info(
+      'projects',
+      `Self-healed ${resumeRows.length} shattered resume project fragments into ${rebuilt.length} clean projects`
+    );
+  }
+
   listProjects(query?: z.infer<typeof ProjectListQuerySchema>): ProjectRecord[] {
+    this.repairShatteredResumeProjectsIfNeeded();
     const rows = this.db
       .select()
       .from(projectsTable)
-      .orderBy(desc(projectsTable.featured), desc(projectsTable.id))
+      .orderBy(desc(projectsTable.featured), asc(projectsTable.id))
       .all();
     const embMap = this.embeddings.getEmbeddingMap('project');
     const search = query?.search?.trim().toLowerCase() ?? '';

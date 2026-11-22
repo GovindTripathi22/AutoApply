@@ -261,6 +261,66 @@
   animation: aa-emphasized-enter 220ms cubic-bezier(0.2, 0, 0, 1) both;
 }
 
+.aa-card-lift {
+  transition:
+    transform 180ms cubic-bezier(0.2, 0, 0, 1),
+    border-color 180ms ease,
+    box-shadow 180ms ease;
+}
+
+.aa-card-lift:hover {
+  transform: translateY(-2px);
+  box-shadow: 0 10px 24px -14px rgba(15, 23, 42, 0.22);
+}
+
+.dark .aa-card-lift:hover {
+  box-shadow: 0 12px 26px -14px rgba(0, 0, 0, 0.55);
+}
+
+.aa-hero-surface {
+  background-image: radial-gradient(
+    ellipse 85% 90% at 92% 0%,
+    rgba(37, 99, 235, 0.08),
+    transparent 65%
+  );
+}
+
+.dark .aa-hero-surface {
+  background-image: radial-gradient(
+    ellipse 85% 90% at 92% 0%,
+    rgba(59, 130, 246, 0.14),
+    transparent 65%
+  );
+}
+
+@keyframes aa-progress-sheen {
+  0% {
+    transform: translateX(-120%);
+  }
+  100% {
+    transform: translateX(260%);
+  }
+}
+
+.aa-progress-sheen {
+  position: relative;
+  overflow: hidden;
+}
+
+.aa-progress-sheen::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  width: 45%;
+  background: linear-gradient(
+    90deg,
+    transparent,
+    rgba(255, 255, 255, 0.42),
+    transparent
+  );
+  animation: aa-progress-sheen 1.7s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .google-prism-ring,
   .resume-scan-beam,
@@ -271,9 +331,14 @@
   .google-aurora-bar,
   .google-shimmer,
   .google-live-pulse::after,
-  .aa-enter {
+  .aa-enter,
+  .aa-progress-sheen::after {
     animation: none;
   }
+  .aa-card-lift:hover {
+    transform: none;
+  }
 }
+
 
 

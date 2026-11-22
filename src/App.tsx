@@ -1,17 +1,29 @@
-import { useCallback, useEffect, useState } from 'react';
-import { Menu, Moon, Sun } from 'lucide-react';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { AnimatePresence, motion } from 'motion/react';
+import { FileUp, Menu, Moon, Search, Sun } from 'lucide-react';
 import {
   DEFAULT_APP_SETTINGS,
+  type AppNotificationRecord,
   type AppSettings,
   type AuditLogRecord,
+  type AuthUser,
+  type AutoApplyPreflightStatus,
   type NavSection,
   type PlatformInfo,
   type SecretStatus,
   type WorkspaceStats,
 } from '@autoapply/shared';
-import { ipcClient } from '@/lib/ipcClient';
+import { ipcClient, setAuthToken, setUnauthorizedHandler } from '@/lib/ipcClient';
+import { AuthScreen } from '@/components/AuthScreen';
+import { AccountModal } from '@/components/AccountModal';
+import { AutoApplyPreflightModal } from '@/components/AutoApplyPreflightModal';
+import { CommandPalette } from '@/components/CommandPalette';
+import { KeyboardShortcutsModal } from '@/components/KeyboardShortcutsModal';
+import { NeedsReviewModal } from '@/components/NeedsReviewModal';
+import { NotificationBell } from '@/components/NotificationBell';
 import { NAV_ITEMS, Sidebar } from '@/components/Sidebar';
 import { OnboardingWizard } from '@/components/OnboardingWizard';
+import { ToastContainer, type ToastItem } from '@/components/ToastContainer';
 import { DashboardView } from '@/components/views/DashboardView';
 import { SettingsView } from '@/components/views/SettingsView';
 import { LogsView } from '@/components/views/LogsView';
@@ -25,6 +37,7 @@ import { FounderOutreachView } from '@/components/views/FounderOutreachView';
 import { Button } from '@/components/ui/button';
 
 export default function App() {
+  const [authUser, setAuthUser] = useState<AuthUser | null>(null);
   const [activeSection, setActiveSection] = useState<NavSection>('dashboard');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [settings, setSettings] = useState<AppSettings>(DEFAULT_APP_SETTINGS);
@@ -41,14 +54,63 @@ export default function App() {
   const [stats, setStats] = useState<WorkspaceStats | null>(null);
   const [auditLogs, setAuditLogs] = useState<AuditLogRecord[]>([]);
   const [platformInfo, setPlatformInfo] = useState<PlatformInfo | null>(null);
+  const [notifications, setNotifications] = useState<AppNotificationRecord[]>([]);
+  const [unreadNotifications, setUnreadNotifications] = useState(0);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+
+  // Modals & essential utilities
   const [wizardOpen, setWizardOpen] = useState(false);
+  const [accountModalOpen, setAccountModalOpen] = useState(false);
+  const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
+  const [shortcutsModalOpen, setShortcutsModalOpen] = useState(false);
+  const [globalReviewOpen, setGlobalReviewOpen] = useState(false);
+  const [globalPreflightOpen, setGlobalPreflightOpen] = useState(false);
+  const [globalPreflightStatus, setGlobalPreflightStatus] =
+    useState<AutoApplyPreflightStatus | null>(null);
+  const [toasts, setToasts] = useState<ToastItem[]>([]);
+
   const [tailorJobId, setTailorJobId] = useState<number | null>(null);
   const [outreachTargetId, setOutreachTargetId] = useState<number | null>(null);
   const [profileInitialTab, setProfileInitialTab] = useState<
     'details' | 'resume-import' | 'answer-bank'
   >('details');
+  const pendingGChordRef = useRef<number | null>(null);
+
+  const pushToast = useCallback(
+    (message: string, kind: 'success' | 'error' | 'info' = 'info') => {
+      const id = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+      setToasts((prev) => [...prev.slice(-3), { id, message, kind }]);
+      window.setTimeout(() => {
+        setToasts((prev) => prev.filter((t) => t.id !== id));
+      }, 3600);
+    },
+    []
+  );
+
+  const dismissToast = useCallback((id: string) => {
+    setToasts((prev) => prev.filter((t) => t.id !== id));
+  }, []);
+
+  useEffect(() => {
+    setUnauthorizedHandler(() => {
+      setAuthUser(null);
+      setAccountModalOpen(false);
+      setCommandPaletteOpen(false);
+      pushToast('Session expired. Please sign in again.', 'info');
+    });
+    return () => setUnauthorizedHandler(null);
+  }, [pushToast]);
+
+  const loadNotifications = useCallback(async () => {
+    try {
+      const res = await ipcClient.invoke('notifications:list');
+      setNotifications(res.notifications);
+      setUnreadNotifications(res.unreadCount);
+    } catch {
+      // Keep prior notifications on transient failure
+    }
+  }, []);
 
   const handleOpenTailorStudio = useCallback((jobId: number) => {
     setTailorJobId(jobId);
@@ -62,8 +124,7 @@ export default function App() {
   }, []);
 
   const handleOpenResumeImport = useCallback(() => {
-    setProfileInitialTab('resume-import');
-    setActiveSection('profile');
+    setWizardOpen(true);
   }, []);
 
   const refreshStatsAndAudit = useCallback(async () => {
@@ -73,23 +134,28 @@ export default function App() {
     ]);
     setStats(statsRes);
     setAuditLogs(auditRes.entries);
-  }, []);
+    void loadNotifications();
+  }, [loadNotifications]);
 
   const loadAll = useCallback(async () => {
+    setLoading(true);
     try {
-      const [settingsRes, statsRes, auditRes, platformRes] = await Promise.all([
+      const [settingsRes, statsRes, auditRes, platformRes, notifRes] = await Promise.all([
         ipcClient.invoke('settings:get'),
         ipcClient.invoke('db:stats'),
         ipcClient.invoke('audit:list', { limit: 20 }),
         ipcClient.invoke('app:getPlatformInfo'),
+        ipcClient.invoke('notifications:list'),
       ]);
       setSettings(settingsRes.settings);
       setSecrets(settingsRes.secrets);
       setStats(statsRes);
       setAuditLogs(auditRes.entries);
       setPlatformInfo(platformRes);
+      setNotifications(notifRes.notifications);
+      setUnreadNotifications(notifRes.unreadCount);
       setError(null);
-      return settingsRes.settings;
+      return { settings: settingsRes.settings, stats: statsRes };
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
       return null;
@@ -99,15 +165,16 @@ export default function App() {
   }, []);
 
   useEffect(() => {
+    if (!authUser) return;
     void loadAll().then((loaded) => {
       if (!loaded) return;
       const params = new URLSearchParams(window.location.search);
       const autostart = params.get('autostart') === '1';
-      if (!autostart && !loaded.onboardingCompleted) {
+      if (!autostart && (!loaded.settings.onboardingCompleted || loaded.stats.skillsCount === 0)) {
         setWizardOpen(true);
       }
     });
-  }, [loadAll]);
+  }, [authUser, loadAll]);
 
   useEffect(() => {
     const root = document.documentElement;
@@ -117,6 +184,59 @@ export default function App() {
       root.classList.remove('dark');
     }
   }, [settings.theme]);
+
+  // Global keyboard shortcuts: Cmd/Ctrl+K, ?, and G-chord navigation
+  useEffect(() => {
+    if (!authUser) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        setCommandPaletteOpen((open) => !open);
+        return;
+      }
+
+      const target = e.target as HTMLElement | null;
+      const isEditable =
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable);
+      if (isEditable || e.metaKey || e.ctrlKey || e.altKey) return;
+
+      if (e.key === '?') {
+        e.preventDefault();
+        setShortcutsModalOpen((open) => !open);
+        return;
+      }
+
+      const lower = e.key.toLowerCase();
+      if (pendingGChordRef.current !== null) {
+        window.clearTimeout(pendingGChordRef.current);
+        pendingGChordRef.current = null;
+        if (lower === 'h') setActiveSection('dashboard');
+        else if (lower === 'j') setActiveSection('jobs');
+        else if (lower === 'o') setActiveSection('outreach');
+        else if (lower === 'i') setActiveSection('inbox');
+        else if (lower === 'p') setActiveSection('profile');
+        else if (lower === 's') setActiveSection('settings');
+        return;
+      }
+
+      if (lower === 'g') {
+        pendingGChordRef.current = window.setTimeout(() => {
+          pendingGChordRef.current = null;
+        }, 900);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      if (pendingGChordRef.current !== null) {
+        window.clearTimeout(pendingGChordRef.current);
+      }
+    };
+  }, [authUser]);
 
   const handleUpdateSettings = useCallback(
     async (patch: Partial<AppSettings>) => {
@@ -133,7 +253,73 @@ export default function App() {
     await handleUpdateSettings({ theme: nextTheme });
   };
 
+  const handleExportCsv = useCallback(async () => {
+    try {
+      const res = await ipcClient.invoke('applications:exportCsv');
+      const blob = new Blob([res.csv], { type: 'text/csv;charset=utf-8' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = res.fileName;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+      pushToast(`Exported ${res.rowCount} application(s) to ${res.fileName}.`, 'success');
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : 'Could not export CSV.', 'error');
+    }
+  }, [pushToast]);
+
+  const handleSignOut = useCallback(async () => {
+    try {
+      await ipcClient.invoke('auth:logout', {});
+    } catch {
+      // ignore if already expired
+    } finally {
+      setAuthToken(null);
+      setAuthUser(null);
+      setAccountModalOpen(false);
+      setCommandPaletteOpen(false);
+      setActiveSection('dashboard');
+      pushToast('Signed out safely.', 'info');
+    }
+  }, [pushToast]);
+
+  const handleStartAutoApplyFromModal = useCallback(async () => {
+    const preflight = await ipcClient.invoke('apply:getPreflightStatus');
+    if (!preflight.ready) {
+      setGlobalPreflightStatus(preflight);
+      setGlobalPreflightOpen(true);
+      setActiveSection('jobs');
+      return;
+    }
+    await ipcClient.invoke('apply:startAutonomous', {});
+    setActiveSection('jobs');
+    await refreshStatsAndAudit();
+  }, [refreshStatsAndAudit]);
+
+  if (!authUser) {
+    return (
+      <>
+        <AuthScreen
+          onAuthenticated={(user) => {
+            setAuthUser(user);
+            pushToast(`Welcome, ${user.fullName.split(' ')[0]}!`, 'success');
+          }}
+        />
+        <ToastContainer toasts={toasts} onDismiss={dismissToast} />
+      </>
+    );
+  }
+
   const activeLabel = NAV_ITEMS.find((i) => i.id === activeSection)?.label ?? 'Home';
+  const userInitials = authUser.fullName
+    .split(/\s+/)
+    .map((p) => p[0])
+    .join('')
+    .slice(0, 2)
+    .toUpperCase();
 
   return (
     <div className="min-h-screen flex bg-[var(--background)] text-[var(--foreground)]">
@@ -151,7 +337,7 @@ export default function App() {
       />
 
       <div className="flex-1 flex flex-col min-w-0">
-        <header className="h-14 border-b border-[var(--border)] bg-[var(--card)] px-4 sm:px-6 flex items-center justify-between gap-6 shrink-0">
+        <header className="h-14 border-b border-[var(--border)] bg-[var(--card)] px-4 sm:px-6 flex items-center justify-between gap-4 shrink-0">
           <div className="flex items-center gap-3 min-w-0">
             <button
               type="button"
@@ -172,7 +358,29 @@ export default function App() {
             </div>
           </div>
 
-          <div className="flex items-center gap-2 shrink-0">
+          <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => setCommandPaletteOpen(true)}
+              data-testid="command-palette-trigger"
+              aria-label="Quick search"
+              className="hidden sm:inline-flex items-center gap-2 h-8 px-2.5 rounded-md border border-[var(--border)] bg-[var(--background)] text-xs text-[var(--muted-foreground)] hover:text-[var(--foreground)] hover:border-[var(--accent)]/50 transition-colors cursor-pointer"
+            >
+              <Search className="h-3.5 w-3.5" />
+              <span>Search</span>
+              <kbd className="font-mono text-[10px] px-1 py-0.5 rounded bg-[var(--secondary)] text-[var(--muted-foreground)]">
+                ⌘K
+              </kbd>
+            </button>
+
+            <NotificationBell
+              notifications={notifications}
+              unreadCount={unreadNotifications}
+              onRefresh={loadNotifications}
+              onNavigate={setActiveSection}
+              onOpenNeedsReview={() => setGlobalReviewOpen(true)}
+            />
+
             <Button
               variant="ghost"
               size="icon"
@@ -185,29 +393,31 @@ export default function App() {
                 <Moon className="h-4 w-4" />
               )}
             </Button>
-            {activeSection !== 'jobs' ? (
-              <Button
-                variant="outline"
-                size="sm"
-                onClick={() => setActiveSection('jobs')}
-                className="whitespace-nowrap shrink-0"
-              >
-                Eligible Jobs
-              </Button>
-            ) : (
-              <Button
-                variant="outline"
-                size="sm"
-                onClick={() => setActiveSection('profile')}
-                className="whitespace-nowrap shrink-0"
-              >
-                My Preferences
-              </Button>
-            )}
+
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() => setWizardOpen(true)}
+              className="whitespace-nowrap shrink-0"
+            >
+              <FileUp className="h-3.5 w-3.5" />
+              <span className="hidden sm:inline">Upload Resume</span>
+            </Button>
+
+            <button
+              type="button"
+              onClick={() => setAccountModalOpen(true)}
+              data-testid="account-menu-trigger"
+              aria-label="Account and Security"
+              title={`${authUser.fullName} (${authUser.email})`}
+              className="h-8 w-8 rounded-full bg-[var(--accent)]/15 text-[var(--accent)] hover:bg-[var(--accent)]/25 font-semibold text-xs flex items-center justify-center transition-colors cursor-pointer shrink-0"
+            >
+              {userInitials || 'U'}
+            </button>
           </div>
         </header>
 
-        <main className="flex-1 p-5 sm:p-8 max-w-[1200px] w-full mx-auto">
+        <main className="flex-1 p-5 sm:p-8 max-w-[1160px] w-full mx-auto">
           {error && (
             <div className="mb-6 rounded-md border border-red-200 dark:border-red-900 bg-red-50 dark:bg-red-950/30 px-4 py-3 text-sm text-red-700 dark:text-red-300">
               Something went wrong: {error}
@@ -223,68 +433,87 @@ export default function App() {
                 ))}
               </div>
             </div>
-          ) : activeSection === 'dashboard' ? (
-            <DashboardView
-              settings={settings}
-              secrets={secrets}
-              stats={stats}
-              auditLogs={auditLogs}
-              platformInfo={platformInfo}
-              onNavigate={setActiveSection}
-              onOpenOnboarding={() => setWizardOpen(true)}
-              onOpenResumeImport={handleOpenResumeImport}
-              onRefreshWorkspace={refreshStatsAndAudit}
-            />
-          ) : activeSection === 'jobs' ? (
-            <JobsView
-              onRefreshStats={refreshStatsAndAudit}
-              onTailorJob={handleOpenTailorStudio}
-              onMessageFounder={handleMessageFounderForJob}
-              onNavigateToProfile={() => {
-                setProfileInitialTab('details');
-                setActiveSection('profile');
-              }}
-            />
-          ) : activeSection === 'outreach' ? (
-            <FounderOutreachView
-              initialOutreachId={outreachTargetId}
-              onRefreshStats={refreshStatsAndAudit}
-            />
-          ) : activeSection === 'applications' ? (
-            <ApplicationsView
-              initialJobId={tailorJobId}
-              onRefreshStats={refreshStatsAndAudit}
-              onNavigateToJobs={() => setActiveSection('jobs')}
-            />
-          ) : activeSection === 'review-queue' ? (
-            <ReviewQueueView
-              settings={settings}
-              onRefreshStats={refreshStatsAndAudit}
-              onNavigateToJobs={() => setActiveSection('jobs')}
-              onTailorJob={handleOpenTailorStudio}
-            />
-          ) : activeSection === 'profile' ? (
-            <ProfileView
-              initialTab={profileInitialTab}
-              onRefreshStats={refreshStatsAndAudit}
-              onGoToDashboard={() => setActiveSection('dashboard')}
-            />
-          ) : activeSection === 'projects' ? (
-            <ProjectsView onRefreshStats={refreshStatsAndAudit} />
-          ) : activeSection === 'settings' ? (
-            <SettingsView
-              settings={settings}
-              secrets={secrets}
-              stats={stats}
-              onSaveSettings={handleUpdateSettings}
-              onRefreshData={async () => {
-                await loadAll();
-              }}
-            />
-          ) : activeSection === 'logs' ? (
-            <LogsView />
           ) : (
-            <InboxView settings={settings} onRefreshStats={refreshStatsAndAudit} />
+            <AnimatePresence mode="wait">
+              <motion.div
+                key={activeSection}
+                initial={{ opacity: 0, y: 6 }}
+                animate={{ opacity: 1, y: 0 }}
+                exit={{ opacity: 0, y: -4 }}
+                transition={{ duration: 0.16, ease: [0.2, 0, 0, 1] }}
+              >
+                {activeSection === 'dashboard' ? (
+                  <DashboardView
+                    settings={settings}
+                    secrets={secrets}
+                    stats={stats}
+                    auditLogs={auditLogs}
+                    platformInfo={platformInfo}
+                    onNavigate={setActiveSection}
+                    onOpenOnboarding={() => setWizardOpen(true)}
+                    onOpenResumeImport={handleOpenResumeImport}
+                    onRefreshWorkspace={refreshStatsAndAudit}
+                    onUpdateSettings={handleUpdateSettings}
+                    onToast={pushToast}
+                  />
+                ) : activeSection === 'jobs' ? (
+                  <JobsView
+                    onRefreshStats={refreshStatsAndAudit}
+                    onTailorJob={handleOpenTailorStudio}
+                    onMessageFounder={handleMessageFounderForJob}
+                    onNavigateToProfile={() => {
+                      setProfileInitialTab('details');
+                      setActiveSection('profile');
+                    }}
+                    onToast={pushToast}
+                  />
+                ) : activeSection === 'outreach' ? (
+                  <FounderOutreachView
+                    initialOutreachId={outreachTargetId}
+                    onRefreshStats={refreshStatsAndAudit}
+                  />
+                ) : activeSection === 'applications' ? (
+                  <ApplicationsView
+                    initialJobId={tailorJobId}
+                    onRefreshStats={refreshStatsAndAudit}
+                    onNavigateToJobs={() => setActiveSection('jobs')}
+                  />
+                ) : activeSection === 'review-queue' ? (
+                  <ReviewQueueView
+                    settings={settings}
+                    onRefreshStats={refreshStatsAndAudit}
+                    onNavigateToJobs={() => setActiveSection('jobs')}
+                    onTailorJob={handleOpenTailorStudio}
+                  />
+                ) : activeSection === 'profile' ? (
+                  <ProfileView
+                    initialTab={profileInitialTab}
+                    onRefreshStats={refreshStatsAndAudit}
+                    onGoToDashboard={() => setActiveSection('dashboard')}
+                  />
+                ) : activeSection === 'projects' ? (
+                  <ProjectsView onRefreshStats={refreshStatsAndAudit} />
+                ) : activeSection === 'settings' ? (
+                  <SettingsView
+                    settings={settings}
+                    secrets={secrets}
+                    stats={stats}
+                    onSaveSettings={handleUpdateSettings}
+                    onRefreshData={async () => {
+                      await loadAll();
+                    }}
+                  />
+                ) : activeSection === 'logs' ? (
+                  <LogsView />
+                ) : (
+                  <InboxView
+                    settings={settings}
+                    onRefreshStats={refreshStatsAndAudit}
+                    onExportCsv={handleExportCsv}
+                  />
+                )}
+              </motion.div>
+            </AnimatePresence>
           )}
         </main>
       </div>
@@ -293,9 +522,63 @@ export default function App() {
         open={wizardOpen}
         settings={settings}
         onUpdateSettings={handleUpdateSettings}
-        onOpenResumeImport={handleOpenResumeImport}
+        onStartAutoApply={handleStartAutoApplyFromModal}
+        onGoToJobs={() => setActiveSection('jobs')}
+        onRefreshWorkspace={refreshStatsAndAudit}
         onClose={() => setWizardOpen(false)}
       />
+
+      <AccountModal
+        open={accountModalOpen}
+        user={authUser}
+        onClose={() => setAccountModalOpen(false)}
+        onUserUpdated={setAuthUser}
+        onSignedOut={() => {
+          setAuthUser(null);
+          pushToast('Signed out safely.', 'info');
+        }}
+        onExportCsv={handleExportCsv}
+        onToast={pushToast}
+      />
+
+      <CommandPalette
+        open={commandPaletteOpen}
+        onClose={() => setCommandPaletteOpen(false)}
+        onNavigate={setActiveSection}
+        onOpenResumeUpload={() => setWizardOpen(true)}
+        onOpenNeedsReview={() => setGlobalReviewOpen(true)}
+        onExportCsv={handleExportCsv}
+        onOpenShortcuts={() => setShortcutsModalOpen(true)}
+        onOpenAccount={() => setAccountModalOpen(true)}
+        onSignOut={handleSignOut}
+      />
+
+      <KeyboardShortcutsModal
+        open={shortcutsModalOpen}
+        onClose={() => setShortcutsModalOpen(false)}
+      />
+
+      <NeedsReviewModal
+        open={globalReviewOpen}
+        onClose={() => setGlobalReviewOpen(false)}
+        onUpdated={async () => {
+          await refreshStatsAndAudit();
+        }}
+      />
+
+      <AutoApplyPreflightModal
+        open={globalPreflightOpen}
+        initialStatus={globalPreflightStatus}
+        onClose={() => setGlobalPreflightOpen(false)}
+        onConfirmedAndStart={async () => {
+          await ipcClient.invoke('apply:startAutonomous', {});
+          setActiveSection('jobs');
+          await refreshStatsAndAudit();
+          pushToast('Auto-Apply started across all eligible jobs.', 'success');
+        }}
+      />
+
+      <ToastContainer toasts={toasts} onDismiss={dismissToast} />
     </div>
   );
 }

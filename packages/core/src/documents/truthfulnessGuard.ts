@@ -9,6 +9,7 @@ import {
   type TruthfulnessViolation,
 } from '@autoapply/shared';
 import type { LlmProvider } from '../llm';
+import { cleanEducationItem, cleanProjectTitle } from '../vault/resumeParser';
 
 const CLICHE_PHRASES = [
   'i am writing to express my interest',
@@ -68,11 +69,13 @@ function buildGroundTruthCorpus(
       ed.startDate,
       ed.endDate,
       ed.gpa ?? '',
+      ed.coursework ?? '',
     ]),
     ...profile.certifications.flatMap((c) => [c.name, c.issuer, c.date]),
     ...profile.achievements.flatMap((a) => [a.title, a.description, a.date ?? '']),
     ...projects.flatMap((p) => [
       p.title,
+      cleanProjectTitle(p.title),
       p.oneLineSummary,
       p.detailedDescription,
       p.problem,
@@ -147,16 +150,25 @@ export function runRuleBasedTruthfulnessCheck(params: {
     }
   }
 
-  // 2. Education & Degrees
-  const knownEdu = profile.education.map((ed) => ({
-    school: ed.school.trim().toLowerCase(),
-    degree: ed.degree.trim().toLowerCase(),
-  }));
+  // 2. Education & Degrees (compare cleaned forms so removing "Coursework:" doesn't trigger false positives)
+  const eduContext = `${profile.summary} ${profile.headline}`;
+  const knownEdu = profile.education.map((ed) => {
+    const cleaned = cleanEducationItem(ed, eduContext);
+    return {
+      rawSchool: ed.school.trim().toLowerCase(),
+      cleanSchool: cleaned.school.trim().toLowerCase(),
+      rawDegree: ed.degree.trim().toLowerCase(),
+      cleanDegree: cleaned.degree.trim().toLowerCase(),
+    };
+  });
   for (const ed of resume.education) {
+    const cleaned = cleanEducationItem(ed, eduContext);
+    const sLower = cleaned.school.trim().toLowerCase();
+    const dLower = cleaned.degree.trim().toLowerCase();
     const ok = knownEdu.some(
       (k) =>
-        k.school === ed.school.trim().toLowerCase() &&
-        k.degree === ed.degree.trim().toLowerCase()
+        (k.cleanSchool === sLower || k.rawSchool === sLower) &&
+        (k.cleanDegree === dLower || k.rawDegree === dLower)
     );
     if (!ok) {
       violations.push({
@@ -167,11 +179,14 @@ export function runRuleBasedTruthfulnessCheck(params: {
     }
   }
 
-  // 3. Projects
+  // 3. Projects (compare cleaned project titles so stripping "1. " / "GitHub" stays grounded)
   const knownProjects = new Map(projects.map((p) => [p.id, p]));
   for (const proj of resume.projects) {
     const base = knownProjects.get(proj.projectId);
-    if (!base || base.title.trim().toLowerCase() !== proj.title.trim().toLowerCase()) {
+    const projClean = cleanProjectTitle(proj.title).toLowerCase();
+    const baseRaw = base?.title.trim().toLowerCase() ?? '';
+    const baseClean = base ? cleanProjectTitle(base.title).toLowerCase() : '';
+    if (!base || (baseRaw !== projClean && baseClean !== projClean)) {
       violations.push({
         category: 'title',
         claim: proj.title,

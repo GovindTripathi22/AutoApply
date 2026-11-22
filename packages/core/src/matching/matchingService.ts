@@ -1,4 +1,4 @@
-import { desc, eq } from 'drizzle-orm';
+import { and, desc, eq, inArray } from 'drizzle-orm';
 import {
   ExtractedJobRequirementsSchema,
   type CandidateProfile,
@@ -13,7 +13,7 @@ import {
 import { z } from 'zod';
 import { diceSimilarity } from '@autoapply/connectors';
 import type { AutoApplyDb } from '../db/client';
-import { embeddingsTable, jobMatchesTable, jobsTable } from '../db/schema';
+import { applicationsTable, embeddingsTable, jobMatchesTable, jobsTable } from '../db/schema';
 import { computeLocalDeterministicEmbedding, cosineSimilarity } from '../embeddings';
 import { createLlmProvider } from '../llm';
 import type { StructuredLogger } from '../logger';
@@ -23,8 +23,10 @@ import type { ProfileVaultService } from '../vault/profileService';
 import type { ProjectVaultService } from '../vault/projectService';
 import {
   detectCandidateLevel,
+  detectJobSeniority,
   evaluateHardFilters,
   extractYearsRangeFromText,
+  stripHtmlForFiltering,
 } from '../discovery/hardFilter';
 
 const KNOWN_TECH_TERMS = [
@@ -36,19 +38,28 @@ const KNOWN_TECH_TERMS = [
   'Java',
   'C++',
   'C#',
+  'SQL',
+  'HTML',
+  'CSS',
   'React',
   'Next.js',
   'Node.js',
   'Express',
   'FastAPI',
   'Django',
+  'Flask',
+  'Spring Boot',
   'PostgreSQL',
   'SQLite',
   'MySQL',
   'MongoDB',
   'Redis',
+  'Firebase',
   'GraphQL',
   'REST',
+  'REST APIs',
+  'Webhooks',
+  'Microservices',
   'Docker',
   'Kubernetes',
   'AWS',
@@ -59,17 +70,69 @@ const KNOWN_TECH_TERMS = [
   'Playwright',
   'Drizzle',
   'Prisma',
-  'Tailwind',
+  'Tailwind CSS',
+  'Vite',
   'PyTorch',
   'TensorFlow',
+  'Scikit-Learn',
   'LangChain',
+  'LlamaIndex',
   'RAG',
   'LLM',
+  'AI Agents',
+  'Multi-Agent',
+  'MCP',
+  'NLP',
+  'Embeddings',
+  'Vector Database',
   'Machine Learning',
+  'Deep Learning',
+  'Distributed Systems',
+  'System Design',
+  'Data Structures',
+  'Algorithms',
   'Data Engineering',
   'CI/CD',
   'Linux',
   'Git',
+  'GitHub',
+  'Apache Spark',
+  'Kafka',
+  'Swift',
+  'Kotlin',
+];
+
+const CURATED_ENGINEERING_KEYWORDS: string[] = [
+  'Software Engineering',
+  'Full-Stack',
+  'Backend',
+  'Frontend',
+  'APIs',
+  'Distributed Systems',
+  'System Design',
+  'Microservices',
+  'Cloud',
+  'Databases',
+  'AI',
+  'Generative AI',
+  'LLMs',
+  'Embeddings',
+  'Agents',
+  'RAG',
+  'Machine Learning',
+  'Deep Learning',
+  'Evaluation',
+  'Testing',
+  'Automation',
+  'Scalability',
+  'Reliability',
+  'Performance',
+  'Security',
+  'Infrastructure',
+  'Data Pipelines',
+  'Algorithms',
+  'Data Structures',
+  'Computer Science',
 ];
 
 const RED_FLAG_PATTERNS: Array<{ pattern: RegExp; label: string }> = [
@@ -184,7 +247,8 @@ export class MatchingEngineService {
     description: string,
     candidateSkills: SkillRecord[]
   ): ExtractedJobRequirements {
-    const combined = `${title}\n${description}`;
+    const plainDesc = stripHtmlForFiltering(description);
+    const combined = `${title}\n${plainDesc}`;
     const combinedLower = combined.toLowerCase();
 
     const dictionary = Array.from(
@@ -212,14 +276,8 @@ export class MatchingEngineService {
     }
 
     const { minYears, maxYears } = extractYearsRangeFromText(combined);
-
-    let seniority: ExtractedJobRequirements['seniority'] = 'unknown';
-    if (/\bintern\b/i.test(title)) seniority = 'intern';
-    else if (/\b(junior|entry|associate|jr\.?)\b/i.test(title)) seniority = 'junior';
-    else if (/\b(principal|staff)\b/i.test(title)) seniority = 'staff';
-    else if (/\b(lead|architect|head)\b/i.test(title)) seniority = 'lead';
-    else if (/\b(senior|sr\.?)\b/i.test(title)) seniority = 'senior';
-    else if (/\b(mid|ii|engineer)\b/i.test(title)) seniority = 'mid';
+    const senioritySignals = detectJobSeniority(title, plainDesc);
+    const seniority: ExtractedJobRequirements['seniority'] = senioritySignals.level;
 
     let domain = 'general';
     if (/\b(ai|llm|machine learning|ml|nlp)\b/i.test(combinedLower)) domain = 'AI / ML';
@@ -236,14 +294,20 @@ export class MatchingEngineService {
       }
     }
 
-    // Extract exact phrases from JD
+    // Extract genuine technical & engineering domain keywords present in JD (never random capitalized prose)
+    const matchedDomainKeywords: string[] = [];
+    for (const kw of CURATED_ENGINEERING_KEYWORDS) {
+      const escaped = kw.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      if (new RegExp(`(?:^|[^a-z0-9])${escaped}(?:$|[^a-z0-9])`, 'i').test(combined)) {
+        matchedDomainKeywords.push(kw);
+      }
+    }
+
     const keywordMatches = Array.from(
       new Set([
         ...mustHaveSkills,
         ...niceToHaveSkills,
-        ...(combined.match(/\b[A-Z][a-zA-Z0-9+#.]{2,20}(?:\s+[A-Z][a-zA-Z0-9+#.]{2,20})?\b/g) ?? [])
-          .filter((w) => !['The', 'And', 'For', 'With', 'You', 'Our', 'This', 'We'].includes(w))
-          .slice(0, 12),
+        ...matchedDomainKeywords,
       ])
     ).slice(0, 18);
 
@@ -863,6 +927,23 @@ export class MatchingEngineService {
       })
       .where(eq(jobsTable.id, jobId))
       .run();
+
+    // Retire stale unsubmitted review/queued applications when a job is filtered out
+    if (nextStatus === 'skipped') {
+      this.db
+        .update(applicationsTable)
+        .set({
+          status: 'cancelled',
+          updatedAt: new Date().toISOString(),
+        })
+        .where(
+          and(
+            eq(applicationsTable.jobId, jobId),
+            inArray(applicationsTable.status, ['queued', 'needs_review'])
+          )
+        )
+        .run();
+    }
 
     this.rateLimiter.recordAudit({
       actionType: 'match_score',

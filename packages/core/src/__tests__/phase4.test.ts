@@ -112,7 +112,7 @@ describe('Phase 4 Tailored Document Generator', () => {
     for (const tpl of templates) {
       const html = renderResumeHtml(sample, tpl);
       expect(html).toContain('<h2>Summary</h2>');
-      expect(html).toContain('<h2>Skills</h2>');
+      expect(html).toContain('<h2>Technical Skills</h2>');
       expect(html).toContain('<h2>Experience</h2>');
       expect(html).toContain('<h2>Projects</h2>');
       expect(html).toContain('<h2>Education</h2>');

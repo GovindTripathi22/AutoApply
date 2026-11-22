@@ -25,6 +25,14 @@ const SYNONYM_GROUPS: string[][] = [
   ['playwright', 'browser automation', 'e2e testing'],
   ['python', 'py'],
   ['golang', 'go'],
+  ['sql', 'mysql', 'postgresql', 'sqlite', 'databases'],
+  ['git', 'github', 'version control'],
+  ['c++', 'cpp'],
+  ['frontend', 'front-end', 'ui', 'react', 'web development'],
+  ['backend', 'back-end', 'server-side', 'api', 'apis'],
+  ['full-stack', 'fullstack', 'full stack'],
+  ['software engineering', 'software development', 'software engineer'],
+  ['testing', 'unit testing', 'automated testing', 'vitest', 'jest'],
 ];
 
 const SYNONYM_LOOKUP = new Map<string, string[]>();
@@ -149,9 +157,12 @@ export function scoreResumeForAts(params: {
   const keywordCoverage =
     totalWeight === 0 ? 90 : Math.min(100, Math.round((earnedWeight / totalWeight) * 100));
 
-  // 2. Section presence & re-parsing
+  // 2. Section presence & re-parsing (students/freshers with projects do not require a formal Experience section)
   const parsedSections = parseAtsSectionsFromText(textCorpus);
-  const requiredSections = ['Summary', 'Skills', 'Experience', 'Projects', 'Education'];
+  const requiredSections =
+    resumeContent.experience.length === 0 && resumeContent.projects.length > 0
+      ? ['Summary', 'Skills', 'Projects', 'Education']
+      : ['Summary', 'Skills', 'Experience', 'Projects', 'Education'];
   const presentRequired = requiredSections.filter((s) => parsedSections.includes(s));
   const sectionPresence = Math.round((presentRequired.length / requiredSections.length) * 100);
 
@@ -220,7 +231,11 @@ export function scoreResumeForAts(params: {
   if (
     (resumeContent.phone && textCorpus.includes(resumeContent.phone)) ||
     (resumeContent.location && corpusLower.includes(resumeContent.location.toLowerCase())) ||
-    resumeContent.links.some((l) => corpusLower.includes(l.toLowerCase()))
+    resumeContent.links.some((l) => {
+      const lower = l.toLowerCase();
+      const stripped = lower.replace(/^https?:\/\/(?:www\.)?/, '').replace(/\/+$/, '');
+      return corpusLower.includes(lower) || (stripped.length >= 6 && corpusLower.includes(stripped));
+    })
   ) {
     contactHits++;
   }
@@ -240,7 +255,7 @@ export function scoreResumeForAts(params: {
   const stuffedTerms: string[] = [];
   for (const [kw, count] of termCounts.entries()) {
     const ratio = wordCount > 0 ? count / wordCount : 0;
-    if (count >= 9 || ratio > 0.065) {
+    if (count >= 12 || ratio > 0.085) {
       stuffingPenalty += 6;
       stuffedTerms.push(`${kw} (${count}x)`);
     }
