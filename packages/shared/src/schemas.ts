@@ -780,7 +780,7 @@ export const JobsListQuerySchema = z.object({
   newOnly: z.boolean().optional(),
   minScore: z.number().min(0).max(100).optional(),
   includeClosed: z.boolean().optional(),
-  limit: z.number().int().min(1).max(300).default(150),
+  limit: z.number().int().min(1).max(1000).default(150),
 });
 
 export const DiscoverySyncSummarySchema = z.object({

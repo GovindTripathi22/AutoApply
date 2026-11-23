@@ -1,5 +1,6 @@
 import { desc, eq } from 'drizzle-orm';
 import {
+  buildPersonaOutreachDraft,
   type CandidateProfile,
   type FounderOutreachRecord,
   type OutreachChannel,
@@ -403,61 +404,31 @@ Return JSON { "linkedinConnectionNote", "linkedinMessage", "emailSubject", "emai
       }
     }
 
-    const batchTag = ycBatch ? ` (${ycBatch})` : '';
-    const rawNote = `Hi ${greetingName}, saw ${company}${batchTag} is hiring for ${roleTitle}. I'm a ${eduLine} building with ${topSkills || 'TypeScript & React'}${topProject ? ` (built ${topProject.title})` : ''}—would love to connect & share how I can contribute.`;
-    const linkedinConnectionNote =
-      rawNote.length <= 295 ? rawNote : `${rawNote.slice(0, 292).trim()}...`;
-
-    const linkedinMessage = [
-      `Hi ${greetingName},`,
-      '',
-      `I saw ${company}${batchTag} is actively hiring for ${roleTitle} and was drawn to ${companyFocus.charAt(0).toLowerCase() + companyFocus.slice(1)}`,
-      '',
-      `I'm ${candidateName}${eduLine ? ` (${eduLine})` : ''}, working hands-on with ${topSkills || 'modern full-stack technologies'}.${
-        projectHighlight ? ` Recently, I built ${projectHighlight}.` : ''
-      }${customNote ? ` ${customNote}` : ''}`,
-      '',
-      `I'd love to contribute directly to ${company}'s engineering team and can share my code or complete a quick technical task right away. Are you open to a brief 10-minute chat this week?`,
-      '',
-      [
-        'Best,',
-        candidateName,
-        profile.githubUrl ? `GitHub: ${profile.githubUrl}` : '',
-        profile.linkedinUrl ? `LinkedIn: ${profile.linkedinUrl}` : '',
-      ]
-        .filter(Boolean)
-        .join('\n'),
-    ].join('\n');
-
-    const emailSubject = `${roleTitle} at ${company} — ${candidateName}${topProject ? ` (${topProject.title})` : ''}`;
-
-    const emailBody = [
-      `Hi ${greetingName},`,
-      '',
-      `I noticed ${company}${batchTag} is currently hiring for the ${roleTitle} position, and wanted to reach out directly because ${companyFocus.charAt(0).toLowerCase() + companyFocus.slice(1)} aligns strongly with what I love building.`,
-      '',
-      `A bit about my background (100% hands-on):`,
-      `• Education & Focus: ${eduLine}`,
-      topSkills ? `• Core Stack Fit: ${topSkills}` : '',
-      projectHighlight ? `• Recent Build: ${projectHighlight}` : '',
-      customNote ? `• Additional Context: ${customNote}` : '',
-      '',
-      `I'd be excited to jump in, ship fast, and help ${company} execute on ${roleTitle}. Would you be open to a quick 10-minute call or taking a look at my GitHub / resume?`,
-      '',
-      'Best regards,',
+    const draft = buildPersonaOutreachDraft({
+      persona: 'founder',
+      company,
+      ycBatch,
+      roleTitle,
+      recipientName: founderName,
+      companyFocus,
       candidateName,
-      [profile.email, profile.phone, profile.githubUrl, profile.linkedinUrl]
-        .filter(Boolean)
-        .join(' | '),
-    ]
-      .filter((l, i, arr) => !(l === '' && arr[i - 1] === ''))
-      .join('\n');
+      eduLine,
+      topSkills,
+      topProjectTitle: topProject?.title,
+      topProjectSummary: topProject?.oneLineSummary,
+      topProjectMetric: topProject?.metricsImpact[0],
+      email: profile.email,
+      phone: profile.phone,
+      githubUrl: profile.githubUrl,
+      linkedinUrl: profile.linkedinUrl,
+      customNote,
+    });
 
     return {
-      linkedinConnectionNote,
-      linkedinMessage,
-      emailSubject,
-      emailBody,
+      linkedinConnectionNote: draft.linkedinConnectionNote,
+      linkedinMessage: draft.linkedinMessage,
+      emailSubject: draft.emailSubject,
+      emailBody: draft.emailBody,
     };
   }
 

@@ -25,41 +25,53 @@ interface TemplateTheme {
 const TEMPLATE_STYLES: Record<ResumeTemplateId, TemplateTheme> = {
   'classic-ats': {
     fontFamily: 'Georgia, "Cambria", "Times New Roman", Times, serif',
-    bodyFontSize: '9.8pt',
-    lineHeight: '1.36',
-    nameSize: '19.5pt',
+    bodyFontSize: '9.7pt',
+    lineHeight: '1.35',
+    nameSize: '20pt',
     headerAlign: 'center',
-    accentColor: '#111827',
-    headingBorder: '1.15px solid #111827',
-    sectionGap: '11px',
-    entryGap: '8px',
-    bulletGap: '2.5px',
+    accentColor: '#0f172a',
+    headingBorder: '1.25px solid #0f172a',
+    sectionGap: '10px',
+    entryGap: '7.5px',
+    bulletGap: '2.2px',
   },
   'modern-ats': {
     fontFamily: '"Inter", "Segoe UI", "Helvetica Neue", Arial, sans-serif',
-    bodyFontSize: '9.6pt',
-    lineHeight: '1.38',
-    nameSize: '19pt',
+    bodyFontSize: '9.5pt',
+    lineHeight: '1.37',
+    nameSize: '20pt',
     headerAlign: 'left',
-    accentColor: '#0f172a',
-    headingBorder: '1.4px solid #1e293b',
-    sectionGap: '11px',
-    entryGap: '8px',
-    bulletGap: '2.5px',
+    accentColor: '#1e3a8a',
+    headingBorder: '1.5px solid #1e3a8a',
+    sectionGap: '10.5px',
+    entryGap: '7.5px',
+    bulletGap: '2.2px',
   },
   'compact-ats': {
     fontFamily: '"Calibri", "Helvetica Neue", Arial, sans-serif',
-    bodyFontSize: '9.2pt',
-    lineHeight: '1.28',
+    bodyFontSize: '9.1pt',
+    lineHeight: '1.27',
     nameSize: '17.5pt',
     headerAlign: 'center',
     accentColor: '#111827',
     headingBorder: '1px solid #334155',
-    sectionGap: '8px',
-    entryGap: '6px',
-    bulletGap: '1.8px',
+    sectionGap: '7.5px',
+    entryGap: '5.5px',
+    bulletGap: '1.6px',
   },
 };
+
+/**
+ * Pure typographic emphasis: subtly bolds verified numerical scale/latency/impact phrases
+ * inside already-escaped bullet copy without changing a single word (100% zero fabrication).
+ */
+export function highlightBulletImpactHtml(rawText: string): string {
+  const escaped = escapeHtml(rawText);
+  return escaped.replace(
+    /(\bunder\s+\d+(?:\.\d+)?\s*(?:ms|s|sec|seconds)\b|\b\d+(?:\.\d+)?%|\b\d+(?:[.,]\d+)?\+?\s*(?:production\s+routes?|routes?|sources?|tools?|stages?|tiers?|users?|requests?(?:\/min|\/sec)?|queries(?:\/min|\/sec)?|microservices?|endpoints?|models?|ms|x)\b|\b\d+[-–](?:stage|tier|tool|dimension|class|step)\b|\bN-1\s+transfers?\b|\$\d+(?:\.\d+)?[kKmMbB]?\+?)/gi,
+    '<strong class="metric">$1</strong>'
+  );
+}
 
 function formatDateRange(start: string, end: string, current?: boolean): string {
   const s = start.trim();
@@ -218,7 +230,7 @@ export function renderResumeHtml(
     </div>
     ${
       exp.bullets.length > 0
-        ? `<ul>${exp.bullets.map((b) => `<li>${escapeHtml(b)}</li>`).join('')}</ul>`
+        ? `<ul>${exp.bullets.map((b) => `<li>${highlightBulletImpactHtml(b)}</li>`).join('')}</ul>`
         : ''
     }
   </article>`;
@@ -255,7 +267,7 @@ export function renderResumeHtml(
     </div>
     ${
       proj.bullets.length > 0
-        ? `<ul>${proj.bullets.map((b) => `<li>${escapeHtml(b)}</li>`).join('')}</ul>`
+        ? `<ul>${proj.bullets.map((b) => `<li>${highlightBulletImpactHtml(b)}</li>`).join('')}</ul>`
         : ''
     }
   </article>`;
@@ -460,6 +472,10 @@ export function renderResumeHtml(
   }
   li:last-child {
     margin-bottom: 0;
+  }
+  strong.metric {
+    font-weight: 700;
+    color: #0f172a;
   }
   .edu-degree {
     margin: 1px 0 0 0;

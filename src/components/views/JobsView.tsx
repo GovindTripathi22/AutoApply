@@ -111,6 +111,9 @@ export function JobsView({
   const [activeTab, setActiveTab] = useState<JobFeedTab>('eligible');
   const [search, setSearch] = useState('');
   const [remoteFilter, setRemoteFilter] = useState('all');
+  const [trackFilter, setTrackFilter] = useState<'all' | 'early' | 'ai' | 'fullstack' | 'backend'>('all');
+  const [sortBy, setSortBy] = useState<'match' | 'newest' | 'company'>('match');
+  const [minFit, setMinFit] = useState<number>(0);
 
   // Autonomous Auto-Apply & Live Discovery Progress state
   const [autoStatus, setAutoStatus] = useState<AutonomousApplyStatus | null>(null);
@@ -132,7 +135,7 @@ export function JobsView({
     try {
       const [jobsRes, savedRes, connRes, coRes, watchRes, autoRes, queueRes, progRes] =
         await Promise.all([
-          ipcClient.invoke('jobs:list', { includeClosed: false, limit: 300 }),
+          ipcClient.invoke('jobs:list', { includeClosed: false, limit: 800 }),
           ipcClient.invoke('jobs:listSaved'),
           ipcClient.invoke('discovery:listConnectors'),
           ipcClient.invoke('companies:list'),
@@ -335,7 +338,7 @@ export function JobsView({
 
   const filteredJobs = useMemo(() => {
     const q = search.trim().toLowerCase();
-    return jobs.filter((job) => {
+    const list = jobs.filter((job) => {
       if (activeTab === 'eligible' && (job.status !== 'eligible' || !job.hardFilterPassed)) {
         return false;
       }
@@ -356,13 +359,59 @@ export function JobsView({
       }
 
       if (remoteFilter !== 'all' && job.remoteType !== remoteFilter) return false;
+      if (minFit > 0 && (job.matchScore ?? 0) < minFit) return false;
+
+      if (trackFilter !== 'all') {
+        const hayTrack = `${job.title} ${job.description} ${(job.matchResult?.matchedSkills ?? []).join(' ')}`.toLowerCase();
+        if (
+          trackFilter === 'early' &&
+          !/\b(intern|internship|early\s+career|entry|junior|new\s*grad|fellows?\s+program|engineer\s+i\b)\b/i.test(
+            job.title
+          )
+        ) {
+          return false;
+        }
+        if (
+          trackFilter === 'ai' &&
+          !/\b(ai|llm|agent|rag|machine\s+learning|ml|generative|deep\s+learning|nlp)\b/i.test(hayTrack)
+        ) {
+          return false;
+        }
+        if (
+          trackFilter === 'fullstack' &&
+          !/\b(full[-\s]?stack|frontend|front[-\s]?end|react|next\.?js|typescript|web)\b/i.test(hayTrack)
+        ) {
+          return false;
+        }
+        if (
+          trackFilter === 'backend' &&
+          !/\b(backend|back[-\s]?end|api|python|node\.?js|sql|distributed|infrastructure)\b/i.test(hayTrack)
+        ) {
+          return false;
+        }
+      }
+
       if (q) {
-        const hay = `${job.title} ${job.company} ${job.location} ${job.description}`.toLowerCase();
+        const hay = `${job.title} ${job.company} ${job.location} ${job.description} ${(job.matchResult?.matchedSkills ?? []).join(' ')}`.toLowerCase();
         if (!hay.includes(q)) return false;
       }
       return true;
     });
-  }, [jobs, activeTab, remoteFilter, search, savedSet]);
+
+    const sorted = [...list];
+    if (sortBy === 'newest') {
+      sorted.sort((a, b) => {
+        const ta = Date.parse(a.postedAt ?? a.discoveredAt) || 0;
+        const tb = Date.parse(b.postedAt ?? b.discoveredAt) || 0;
+        return tb - ta;
+      });
+    } else if (sortBy === 'company') {
+      sorted.sort((a, b) => a.company.localeCompare(b.company));
+    } else {
+      sorted.sort((a, b) => (b.matchScore ?? 0) - (a.matchScore ?? 0));
+    }
+    return sorted;
+  }, [jobs, activeTab, remoteFilter, trackFilter, minFit, sortBy, search, savedSet]);
 
   const selectedJob = useMemo(
     () => jobs.find((j) => j.id === selectedJobId) ?? null,
@@ -551,58 +600,121 @@ export function JobsView({
         </CardContent>
       </Card>
 
-      {/* Clean Tabs + Search on One Row */}
-      <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
-        <div
-          className="flex flex-wrap items-center gap-1 p-1 bg-[var(--secondary)] rounded-lg w-fit"
-          role="tablist"
-          aria-label="Job eligibility views"
-        >
-          {tabs.map((tab) => (
-            <button
-              key={tab.id}
-              type="button"
-              role="tab"
-              aria-selected={activeTab === tab.id}
-              onClick={() => setActiveTab(tab.id)}
-              className={cn(
-                'px-3 py-1.5 text-xs font-medium rounded-md transition-colors cursor-pointer whitespace-nowrap shrink-0 flex items-center gap-1.5',
-                activeTab === tab.id
-                  ? 'bg-[var(--card)] text-[var(--foreground)] shadow-xs font-semibold'
-                  : 'text-[var(--muted-foreground)] hover:text-[var(--foreground)]'
-              )}
-            >
-              <span>{tab.label}</span>
-              {typeof tab.count === 'number' && (
-                <span className="font-mono tabular-nums opacity-75">({tab.count})</span>
-              )}
-            </button>
-          ))}
-        </div>
-
-        <div className="flex items-center gap-2 w-full lg:w-auto">
-          <div className="relative flex-1 lg:w-64">
-            <Search className="h-3.5 w-3.5 text-[var(--muted-foreground)] absolute left-3 top-1/2 -translate-y-1/2" />
-            <Input
-              value={search}
-              onChange={(e) => setSearch(e.target.value)}
-              placeholder="Search role, company, skill..."
-              className="pl-8 h-9 text-xs"
-              aria-label="Search jobs"
-            />
-          </div>
-          <Select
-            value={remoteFilter}
-            onChange={(e) => setRemoteFilter(e.target.value)}
-            aria-label="Filter by work mode"
-            className="w-36 h-9 text-xs"
+      {/* Clean Eligibility Tabs + Search & Sort Controls */}
+      <div className="space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div
+            className="flex flex-wrap items-center gap-1 p-1 bg-[var(--secondary)] rounded-lg w-fit"
+            role="tablist"
+            aria-label="Job eligibility views"
           >
-            <option value="all">Any Mode</option>
-            <option value="remote">Remote</option>
-            <option value="hybrid">Hybrid</option>
-            <option value="onsite">On-site</option>
-          </Select>
+            {tabs.map((tab) => (
+              <button
+                key={tab.id}
+                type="button"
+                role="tab"
+                aria-selected={activeTab === tab.id}
+                onClick={() => setActiveTab(tab.id)}
+                className={cn(
+                  'px-2.5 py-1.5 text-xs font-medium rounded-md transition-colors cursor-pointer whitespace-nowrap shrink-0 flex items-center gap-1.5',
+                  activeTab === tab.id
+                    ? 'bg-[var(--card)] text-[var(--foreground)] shadow-xs font-semibold'
+                    : 'text-[var(--muted-foreground)] hover:text-[var(--foreground)]'
+                )}
+              >
+                <span>{tab.label}</span>
+                {typeof tab.count === 'number' && (
+                  <span className="font-mono tabular-nums opacity-75">({tab.count})</span>
+                )}
+              </button>
+            ))}
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="relative w-56 sm:w-64">
+              <Search className="h-3.5 w-3.5 text-[var(--muted-foreground)] absolute left-3 top-1/2 -translate-y-1/2" />
+              <Input
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+                placeholder="Search role, company, skill..."
+                className="pl-8 h-9 text-xs"
+                aria-label="Search jobs"
+              />
+            </div>
+            <Select
+              value={remoteFilter}
+              onChange={(e) => setRemoteFilter(e.target.value)}
+              aria-label="Filter by work mode"
+              className="w-28 h-9 text-xs"
+            >
+              <option value="all">Any Mode</option>
+              <option value="remote">Remote</option>
+              <option value="hybrid">Hybrid</option>
+              <option value="onsite">On-site</option>
+            </Select>
+            <Select
+              value={String(minFit)}
+              onChange={(e) => setMinFit(Number(e.target.value))}
+              aria-label="Minimum match score"
+              className="w-24 h-9 text-xs"
+            >
+              <option value="0">Any Fit</option>
+              <option value="75">75%+ Fit</option>
+              <option value="85">85%+ Fit</option>
+            </Select>
+            <Select
+              value={sortBy}
+              onChange={(e) => setSortBy(e.target.value as 'match' | 'newest' | 'company')}
+              aria-label="Sort jobs"
+              className="w-32 h-9 text-xs"
+            >
+              <option value="match">Best Match</option>
+              <option value="newest">Newest Posted</option>
+              <option value="company">Company A–Z</option>
+            </Select>
+          </div>
         </div>
+      </div>
+
+      {/* Smart Track Quick Filters */}
+      <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label="Role track filter">
+        {(
+          [
+            { id: 'all', label: 'All Tracks' },
+            { id: 'early', label: 'Intern & Early Career' },
+            { id: 'ai', label: 'AI & LLM' },
+            { id: 'fullstack', label: 'Full-Stack & Web' },
+            { id: 'backend', label: 'Backend & APIs' },
+          ] as const
+        ).map((track) => (
+          <button
+            key={track.id}
+            type="button"
+            onClick={() => setTrackFilter(track.id)}
+            className={cn(
+              'px-2.5 py-1 rounded-md text-xs font-medium border transition-colors cursor-pointer',
+              trackFilter === track.id
+                ? 'border-[var(--accent)] bg-[var(--accent)]/10 text-[var(--foreground)] font-semibold'
+                : 'border-[var(--border)] bg-[var(--card)] text-[var(--muted-foreground)] hover:text-[var(--foreground)]'
+            )}
+          >
+            {track.label}
+          </button>
+        ))}
+        {(trackFilter !== 'all' || remoteFilter !== 'all' || minFit > 0 || search.trim()) && (
+          <button
+            type="button"
+            onClick={() => {
+              setTrackFilter('all');
+              setRemoteFilter('all');
+              setMinFit(0);
+              setSearch('');
+            }}
+            className="px-2 py-1 text-xs text-[var(--accent)] hover:underline cursor-pointer"
+          >
+            Reset filters
+          </button>
+        )}
       </div>
 
       {/* Clean Job List */}
@@ -725,7 +837,16 @@ export function JobsView({
 
                     <div className="flex flex-wrap items-center gap-2 shrink-0">
                       <div className="text-right min-w-[68px] mr-1">
-                        <div className="text-sm font-bold font-mono tabular-nums">
+                        <div
+                          className={cn(
+                            'text-sm font-bold font-mono tabular-nums',
+                            (job.matchScore ?? 0) >= 85
+                              ? 'text-emerald-600 dark:text-emerald-400'
+                              : (job.matchScore ?? 0) >= 75
+                                ? 'text-[var(--accent)]'
+                                : 'text-[var(--foreground)]'
+                          )}
+                        >
                           {job.matchScore !== null ? `${Math.round(job.matchScore)}%` : '—'}
                         </div>
                         <div className="text-[11px] text-[var(--muted-foreground)]">
@@ -760,14 +881,14 @@ export function JobsView({
                                     setOutreachJobId(null);
                                   }
                                 }}
-                                aria-label={`Message founder at ${job.company}`}
+                                aria-label={`Mail founder or HR at ${job.company}`}
                               >
                                 {outreachJobId === job.id ? (
                                   <Loader2 className="h-3.5 w-3.5 animate-spin" />
                                 ) : (
                                   <Send className="h-3.5 w-3.5" />
                                 )}
-                                Founder
+                                Mail Founder/HR
                               </Button>
                             )}
                           </>

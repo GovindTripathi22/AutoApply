@@ -1,13 +1,15 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
+  AlertCircle,
   AlertTriangle,
+  Award,
+  Check,
   CheckCircle2,
   Copy,
   Download,
   FileText,
   FlaskConical,
   GitCompare,
-  ListChecks,
   Loader2,
   PencilLine,
   RefreshCw,
@@ -15,11 +17,12 @@ import {
   ShieldCheck,
   Sparkles,
 } from 'lucide-react';
-import type {
-  DocumentJobSummary,
-  DocumentVersionRecord,
-  ResumeTemplateId,
-  TailoredResumeContent,
+import {
+  auditResumeQuality,
+  type DocumentJobSummary,
+  type DocumentVersionRecord,
+  type ResumeTemplateId,
+  type TailoredResumeContent,
 } from '@autoapply/shared';
 import { ipcClient } from '@/lib/ipcClient';
 import { Button } from '@/components/ui/button';
@@ -39,10 +42,10 @@ interface ApplicationsViewProps {
 type StudioTab = 'resume' | 'cover_letter' | 'diff' | 'edit';
 type ViewSectionTab = 'studio' | 'queue' | 'tracker';
 
-const TEMPLATE_OPTIONS: Array<{ id: ResumeTemplateId; label: string; desc: string }> = [
-  { id: 'classic-ats', label: 'Classic ATS (Serif)', desc: 'Traditional Georgia serif single-column' },
-  { id: 'modern-ats', label: 'Modern ATS (Sans)', desc: 'Crisp Arial/Helvetica single-column' },
-  { id: 'compact-ats', label: 'Compact ATS (Dense)', desc: 'Tighter spacing for strict 1-page fit' },
+const TEMPLATE_OPTIONS: Array<{ id: ResumeTemplateId; shortLabel: string; label: string; desc: string }> = [
+  { id: 'classic-ats', shortLabel: 'Classic LaTeX', label: 'Classic LaTeX (Serif)', desc: 'Executive Georgia serif, bolded metrics' },
+  { id: 'modern-ats', shortLabel: 'Modern Executive', label: 'Modern Executive (Sans)', desc: 'Crisp Helvetica/Inter with subtle navy accent' },
+  { id: 'compact-ats', shortLabel: 'Compact Tech', label: 'Compact Tech (Dense)', desc: 'High-density strict 1-page engineering layout' },
 ];
 
 export function ApplicationsView({
@@ -153,14 +156,18 @@ export function ApplicationsView({
     setEditCoverLetter(activeVersion.coverLetterText);
   }, [activeVersion]);
 
-  const handleGenerate = async () => {
+  const handleGenerate = async (overrideTemplate?: ResumeTemplateId) => {
     if (!selectedJobId) return;
+    const targetTemplate = overrideTemplate ?? templateId;
+    if (overrideTemplate) {
+      setTemplateId(overrideTemplate);
+    }
     setGenerating(true);
     setNotice(null);
     try {
       const created = await ipcClient.invoke('documents:generate', {
         jobId: selectedJobId,
-        templateId,
+        templateId: targetTemplate,
         customInstructions,
         maxIterations: 3,
       });
@@ -273,14 +280,19 @@ export function ApplicationsView({
     return activeVersion.coverLetterText.trim().split(/\s+/).filter(Boolean).length;
   }, [activeVersion]);
 
+  const resumeAudit = useMemo(() => {
+    if (!activeVersion) return null;
+    return auditResumeQuality(activeVersion.resumeContent, activeVersion.atsReport);
+  }, [activeVersion]);
+
   return (
     <div className="space-y-6">
       <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
         <div>
-          <h1 className="text-2xl font-bold tracking-tight">Tailor &amp; Apply</h1>
+          <h1 className="text-2xl font-bold tracking-tight">Resume Maker &amp; Checker</h1>
           <p className="text-sm text-[var(--muted-foreground)] mt-1">
-            Create tailored resumes and cover letters from your real profile, then send or track
-            applications.
+            Build impressive, single-column ATS-safe resumes from your real profile, audit recruiter
+            readiness, and send applications.
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2 shrink-0">
@@ -294,7 +306,7 @@ export function ApplicationsView({
                   : 'text-[var(--muted-foreground)] hover:text-[var(--foreground)]'
               }`}
             >
-              Tailor Resume
+              Resume Studio
             </button>
             <button
               type="button"
@@ -435,7 +447,7 @@ export function ApplicationsView({
                       <Button
                         variant="accent"
                         size="sm"
-                        onClick={handleGenerate}
+                        onClick={() => void handleGenerate()}
                         disabled={generating}
                       >
                         {generating ? (
@@ -587,7 +599,7 @@ export function ApplicationsView({
                     }`}
                   >
                     <FileText className="h-3.5 w-3.5" />
-                    Resume &amp; ATS Score
+                    Resume Preview &amp; Checker
                   </button>
                   <button
                     type="button"
@@ -673,28 +685,189 @@ export function ApplicationsView({
                         )}
                       </div>
 
-                      {/* ATS Score & Truthfulness Panel */}
+                      {/* Recruiter & ATS Checker Panel */}
                       <div className="xl:col-span-5 space-y-4">
-                        <div className="border border-[var(--border)] rounded-md p-4 space-y-3">
-                          <div className="flex items-baseline justify-between">
-                            <div>
-                              <div className="text-xs text-[var(--muted-foreground)]">
-                                Local Deterministic ATS Score
+                        {/* Executive Grade & Impact Scorecard */}
+                        {resumeAudit && (
+                          <div className="border border-[var(--border)] rounded-md p-4 space-y-3.5 bg-[var(--card)]">
+                            <div className="flex items-start justify-between gap-3">
+                              <div className="flex items-center gap-3">
+                                <div
+                                  className={`h-12 w-12 rounded-md border flex flex-col items-center justify-center font-bold font-mono shrink-0 ${
+                                    resumeAudit.grade.startsWith('A')
+                                      ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-400'
+                                      : resumeAudit.grade.startsWith('B')
+                                        ? 'border-blue-500/40 bg-blue-500/10 text-blue-700 dark:text-blue-400'
+                                        : 'border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-400'
+                                  }`}
+                                >
+                                  <span className="text-lg leading-none">{resumeAudit.grade}</span>
+                                  <span className="text-[9px] uppercase tracking-wider opacity-80 mt-0.5">
+                                    Grade
+                                  </span>
+                                </div>
+                                <div>
+                                  <div className="text-xs font-semibold flex items-center gap-1.5">
+                                    <Award className="h-3.5 w-3.5 text-[var(--accent)]" />
+                                    Recruiter &amp; ATS Readiness
+                                  </div>
+                                  <div className="text-xs text-[var(--muted-foreground)] mt-0.5">
+                                    Overall{' '}
+                                    <span className="font-mono font-semibold text-[var(--foreground)]">
+                                      {resumeAudit.compositeScore}/100
+                                    </span>{' '}
+                                    · ATS{' '}
+                                    <span className="font-mono font-semibold text-[var(--foreground)]">
+                                      {activeVersion.atsScore}/100
+                                    </span>
+                                  </div>
+                                </div>
                               </div>
-                              <div className="text-2xl font-bold font-mono tabular-nums mt-0.5">
-                                {activeVersion.atsScore}
-                                <span className="text-sm font-normal text-[var(--muted-foreground)]">
-                                  {' '}
-                                  / 100
-                                </span>
+                              <div className="text-right text-[11px] font-mono text-[var(--muted-foreground)] shrink-0">
+                                <div>
+                                  {activeVersion.atsReport.pageCount} /{' '}
+                                  {activeVersion.atsReport.allowedPages} pg
+                                </div>
+                                <div>{activeVersion.iterationsRun} pass(es)</div>
                               </div>
                             </div>
-                            <div className="text-right text-xs font-mono text-[var(--muted-foreground)]">
-                              <div>
-                                {activeVersion.atsReport.pageCount} /{' '}
-                                {activeVersion.atsReport.allowedPages} pg
+
+                            <div className="grid grid-cols-3 gap-2 pt-1">
+                              <div className="rounded border border-[var(--border)] bg-[var(--background)] px-2.5 py-2 text-center">
+                                <div className="text-sm font-bold font-mono tabular-nums text-[var(--foreground)]">
+                                  {resumeAudit.quantifiedRatio}%
+                                </div>
+                                <div className="text-[10px] text-[var(--muted-foreground)] mt-0.5">
+                                  Metrics ({resumeAudit.quantifiedBullets}/{resumeAudit.totalBullets})
+                                </div>
                               </div>
-                              <div>{activeVersion.iterationsRun} iter(s)</div>
+                              <div className="rounded border border-[var(--border)] bg-[var(--background)] px-2.5 py-2 text-center">
+                                <div className="text-sm font-bold font-mono tabular-nums text-[var(--foreground)]">
+                                  {resumeAudit.actionVerbRatio}%
+                                </div>
+                                <div className="text-[10px] text-[var(--muted-foreground)] mt-0.5">
+                                  Action Verbs
+                                </div>
+                              </div>
+                              <div className="rounded border border-[var(--border)] bg-[var(--background)] px-2.5 py-2 text-center">
+                                <div className="text-sm font-bold font-mono tabular-nums text-[var(--foreground)]">
+                                  {resumeAudit.scannabilityRatio}%
+                                </div>
+                                <div className="text-[10px] text-[var(--muted-foreground)] mt-0.5">
+                                  Scannability
+                                </div>
+                              </div>
+                            </div>
+
+                            {/* 1-Click Template Switcher */}
+                            <div className="pt-2 border-t border-[var(--border)] space-y-1.5">
+                              <div className="flex items-center justify-between text-[11px] text-[var(--muted-foreground)]">
+                                <span>1-Click Executive Layout</span>
+                                <span className="font-mono">{activeVersion.templateId}</span>
+                              </div>
+                              <div className="grid grid-cols-3 gap-1.5">
+                                {TEMPLATE_OPTIONS.map((t) => {
+                                  const isCurrent = activeVersion.templateId === t.id;
+                                  return (
+                                    <button
+                                      key={t.id}
+                                      type="button"
+                                      disabled={generating}
+                                      onClick={() => void handleGenerate(t.id)}
+                                      className={`px-2 py-1.5 rounded text-[11px] font-medium border transition-colors cursor-pointer ${
+                                        isCurrent
+                                          ? 'border-[var(--accent)] bg-[var(--accent)] text-[var(--accent-foreground)]'
+                                          : 'border-[var(--border)] bg-[var(--background)] text-[var(--foreground)] hover:bg-[var(--secondary)]'
+                                      }`}
+                                    >
+                                      {t.shortLabel}
+                                    </button>
+                                  );
+                                })}
+                              </div>
+                            </div>
+                          </div>
+                        )}
+
+                        {/* 6-Point Recruiter & ATS Audit Checklist */}
+                        {resumeAudit && (
+                          <div className="border border-[var(--border)] rounded-md p-4 space-y-2.5 text-xs">
+                            <div className="font-semibold flex items-center justify-between">
+                              <span>Resume Quality Audit (6 Checks)</span>
+                              <span className="font-mono text-[11px] text-[var(--muted-foreground)]">
+                                {resumeAudit.checks.filter((c) => c.status === 'pass').length}/
+                                {resumeAudit.checks.length} passed
+                              </span>
+                            </div>
+                            <ul className="space-y-2">
+                              {resumeAudit.checks.map((chk) => (
+                                <li key={chk.id} className="flex items-start gap-2">
+                                  {chk.status === 'pass' ? (
+                                    <Check className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400 shrink-0 mt-0.5" />
+                                  ) : chk.status === 'tip' ? (
+                                    <AlertCircle className="h-3.5 w-3.5 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+                                  ) : (
+                                    <AlertTriangle className="h-3.5 w-3.5 text-red-600 dark:text-red-400 shrink-0 mt-0.5" />
+                                  )}
+                                  <div className="min-w-0">
+                                    <div className="font-medium text-[var(--foreground)]">
+                                      {chk.label}
+                                    </div>
+                                    <div className="text-[11px] text-[var(--muted-foreground)] leading-snug">
+                                      {chk.detail}
+                                    </div>
+                                  </div>
+                                </li>
+                              ))}
+                            </ul>
+                          </div>
+                        )}
+
+                        {/* Matched vs Missing JD Keywords */}
+                        <div className="border border-[var(--border)] rounded-md p-4 space-y-2.5 text-xs">
+                          <div className="font-semibold">JD Keyword Coverage</div>
+                          {activeVersion.atsReport.matchedKeywords.length > 0 && (
+                            <div className="space-y-1">
+                              <div className="text-[11px] text-emerald-700 dark:text-emerald-400 font-medium">
+                                Matched in Resume ({activeVersion.atsReport.matchedKeywords.length})
+                              </div>
+                              <div className="flex flex-wrap gap-1">
+                                {activeVersion.atsReport.matchedKeywords.slice(0, 14).map((kw) => (
+                                  <span
+                                    key={kw}
+                                    className="px-1.5 py-0.5 rounded bg-emerald-500/10 border border-emerald-500/25 text-emerald-700 dark:text-emerald-300 font-mono text-[10px]"
+                                  >
+                                    {kw}
+                                  </span>
+                                ))}
+                              </div>
+                            </div>
+                          )}
+                          {activeVersion.atsReport.missingKeywords.length > 0 && (
+                            <div className="space-y-1 pt-1">
+                              <div className="text-[11px] text-[var(--muted-foreground)] font-medium">
+                                Unmatched JD Skills (add only if truthful)
+                              </div>
+                              <div className="flex flex-wrap gap-1">
+                                {activeVersion.atsReport.missingKeywords.slice(0, 10).map((kw) => (
+                                  <span
+                                    key={kw}
+                                    className="px-1.5 py-0.5 rounded bg-[var(--secondary)] border border-[var(--border)] text-[var(--muted-foreground)] font-mono text-[10px]"
+                                  >
+                                    {kw}
+                                  </span>
+                                ))}
+                              </div>
+                            </div>
+                          )}
+                        </div>
+
+                        {/* ATS Technical Breakdown */}
+                        <div className="border border-[var(--border)] rounded-md p-4 space-y-3">
+                          <div className="flex items-baseline justify-between">
+                            <div className="text-xs font-semibold">ATS Parser Diagnostics</div>
+                            <div className="text-xs font-mono font-semibold tabular-nums">
+                              {activeVersion.atsScore}/100
                             </div>
                           </div>
 

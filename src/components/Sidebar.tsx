@@ -26,14 +26,14 @@ export interface NavItem {
 export const PRIMARY_NAV_ITEMS: NavItem[] = [
   { id: 'dashboard', label: 'Home', icon: LayoutDashboard },
   { id: 'jobs', label: 'Jobs', icon: Briefcase },
-  { id: 'outreach', label: 'Founder Outreach', icon: Send },
+  { id: 'applications', label: 'Resume Maker', icon: FileText },
+  { id: 'outreach', label: 'Founder & HR Mail', icon: Send },
   { id: 'inbox', label: 'Tracker & Inbox', icon: Inbox },
   { id: 'profile', label: 'Universal Resume', icon: User },
 ];
 
 export const MORE_NAV_ITEMS: NavItem[] = [
   { id: 'review-queue', label: 'Review Queue', icon: CheckSquare },
-  { id: 'applications', label: 'Resume Studio', icon: FileText },
   { id: 'projects', label: 'Projects', icon: FolderGit2 },
   { id: 'settings', label: 'Settings', icon: Settings },
   { id: 'logs', label: 'Activity Log', icon: ScrollText },

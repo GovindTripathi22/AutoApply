@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
+  AlertCircle,
   Check,
   CheckCircle2,
   Clock,
@@ -17,12 +18,22 @@ import {
   ShieldCheck,
   Sparkles,
   SkipForward,
+  UserSearch,
   X,
 } from 'lucide-react';
 import {
+  buildContactDiscoveryLinks,
+  buildGmailComposeUrl,
+  buildMailtoUrl,
+  buildPersonaOutreachDraft,
   formatRelativePostedTime,
+  gradeColdOutreachEmail,
+  type CandidateProfile,
   type FounderOutreachRecord,
   type OutreachChannel,
+  type OutreachPersona,
+  type ProjectRecord,
+  type SkillRecord,
   type SlmDraftTone,
 } from '@autoapply/shared';
 import { ipcClient } from '@/lib/ipcClient';
@@ -42,6 +53,13 @@ import { cn } from '@/lib/utils';
 
 type OutreachFilter = 'all' | 'yc' | 'email_available' | 'sent';
 
+const PERSONA_OPTIONS: Array<{ id: OutreachPersona; label: string; hint: string }> = [
+  { id: 'founder', label: 'Founder / CTO', hint: 'Short, punchy builder-to-builder note' },
+  { id: 'hr_recruiter', label: 'HR / Recruiter', hint: 'Clear role fit, stack & availability' },
+  { id: 'hiring_manager', label: 'Hiring Manager', hint: 'Technical project proof & code walkthrough' },
+  { id: 'followup', label: '4-Day Follow-Up', hint: 'Polite 3-line bump for busy inboxes' },
+];
+
 export function FounderOutreachView({
   initialOutreachId,
   onRefreshStats,
@@ -53,7 +71,12 @@ export function FounderOutreachView({
   const [selectedId, setSelectedId] = useState<number | null>(initialOutreachId ?? null);
   const [filter, setFilter] = useState<OutreachFilter>('all');
   const [search, setSearch] = useState('');
-  const [channel, setChannel] = useState<OutreachChannel>('linkedin');
+  const [channel, setChannel] = useState<OutreachChannel>('email');
+  const [persona, setPersona] = useState<OutreachPersona>('founder');
+
+  const [candidateProfile, setCandidateProfile] = useState<CandidateProfile | null>(null);
+  const [candidateSkills, setCandidateSkills] = useState<SkillRecord[]>([]);
+  const [candidateProjects, setCandidateProjects] = useState<ProjectRecord[]>([]);
 
   const [loading, setLoading] = useState(true);
   const [discovering, setDiscovering] = useState(false);
@@ -107,6 +130,25 @@ export function FounderOutreachView({
   }, []);
 
   useEffect(() => {
+    let active = true;
+    void Promise.all([
+      ipcClient.invoke('profile:get'),
+      ipcClient.invoke('skills:list'),
+      ipcClient.invoke('projects:list'),
+    ]).then(([profRes, skillsRes, projRes]) => {
+      if (!active) return;
+      setCandidateProfile(profRes);
+      setCandidateSkills(skillsRes.skills);
+      setCandidateProjects(projRes.projects);
+    }).catch(() => {
+      // Ignore optional profile preload errors
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  useEffect(() => {
     if (initialOutreachId) {
       setSelectedId(initialOutreachId);
     }
@@ -143,6 +185,7 @@ export function FounderOutreachView({
 
   useEffect(() => {
     if (!selected) return;
+    setPersona('founder');
     setFounderName(selected.founderName);
     setFounderEmail(selected.founderEmail);
     setFounderLinkedinUrl(selected.founderLinkedinUrl);
@@ -151,6 +194,89 @@ export function FounderOutreachView({
     setEmailSubject(selected.emailSubject);
     setEmailBody(selected.emailBody);
   }, [selected]);
+
+  const handleApplyPersona = (nextPersona: OutreachPersona) => {
+    setPersona(nextPersona);
+    if (!selected) return;
+
+    const topProject =
+      candidateProjects.find((p) => p.featured) ?? candidateProjects[0] ?? null;
+    const edu = candidateProfile?.education?.[0];
+    const eduLine = edu
+      ? [edu.degree, edu.field, edu.endDate ? `Class of ${edu.endDate}` : '']
+          .filter(Boolean)
+          .join(' · ')
+      : candidateProfile?.headline || 'Software Engineer';
+
+    const topSkills = candidateSkills
+      .slice(0, 5)
+      .map((s) => s.name)
+      .join(', ');
+
+    const draft = buildPersonaOutreachDraft({
+      persona: nextPersona,
+      company: selected.company,
+      ycBatch: selected.ycBatch,
+      roleTitle: selected.roleTitle,
+      recipientName: founderName.trim() || selected.founderName,
+      candidateName: candidateProfile?.fullName || 'Candidate',
+      eduLine,
+      topSkills,
+      topProjectTitle: topProject?.title,
+      topProjectSummary: topProject?.oneLineSummary,
+      topProjectMetric: topProject?.metricsImpact?.[0],
+      email: candidateProfile?.email,
+      phone: candidateProfile?.phone,
+      githubUrl: candidateProfile?.githubUrl,
+      linkedinUrl: candidateProfile?.linkedinUrl,
+      customNote: customNote.trim() || undefined,
+    });
+
+    setEmailSubject(draft.emailSubject);
+    setEmailBody(draft.emailBody);
+    setLinkedinNote(draft.linkedinConnectionNote);
+    setLinkedinMessage(draft.linkedinMessage);
+    const label = PERSONA_OPTIONS.find((p) => p.id === nextPersona)?.label ?? nextPersona;
+    setNotice(`Switched outreach playbook to ${label} for ${selected.company}.`);
+  };
+
+  const emailQuality = useMemo(() => {
+    if (!selected) return null;
+    return gradeColdOutreachEmail({
+      subject: emailSubject,
+      body: emailBody,
+      company: selected.company,
+      roleTitle: selected.roleTitle,
+    });
+  }, [selected, emailSubject, emailBody]);
+
+  const contactLinks = useMemo(() => {
+    if (!selected) return null;
+    return buildContactDiscoveryLinks({
+      company: selected.company,
+      jobUrl: selected.jobUrl,
+    });
+  }, [selected]);
+
+  const gmailComposeUrl = useMemo(
+    () =>
+      buildGmailComposeUrl({
+        to: founderEmail,
+        subject: emailSubject,
+        body: emailBody,
+      }),
+    [founderEmail, emailSubject, emailBody]
+  );
+
+  const mailtoUrl = useMemo(
+    () =>
+      buildMailtoUrl({
+        to: founderEmail,
+        subject: emailSubject,
+        body: emailBody,
+      }),
+    [founderEmail, emailSubject, emailBody]
+  );
 
   const handleSignInGmail = async () => {
     setSigningInGoogle(true);
@@ -395,9 +521,10 @@ export function FounderOutreachView({
     <div className="space-y-6">
       <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
         <div>
-          <h1 className="text-2xl font-bold tracking-tight">Founder Outreach</h1>
+          <h1 className="text-2xl font-bold tracking-tight">Founder &amp; HR Direct Mailing</h1>
           <p className="text-sm text-[var(--muted-foreground)] mt-1">
-            Message founders of genuine YC &amp; active startups currently hiring for roles you qualify for via LinkedIn or Email.
+            Reach founders, CTOs, technical recruiters, and hiring managers directly with crisp,
+            quantified cold emails and LinkedIn messages grounded in your real projects.
           </p>
         </div>
 
@@ -602,34 +729,60 @@ export function FounderOutreachView({
                   </div>
                 </div>
 
-                {/* Channel Tabs */}
-                <div className="flex items-center gap-2 pt-2">
-                  <button
-                    type="button"
-                    onClick={() => setChannel('linkedin')}
-                    className={cn(
-                      'inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-medium border cursor-pointer',
-                      channel === 'linkedin'
-                        ? 'border-[var(--accent)] bg-[var(--secondary)] text-[var(--foreground)]'
-                        : 'border-[var(--border)] text-[var(--muted-foreground)] hover:text-[var(--foreground)]'
-                    )}
+                {/* Channel Tabs & Persona Playbook Switcher */}
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-2">
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setChannel('email')}
+                      className={cn(
+                        'inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-medium border cursor-pointer',
+                        channel === 'email'
+                          ? 'border-[var(--accent)] bg-[var(--secondary)] text-[var(--foreground)]'
+                          : 'border-[var(--border)] text-[var(--muted-foreground)] hover:text-[var(--foreground)]'
+                      )}
+                    >
+                      <Mail className="h-3.5 w-3.5 text-[var(--accent)]" />
+                      Direct Email {selected.founderEmail ? '· Ready' : ''}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setChannel('linkedin')}
+                      className={cn(
+                        'inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-medium border cursor-pointer',
+                        channel === 'linkedin'
+                          ? 'border-[var(--accent)] bg-[var(--secondary)] text-[var(--foreground)]'
+                          : 'border-[var(--border)] text-[var(--muted-foreground)] hover:text-[var(--foreground)]'
+                      )}
+                    >
+                      <Linkedin className="h-3.5 w-3.5 text-[var(--accent)]" />
+                      LinkedIn Message
+                    </button>
+                  </div>
+
+                  {/* Recipient Playbook Switcher */}
+                  <div
+                    className="flex flex-wrap items-center gap-1 p-0.5 rounded-md bg-[var(--secondary)]"
+                    role="group"
+                    aria-label="Outreach recipient persona"
                   >
-                    <Linkedin className="h-3.5 w-3.5 text-[var(--accent)]" />
-                    LinkedIn Message
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setChannel('email')}
-                    className={cn(
-                      'inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-medium border cursor-pointer',
-                      channel === 'email'
-                        ? 'border-[var(--accent)] bg-[var(--secondary)] text-[var(--foreground)]'
-                        : 'border-[var(--border)] text-[var(--muted-foreground)] hover:text-[var(--foreground)]'
-                    )}
-                  >
-                    <Mail className="h-3.5 w-3.5 text-[var(--accent)]" />
-                    Direct Email {selected.founderEmail ? '· Ready' : ''}
-                  </button>
+                    {PERSONA_OPTIONS.map((opt) => (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() => handleApplyPersona(opt.id)}
+                        title={opt.hint}
+                        className={cn(
+                          'px-2.5 py-1 rounded text-[11px] font-medium transition-colors cursor-pointer whitespace-nowrap',
+                          persona === opt.id
+                            ? 'bg-[var(--card)] text-[var(--foreground)] shadow-xs'
+                            : 'text-[var(--muted-foreground)] hover:text-[var(--foreground)]'
+                        )}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
                 </div>
               </CardHeader>
 
@@ -814,6 +967,100 @@ export function FounderOutreachView({
                   </div>
                 ) : (
                   <div className="space-y-4">
+                    {/* Live Cold-Email Quality Meter */}
+                    {emailQuality && (
+                      <div className="rounded-md border border-[var(--border)] bg-[var(--background)] p-3 space-y-2 text-xs">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex items-center gap-2">
+                            <span
+                              className={cn(
+                                'px-2 py-0.5 rounded font-mono font-bold text-xs border',
+                                emailQuality.grade.startsWith('A')
+                                  ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-400'
+                                  : emailQuality.grade.startsWith('B')
+                                    ? 'border-blue-500/40 bg-blue-500/10 text-blue-700 dark:text-blue-400'
+                                    : 'border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-400'
+                              )}
+                            >
+                              Email Grade {emailQuality.grade}
+                            </span>
+                            <span className="font-medium text-[var(--foreground)]">
+                              Reply-Rate Quality ({emailQuality.score}/100)
+                            </span>
+                          </div>
+                          <span className="font-mono text-[11px] text-[var(--muted-foreground)]">
+                            {emailQuality.wordCount} words · Subject {emailQuality.subjectLength}c
+                          </span>
+                        </div>
+                        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-1.5">
+                          {emailQuality.checks.map((chk) => (
+                            <div
+                              key={chk.id}
+                              title={chk.tip}
+                              className="flex items-center gap-1.5 text-[11px]"
+                            >
+                              {chk.passed ? (
+                                <Check className="h-3 w-3 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                              ) : (
+                                <AlertCircle className="h-3 w-3 text-amber-600 dark:text-amber-400 shrink-0" />
+                              )}
+                              <span
+                                className={
+                                  chk.passed
+                                    ? 'text-[var(--foreground)]'
+                                    : 'text-amber-700 dark:text-amber-400'
+                                }
+                              >
+                                {chk.label}
+                              </span>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+
+                    {/* Direct Founder / HR Contact Finder Strip */}
+                    {contactLinks && (
+                      <div className="rounded-md border border-[var(--border)] bg-[var(--background)] px-3 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+                        <div className="flex items-center gap-1.5 text-[var(--muted-foreground)]">
+                          <UserSearch className="h-3.5 w-3.5 text-[var(--accent)] shrink-0" />
+                          <span>
+                            Find verified contact
+                            {contactLinks.companyDomain ? ` (${contactLinks.companyDomain})` : ''}:
+                          </span>
+                        </div>
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <a
+                            href={contactLinks.founderLinkedinSearch}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="inline-flex items-center gap-1 px-2 py-1 rounded border border-[var(--border)] bg-[var(--card)] hover:bg-[var(--secondary)] text-[11px] font-medium"
+                          >
+                            Founder / CTO
+                            <ExternalLink className="h-2.5 w-2.5" />
+                          </a>
+                          <a
+                            href={contactLinks.hrLinkedinSearch}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="inline-flex items-center gap-1 px-2 py-1 rounded border border-[var(--border)] bg-[var(--card)] hover:bg-[var(--secondary)] text-[11px] font-medium"
+                          >
+                            HR / Recruiters
+                            <ExternalLink className="h-2.5 w-2.5" />
+                          </a>
+                          <a
+                            href={contactLinks.hiringManagerLinkedinSearch}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="inline-flex items-center gap-1 px-2 py-1 rounded border border-[var(--border)] bg-[var(--card)] hover:bg-[var(--secondary)] text-[11px] font-medium"
+                          >
+                            Hiring Manager
+                            <ExternalLink className="h-2.5 w-2.5" />
+                          </a>
+                        </div>
+                      </div>
+                    )}
+
                     {/* Google Workspace Gmail connection strip */}
                     <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 rounded-md border border-[var(--border)] bg-[var(--background)] px-3 py-2 text-xs">
                       <div className="flex items-center gap-2 min-w-0">
@@ -821,7 +1068,7 @@ export function FounderOutreachView({
                         <span className="truncate">
                           {gmailUserEmail
                             ? `Gmail connected as ${gmailUserEmail} (sends via Gmail API after confirmation)`
-                            : 'Sign in with Google to send via Gmail API, or use SMTP configured in Settings.'}
+                            : 'Open directly in Gmail / Mail App, or sign in with Google to send via Gmail API.'}
                         </span>
                       </div>
                       {gmailUserEmail ? (
@@ -847,7 +1094,7 @@ export function FounderOutreachView({
                           ) : (
                             <Mail className="h-3 w-3" />
                           )}
-                          Sign in with Google
+                          Connect Gmail API
                         </Button>
                       )}
                     </div>
@@ -855,14 +1102,14 @@ export function FounderOutreachView({
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                       <div className="space-y-1">
                         <Label htmlFor="founder-email-to" className="text-xs">
-                          Founder / Hiring Email
+                          Founder / HR / Recruiter Email
                         </Label>
                         <Input
                           id="founder-email-to"
                           type="email"
                           value={founderEmail}
                           onChange={(e) => setFounderEmail(e.target.value)}
-                          placeholder="founders@company.com (verified from posting or entered by you)"
+                          placeholder="founders@company.com or careers@company.com"
                           className="h-8 text-xs"
                         />
                       </div>
@@ -881,7 +1128,10 @@ export function FounderOutreachView({
 
                     {!founderEmail && (
                       <div className="text-xs text-[var(--muted-foreground)] bg-[var(--background)] border border-[var(--border)] rounded-md px-3 py-2">
-                        This posting did not publish a direct founder email (AutoApply never guesses emails). Enter their verified email above or switch to the LinkedIn Message tab.
+                        No direct email was published on this job post (AutoApply never fabricates
+                        addresses). Paste a verified Founder/HR email above, use the LinkedIn
+                        Contact Finder links, or click <strong>Open in Gmail</strong> to pre-fill
+                        subject &amp; body.
                       </div>
                     )}
 
@@ -918,15 +1168,33 @@ export function FounderOutreachView({
                         Save Draft
                       </Button>
 
-                      <Button
-                        variant="accent"
-                        size="sm"
-                        onClick={() => setConfirmSendOpen(true)}
-                        disabled={sendingEmail || !founderEmail.trim() || !emailSubject.trim()}
-                      >
-                        <Send className="h-3.5 w-3.5" />
-                        Review &amp; Send Email
-                      </Button>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <a
+                          href={gmailComposeUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-1.5 rounded-md border border-[var(--border)] bg-[var(--card)] hover:bg-[var(--secondary)] px-3 py-1.5 text-xs font-medium text-[var(--foreground)]"
+                        >
+                          <Mail className="h-3.5 w-3.5 text-[var(--accent)]" />
+                          Open in Gmail
+                          <ExternalLink className="h-3 w-3" />
+                        </a>
+                        <a
+                          href={mailtoUrl}
+                          className="inline-flex items-center gap-1.5 rounded-md border border-[var(--border)] bg-[var(--card)] hover:bg-[var(--secondary)] px-3 py-1.5 text-xs font-medium text-[var(--foreground)]"
+                        >
+                          Mail App
+                        </a>
+                        <Button
+                          variant="accent"
+                          size="sm"
+                          onClick={() => setConfirmSendOpen(true)}
+                          disabled={sendingEmail || !founderEmail.trim() || !emailSubject.trim()}
+                        >
+                          <Send className="h-3.5 w-3.5" />
+                          Review &amp; Send
+                        </Button>
+                      </div>
                     </div>
                   </div>
                 )}

@@ -156,6 +156,11 @@ export function evaluateJobGenuineness(
     reasons.push('Missing job title');
   }
 
+  // Filter non-Latin script titles (Japanese, Chinese, Korean, Cyrillic, Arabic) for English-language job feeds
+  if (/[\u3040-\u30ff\u4e00-\u9faf\uac00-\ud7af\u0400-\u04ff\u0600-\u06ff]/.test(title)) {
+    reasons.push('Non-English posting title outside primary language');
+  }
+
   const companyLower = company.toLowerCase();
   if (!company || company.length < 2 || PLACEHOLDER_COMPANY_NAMES.has(companyLower)) {
     reasons.push('Missing or unverified company name');
@@ -546,6 +551,18 @@ export function evaluateHardFilters(params: {
     }
   }
 
+  // 3b. Country / Region-locked remote restriction guard (e.g. "Remote Eligible in Bulgaria", "USA Only", "Africa Only")
+  const regionMismatch = detectRegionalRestrictionMismatch(job.title, job.location, profile);
+  if (regionMismatch) {
+    reasons.push(regionMismatch);
+  }
+
+  // 3c. Explicit single-ecosystem title mismatch (e.g., Ruby-only / PHP-only / Salesforce / SAP when candidate has none of those skills)
+  const stackMismatch = detectPrimaryStackTitleMismatch(job.title, skills, profile);
+  if (stackMismatch) {
+    reasons.push(stackMismatch);
+  }
+
   // Mandatory relocation conflict
   if (
     !prefs.relocation &&
@@ -729,4 +746,127 @@ export function evaluateHardFilters(params: {
     passed: reasons.length === 0,
     reasons,
   };
+}
+
+export function detectRegionalRestrictionMismatch(
+  title: string,
+  location: string,
+  profile: CandidateProfile
+): string | null {
+  const candidateLocCorpus = [
+    profile.location,
+    profile.preferences.workAuthorization,
+    ...profile.preferences.preferredLocations,
+  ]
+    .join(' ')
+    .toLowerCase()
+    .trim();
+
+  if (!candidateLocCorpus) return null;
+
+  const jobHeader = `${title} ${location}`;
+
+  // Explicit "Remote Eligible in <Country>" or "Remote (<Country>)" lock in title
+  const remoteInCountry = title.match(
+    /\bremote\s+(?:eligible\s+)?in\s+([A-Za-z][A-Za-z\s]{2,24}?)(?:\)|$|,|\s*[-–|])/i
+  );
+  if (remoteInCountry?.[1]) {
+    const lockedCountry = remoteInCountry[1].trim().toLowerCase();
+    if (
+      lockedCountry &&
+      !/^(?:the\s+world|anywhere|global|worldwide|all\s+regions)$/i.test(lockedCountry) &&
+      !candidateLocCorpus.includes(lockedCountry)
+    ) {
+      return `Remote eligibility restricted to ${remoteInCountry[1].trim()} (outside your profile location)`;
+    }
+  }
+
+  const extraLocks: Array<{ label: string; jobRegex: RegExp; candidateRegex: RegExp }> = [
+    {
+      label: 'Africa-only',
+      jobRegex: /\b(africa\s+only|south\s+africa\s+only|south\s+africa\s*\|)\b/i,
+      candidateRegex: /\b(africa|south\s+africa|nigeria|kenya|egypt)\b/i,
+    },
+    {
+      label: 'LATAM-only',
+      jobRegex: /\b(latam\s+only|latin\s+america\s+only|brazil\s+only|mexico\s+only)\b/i,
+      candidateRegex: /\b(latam|latin\s+america|brazil|mexico|argentina|colombia)\b/i,
+    },
+    {
+      label: 'Australia/NZ-only',
+      jobRegex: /\b(australia\s+only|anz\s+only|new\s+zealand\s+only)\b/i,
+      candidateRegex: /\b(australia|sydney|melbourne|new\s+zealand|anz)\b/i,
+    },
+    {
+      label: 'Country-locked EU',
+      jobRegex: /\b(bulgaria|poland|romania|spain|germany|france|netherlands|portugal|ireland)\s+(?:only|based)\b/i,
+      candidateRegex: /\b(bulgaria|poland|romania|spain|germany|france|netherlands|portugal|ireland|europe|eu)\b/i,
+    },
+  ];
+
+  for (const lock of extraLocks) {
+    if (lock.jobRegex.test(jobHeader) && !lock.candidateRegex.test(candidateLocCorpus)) {
+      return `Restricted to ${lock.label} candidates (outside your preferred locations)`;
+    }
+  }
+
+  return null;
+}
+
+const EXCLUSIVE_TITLE_STACKS: Array<{
+  label: string;
+  titlePattern: RegExp;
+  candidatePattern: RegExp;
+}> = [
+  {
+    label: 'Ruby / Rails',
+    titlePattern:
+      /\(\s*ruby(?:\s+on\s+rails)?\s*\)|\bruby(?:\s+on\s+rails)?\s+(?:(?:web|backend|software|full[-\s]?stack)\s+)?(?:engineer|developer)\b/i,
+    candidatePattern: /\b(ruby|rails)\b/i,
+  },
+  {
+    label: 'PHP / Laravel / WordPress',
+    titlePattern:
+      /\(\s*php\s*\)|\b(?:php|laravel|wordpress|drupal|magento)\s+(?:(?:web|backend|software|full[-\s]?stack)\s+)?(?:engineer|developer)\b/i,
+    candidatePattern: /\b(php|laravel|wordpress|drupal|magento)\b/i,
+  },
+  {
+    label: 'Salesforce / SAP / ServiceNow',
+    titlePattern:
+      /\b(salesforce|apex|sap\s+abap|sap\s+fico|servicenow|workday|peoplesoft)\s+(?:(?:software|platform|cloud)\s+)?(?:engineer|developer|consultant|administrator)\b/i,
+    candidatePattern: /\b(salesforce|apex|sap|servicenow|workday)\b/i,
+  },
+  {
+    label: 'iOS / Swift Native',
+    titlePattern:
+      /\b(?:ios|swiftui|objective-c)\s+(?:(?:mobile|software|application)\s+)?(?:engineer|developer)\b/i,
+    candidatePattern: /\b(ios|swift|swiftui|objective-c|xcode)\b/i,
+  },
+  {
+    label: '.NET / C# Enterprise',
+    titlePattern:
+      /\b(?:\.net|c#|asp\.net)\s+(?:(?:web|backend|software|full[-\s]?stack)\s+)?(?:engineer|developer)\b/i,
+    candidatePattern: /\b(\.net|c#|csharp|asp\.net)\b/i,
+  },
+];
+
+export function detectPrimaryStackTitleMismatch(
+  title: string,
+  skills: SkillRecord[],
+  profile: CandidateProfile
+): string | null {
+  if (skills.length < 3) return null;
+  const candidateStackCorpus = [
+    ...skills.map((s) => s.name),
+    profile.headline,
+    profile.summary,
+    ...profile.preferences.targetRoles,
+  ].join(' ');
+
+  for (const rule of EXCLUSIVE_TITLE_STACKS) {
+    if (rule.titlePattern.test(title) && !rule.candidatePattern.test(candidateStackCorpus)) {
+      return `Role specializes in ${rule.label}, which is not in your technical stack`;
+    }
+  }
+  return null;
 }

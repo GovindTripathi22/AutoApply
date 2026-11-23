@@ -3,11 +3,26 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { DEFAULT_CANDIDATE_PROFILE, type CandidateProfile, type SkillRecord } from '@autoapply/shared';
+import {
+  auditResumeQuality,
+  buildContactDiscoveryLinks,
+  buildGmailComposeUrl,
+  buildMailtoUrl,
+  buildPersonaOutreachDraft,
+  DEFAULT_CANDIDATE_PROFILE,
+  gradeColdOutreachEmail,
+  type CandidateProfile,
+  type SkillRecord,
+} from '@autoapply/shared';
 import { createCoreRuntime } from '../runtime';
 import { jobsTable } from '../db/schema';
 import { DocumentGeneratorService } from '../documents/documentGeneratorService';
-import { groupSkillsForResume, renderResumeHtml, renderResumePlainText } from '../documents/templates';
+import {
+  groupSkillsForResume,
+  highlightBulletImpactHtml,
+  renderResumeHtml,
+  renderResumePlainText,
+} from '../documents/templates';
 import {
   cleanEducationItem,
   formatCandidateDisplayName,
@@ -16,6 +31,8 @@ import {
 } from '../vault/resumeParser';
 import {
   detectJobSeniority,
+  detectPrimaryStackTitleMismatch,
+  detectRegionalRestrictionMismatch,
   evaluateHardFilters,
   extractYearsRangeFromText,
 } from '../discovery/hardFilter';
@@ -461,4 +478,298 @@ test('DocumentGeneratorService produces impressive, deduplicated, zero-fabricati
     runtime.dbCtx.sqlite.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+test('regional restriction, primary stack lock, and non-Latin title filters reject mismatched roles', () => {
+  const profile = makeFresherProfile();
+  const skills = makeSkills();
+  const baseJob = {
+    company: 'GlobalTech',
+    location: 'Remote',
+    remoteFlag: true,
+    remoteType: 'remote' as const,
+    salaryMin: null,
+    salaryMax: null,
+    salaryCurrency: 'USD',
+    applyUrl: 'https://boards.greenhouse.io/globaltech/jobs/999',
+    source: 'greenhouse',
+    postedAt: new Date().toISOString(),
+  };
+
+  assert.ok(
+    detectRegionalRestrictionMismatch(
+      'Software Engineer (Remote Eligible in Bulgaria)',
+      'Remote',
+      profile
+    ),
+    'Should reject Bulgaria-locked remote role for India candidate'
+  );
+  assert.ok(
+    detectRegionalRestrictionMismatch('Full-Stack Engineer', 'Remote - LATAM Only', profile),
+    'Should reject LATAM-only role for India candidate'
+  );
+  assert.equal(
+    detectRegionalRestrictionMismatch('Software Engineer Intern', 'Remote (India / Global)', profile),
+    null,
+    'Should allow India/Global remote role'
+  );
+
+  assert.ok(
+    detectPrimaryStackTitleMismatch(
+      'Backend Engineer (Ruby), AI Engineering: AI Catalog',
+      skills,
+      profile
+    ),
+    'Should reject Ruby-locked role when candidate has no Ruby skill'
+  );
+  assert.ok(
+    detectPrimaryStackTitleMismatch('PHP / Laravel Web Developer', skills, profile),
+    'Should reject PHP/Laravel role when candidate has no PHP skill'
+  );
+  assert.equal(
+    detectPrimaryStackTitleMismatch('Full-Stack Software Engineer (TypeScript & Python)', skills, profile),
+    null,
+    'Should allow TypeScript & Python role matching candidate stack'
+  );
+
+  const nonLatin = evaluateHardFilters({
+    job: {
+      ...baseJob,
+      title: 'デリバリーソリューションアーキテクト',
+      description: 'Databricks engineering role in Tokyo.',
+    },
+    profile,
+    skills,
+  });
+  assert.equal(nonLatin.passed, false, 'Non-Latin Japanese job title should be filtered out');
+});
+
+test('highlightBulletImpactHtml subtly bolds verified metrics without modifying text or breaking escaping', () => {
+  const raw =
+    'Shipped a full-stack platform with 29 production routes, intents resolved in under 15 ms, a 3-stage Council of Agents loop, N-1 transfers, and a 7-tool MCP server (<script>alert(1)</script>).';
+  const html = highlightBulletImpactHtml(raw);
+
+  assert.ok(html.includes('<strong class="metric">29 production routes</strong>'));
+  assert.ok(html.includes('<strong class="metric">under 15 ms</strong>'));
+  assert.ok(html.includes('<strong class="metric">3-stage</strong>'));
+  assert.ok(html.includes('<strong class="metric">7-tool</strong>'));
+  assert.ok(html.includes('&lt;script&gt;alert(1)&lt;/script&gt;'));
+
+  const stripped = html
+    .replace(/<strong class="metric">|<\/strong>/g, '')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&amp;/g, '&');
+  assert.equal(stripped, raw, 'Metric bolding must never alter a single character of truth');
+});
+
+test('auditResumeQuality computes accurate grade, metrics ratio, and flags weak verb openers', () => {
+  const strongAudit = auditResumeQuality(
+    {
+      fullName: 'Govind Tripathi',
+      headline: 'Software Engineer',
+      email: 'govind@example.com',
+      phone: '+91 9699124496',
+      location: 'India',
+      links: ['https://github.com/GovindTripathi22', 'https://linkedin.com/in/govind'],
+      summary:
+        'Final-year B.Tech Computer Science student and full-stack AI engineer shipping production TypeScript, Next.js, and Python LLM systems.',
+      skills: ['TypeScript', 'Python', 'React', 'Next.js', 'SQL', 'LLM'],
+      experience: [],
+      projects: [
+        {
+          projectId: 1,
+          title: 'Voyage - AI Travel Planning Platform',
+          role: 'Creator',
+          startDate: '',
+          endDate: '',
+          githubUrl: '',
+          demoUrl: '',
+          techStackTags: ['Next.js 15', 'TypeScript', 'MCP'],
+          bullets: [
+            'Shipped a full-stack platform with 29 production routes and Gemini 2.5 Flash itineraries with fallback handling.',
+            'Built a 7-tool MCP server and cron-based Trip Guardian with 3-tier recovery plans.',
+          ],
+        },
+        {
+          projectId: 2,
+          title: 'Sahyatri - Offline-First Group Travel Companion',
+          role: 'Creator',
+          startDate: '',
+          endDate: '',
+          githubUrl: '',
+          demoUrl: '',
+          techStackTags: ['React', 'TypeScript'],
+          bullets: [
+            'Built a client-side voice copilot resolving intents in under 15 ms with zero cloud LLM cost.',
+            'Implemented a debt minimizer settling group expenses in at most N-1 transfers.',
+          ],
+        },
+      ],
+      education: [
+        {
+          id: 'edu-1',
+          school: 'PRMITR Amravati',
+          degree: 'B.Tech',
+          field: 'Computer Science',
+          startDate: '2023',
+          endDate: '2027',
+          gpa: '',
+        },
+      ],
+      certifications: [],
+    },
+    {
+      score: 94,
+      breakdown: {
+        keywordCoverage: 92,
+        sectionPresence: 100,
+        parseability: 100,
+        lengthFit: 100,
+        dateConsistency: 100,
+        contactDetection: 100,
+        stuffingPenalty: 0,
+      },
+      matchedKeywords: ['TypeScript', 'Python', 'React', 'Next.js', 'SQL'],
+      missingKeywords: [],
+      parsedSections: ['Summary', 'Technical Skills', 'Projects', 'Education'],
+      pageCount: 1,
+      allowedPages: 1,
+      fixes: [],
+      extractedTextPreview: '',
+    }
+  );
+
+  assert.equal(strongAudit.grade, 'A+');
+  assert.equal(strongAudit.quantifiedRatio, 100);
+  assert.equal(strongAudit.actionVerbRatio, 100);
+  assert.equal(strongAudit.weakVerbBullets.length, 0);
+
+  const weakAudit = auditResumeQuality(
+    {
+      fullName: 'Test User',
+      headline: 'Developer',
+      email: 'test@example.com',
+      phone: '',
+      location: 'Remote',
+      links: [],
+      summary: 'Short summary',
+      skills: ['JavaScript'],
+      experience: [],
+      projects: [
+        {
+          projectId: 1,
+          title: 'Demo',
+          role: 'Dev',
+          startDate: '',
+          endDate: '',
+          githubUrl: '',
+          demoUrl: '',
+          techStackTags: ['JS'],
+          bullets: ['Worked on frontend components.', 'Helped with backend tasks.'],
+        },
+      ],
+      education: [],
+      certifications: [],
+    },
+    {
+      score: 68,
+      breakdown: {
+        keywordCoverage: 50,
+        sectionPresence: 70,
+        parseability: 100,
+        lengthFit: 100,
+        dateConsistency: 100,
+        contactDetection: 70,
+        stuffingPenalty: 0,
+      },
+      matchedKeywords: ['JavaScript'],
+      missingKeywords: ['TypeScript', 'React'],
+      parsedSections: ['Projects'],
+      pageCount: 1,
+      allowedPages: 1,
+      fixes: [],
+      extractedTextPreview: '',
+    }
+  );
+
+  assert.equal(weakAudit.weakVerbBullets.length, 2);
+  assert.equal(weakAudit.quantifiedRatio, 0);
+  assert.ok(['B', 'C'].includes(weakAudit.grade));
+});
+
+test('Founder & HR outreach personas, quality grader, and Gmail/LinkedIn link builders work cleanly', () => {
+  const founderDraft = buildPersonaOutreachDraft({
+    persona: 'founder',
+    company: 'Acme AI',
+    ycBatch: 'YC W25',
+    roleTitle: 'Software Engineer Intern',
+    recipientName: 'Founding Team',
+    companyFocus: 'autonomous developer workflows',
+    candidateName: 'Govind Tripathi',
+    eduLine: 'B.Tech Computer Science · Class of 2027',
+    topSkills: 'TypeScript, Python, Next.js, LLMs',
+    topProjectTitle: 'Voyage - AI Travel Planning Platform',
+    topProjectSummary: '29-route production Next.js + Gemini + 7-tool MCP platform',
+    email: 'govindtripathi62@gmail.com',
+    githubUrl: 'https://github.com/GovindTripathi22',
+  });
+
+  const hrDraft = buildPersonaOutreachDraft({
+    persona: 'hr_recruiter',
+    company: 'Acme AI',
+    roleTitle: 'Software Engineer Intern',
+    recipientName: 'Founding Team',
+    candidateName: 'Govind Tripathi',
+    eduLine: 'B.Tech Computer Science · Class of 2027',
+    topSkills: 'TypeScript, Python, Next.js, LLMs',
+    topProjectTitle: 'Voyage',
+    topProjectSummary: '29-route Next.js AI platform',
+    email: 'govindtripathi62@gmail.com',
+  });
+
+  const followUp = buildPersonaOutreachDraft({
+    persona: 'followup',
+    company: 'Acme AI',
+    roleTitle: 'Software Engineer Intern',
+    candidateName: 'Govind Tripathi',
+    eduLine: 'B.Tech CS',
+    topSkills: 'TypeScript, Python',
+    topProjectTitle: 'Voyage',
+  });
+
+  assert.ok(!founderDraft.emailBody.includes('100% hands-on'), 'Should eliminate robotic boilerplate');
+  assert.ok(hrDraft.emailBody.includes('Acme AI Talent Team'));
+  assert.ok(followUp.emailSubject.startsWith('Re:'));
+
+  const grade = gradeColdOutreachEmail({
+    subject: founderDraft.emailSubject,
+    body: founderDraft.emailBody,
+    company: 'Acme AI',
+    roleTitle: 'Software Engineer Intern',
+  });
+  assert.equal(grade.grade, 'A+', `Expected A+ cold email grade, got ${grade.grade}: ${JSON.stringify(grade.checks)}`);
+
+  const links = buildContactDiscoveryLinks({
+    company: 'Databricks',
+    jobUrl: 'https://boards.greenhouse.io/databricks/jobs/123',
+  });
+  assert.equal(links.companyDomain, 'databricks.com');
+  assert.ok(links.hrLinkedinSearch.includes('technical%20recruiter'));
+  assert.ok(links.founderLinkedinSearch.includes('founder'));
+
+  const gmailUrl = buildGmailComposeUrl({
+    to: 'founders@acme.ai',
+    subject: founderDraft.emailSubject,
+    body: founderDraft.emailBody,
+  });
+  assert.ok(gmailUrl.startsWith('https://mail.google.com/mail/?view=cm&fs=1&'));
+  assert.ok(gmailUrl.includes('to=founders%40acme.ai'));
+
+  const mailto = buildMailtoUrl({
+    to: 'founders@acme.ai',
+    subject: 'Hello',
+    body: 'Body text',
+  });
+  assert.ok(mailto.startsWith('mailto:founders%40acme.ai?subject=Hello'));
 });
