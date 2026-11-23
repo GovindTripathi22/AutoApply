@@ -10,7 +10,11 @@ import {
   Send,
   X,
 } from 'lucide-react';
-import type { ApplyQueueItemRecord, DocumentVersionRecord } from '@autoapply/shared';
+import {
+  sanitizeExternalHref,
+  type ApplyQueueItemRecord,
+  type DocumentVersionRecord,
+} from '@autoapply/shared';
 import { ipcClient } from '@/lib/ipcClient';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -306,11 +310,11 @@ export function NeedsReviewModal({ open, onClose, onUpdated }: NeedsReviewModalP
 
                   <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
                     <div className="flex flex-wrap items-center gap-2">
-                      {hasLink && (
+                      {hasLink && sanitizeExternalHref(item.applyUrl) && (
                         <a
-                          href={item.applyUrl}
+                          href={sanitizeExternalHref(item.applyUrl)}
                           target="_blank"
-                          rel="noreferrer"
+                          rel="noopener noreferrer"
                           className="inline-flex items-center gap-1.5 rounded-md bg-[var(--accent)] px-3 py-1.5 text-xs font-medium text-white hover:opacity-90 transition-opacity"
                         >
                           Open Application Link

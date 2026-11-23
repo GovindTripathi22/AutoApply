@@ -23,6 +23,7 @@ export interface DiscoveredFormField {
   required: boolean;
   value: string;
   options?: string[];
+  radioGroupQuestion?: string;
 }
 
 export async function withPersistentApplyPage<T>(
@@ -164,6 +165,16 @@ export async function extractVisibleFormFields(page: Page): Promise<DiscoveredFo
               : ''
             : (el as HTMLInputElement | HTMLTextAreaElement).value || '';
 
+      let radioGroupQuestion: string | undefined;
+      if (inputType === 'radio') {
+        const group = el.closest('[role="radiogroup"], [role="group"], fieldset, .field, .form-group, .application-question');
+        const groupHeading = group?.querySelector('legend, h3, h4, .question-title, .field-label, p');
+        const headingText = groupHeading?.textContent?.replace(/\s+/g, ' ').trim();
+        if (headingText && headingText.toLowerCase() !== label.toLowerCase()) {
+          radioGroupQuestion = headingText;
+        }
+      }
+
       results.push({
         key: label || name || id || `field-${idx}`,
         selector,
@@ -176,6 +187,7 @@ export async function extractVisibleFormFields(page: Page): Promise<DiscoveredFo
         required,
         value,
         options,
+        radioGroupQuestion,
       });
     });
 
@@ -238,7 +250,7 @@ export async function fillDiscoveredFields(params: {
       continue;
     }
 
-    // Handle radio buttons grouped by name later or simple check
+    // Handle radio buttons grouped by name
     if (field.inputType === 'radio') {
       continue;
     }
@@ -305,6 +317,78 @@ export async function fillDiscoveredFields(params: {
     if ((field.required || resolution.pendingQuestion?.fieldType === 'legal') && !params.allowOptionalUnknown) {
       return {
         pendingQuestion: resolution.pendingQuestion,
+      };
+    }
+  }
+
+  // Handle grouped radio button questions (e.g. work authorization / sponsorship Yes/No)
+  const radioGroups = new Map<string, DiscoveredFormField[]>();
+  for (const field of fields) {
+    if (field.inputType !== 'radio') continue;
+    const groupKey = field.name || field.radioGroupQuestion || field.label || field.id;
+    if (!groupKey) continue;
+    const list = radioGroups.get(groupKey) ?? [];
+    list.push(field);
+    radioGroups.set(groupKey, list);
+  }
+
+  for (const [groupKey, groupFields] of radioGroups.entries()) {
+    if (groupFields.some((f) => Boolean(f.value))) continue; // already selected
+    const questionText =
+      groupFields.find((f) => f.radioGroupQuestion)?.radioGroupQuestion ||
+      groupFields[0]?.name ||
+      groupFields[0]?.label ||
+      groupKey;
+    const optionLabels = groupFields.map((f) => f.label || f.value || 'Option').filter(Boolean);
+    const isRequired = groupFields.some((f) => f.required);
+
+    const resolution = await resolveScreeningQuestion({
+      questionId: groupKey,
+      question: questionText,
+      fieldType: 'radio',
+      options: optionLabels,
+      humanAnswers: ctx.humanAnswers,
+      profileVault: ctx.deps.profileVault,
+      profile: ctx.profile,
+      skills: ctx.skills,
+      projects: ctx.projects,
+      job: ctx.job,
+      llmProvider,
+      activeProviderId: settings.activeProvider,
+      ollamaBaseUrl: settings.ollamaBaseUrl,
+    });
+
+    if (resolution.resolved && resolution.answer !== undefined) {
+      const wanted = resolution.answer.trim().toLowerCase();
+      const matched =
+        groupFields.find((f) => f.label.trim().toLowerCase() === wanted) ??
+        groupFields.find((f) => f.label.trim().toLowerCase().includes(wanted)) ??
+        groupFields.find((f) => wanted.includes(f.label.trim().toLowerCase()) && f.label.trim().length > 0);
+      if (matched) {
+        await page.locator(matched.selector).first().check().catch(async () => {
+          await page.locator(matched.selector).first().click();
+        });
+        filledFields[questionText] = matched.label || resolution.answer;
+        answeredQuestions.push({
+          question: questionText,
+          answer: matched.label || resolution.answer,
+          source: resolution.source ?? 'profile',
+          savedToAnswerBank: Boolean(resolution.savedToAnswerBank),
+        });
+        continue;
+      }
+    }
+
+    if ((isRequired || resolution.pendingQuestion?.fieldType === 'legal') && !params.allowOptionalUnknown) {
+      return {
+        pendingQuestion:
+          resolution.pendingQuestion ?? {
+            id: groupKey,
+            question: questionText,
+            fieldType: 'radio',
+            options: optionLabels,
+            reason: 'Required radio selection needs your confirmation.',
+          },
       };
     }
   }

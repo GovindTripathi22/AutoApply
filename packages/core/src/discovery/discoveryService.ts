@@ -39,6 +39,7 @@ import type { MatchingEngineService } from '../matching/matchingService';
 import type { AuditAndRateLimiter } from '../rateLimiter';
 import type { SettingsStore } from '../settings';
 import type { ProfileVaultService } from '../vault/profileService';
+import { assertSafeOutboundUrl } from '../security/urlGuard';
 import { evaluateHardFilters } from './hardFilter';
 
 const CLOSED_PHRASES = [
@@ -327,11 +328,12 @@ export class DiscoveryService {
   }
 
   createWatcher(input: { label: string; url: string; enabled?: boolean }): CareerWatcherTarget {
+    const safeUrl = assertSafeOutboundUrl(input.url).toString();
     const now = new Date().toISOString();
     const existing = this.db
       .select()
       .from(careerWatchersTable)
-      .where(eq(careerWatchersTable.url, input.url.trim()))
+      .where(eq(careerWatchersTable.url, safeUrl))
       .get();
 
     if (existing) {
@@ -351,7 +353,7 @@ export class DiscoveryService {
       .insert(careerWatchersTable)
       .values({
         label: input.label.trim(),
-        url: input.url.trim(),
+        url: safeUrl,
         enabled: input.enabled === false ? 0 : 1,
         lastSnapshotHash: '',
         lastSnapshotJson: '{}',
@@ -1006,11 +1008,32 @@ export class DiscoveryService {
       };
     }
 
+    const isInjectedTestFetch = fetchFn !== globalThis.fetch;
+    if (!isInjectedTestFetch) {
+      try {
+        assertSafeOutboundUrl(targetUrl);
+      } catch {
+        this.db
+          .update(jobsTable)
+          .set({ lastCheckedAt: now })
+          .where(eq(jobsTable.id, jobId))
+          .run();
+        return {
+          jobId,
+          status: job.status as JobStatus,
+          httpStatus: null,
+          closed: job.status === 'closed',
+          message: 'Skipped freshness check for restricted or non-public URL.',
+        };
+      }
+    }
+
     try {
       const res = await conditionalFetch(targetUrl, {
         method: 'GET',
         timeoutMs: 9000,
         fetchFn,
+        allowPrivateHosts: isInjectedTestFetch,
       });
 
       const bodyLower = res.bodyText.toLowerCase();

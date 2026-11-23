@@ -64,14 +64,14 @@ describe('Phase 10: Local Authentication, Saved Jobs, Notifications & CSV Export
     expect(reg.token.length).toBeGreaterThanOrEqual(32);
     expect(reg.recoveryKey).toMatch(/^AA-[A-F0-9]{4}-/);
 
-    // Duplicate email rejected
+    // Second registration rejected (workspace locked after owner creation)
     await expect(
       dispatchIpc(runtime, 'auth:register', {
         fullName: 'Duplicate User',
         email: 'GOVIND@example.com',
         password: 'AnotherPassword#2027',
       })
-    ).rejects.toThrow(/already exists/i);
+    ).rejects.toThrow(/registration is closed|already exists/i);
 
     // auth:me resolves valid token and rejects bogus token
     const meValid = await dispatchIpc(runtime, 'auth:me', { token: reg.token });

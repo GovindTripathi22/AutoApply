@@ -1471,11 +1471,20 @@ export class DocumentGeneratorService {
     if (!row) throw new Error(`Document version #${versionId} not found`);
 
     const filePath = docType === 'resume' ? row.resumePdfPath : row.coverLetterPdfPath;
-    if (!filePath || !fs.existsSync(filePath)) {
+    if (!filePath) {
+      throw new Error(`PDF file not found on disk for version #${versionId}`);
+    }
+    const resolvedFile = path.resolve(filePath);
+    const allowedRoot = path.resolve(this.documentsRootDir);
+    const allowedPrefix = allowedRoot.endsWith(path.sep) ? allowedRoot : `${allowedRoot}${path.sep}`;
+    if (!resolvedFile.startsWith(allowedPrefix)) {
+      throw new Error('Document PDF path is outside the workspace documents directory.');
+    }
+    if (!fs.existsSync(resolvedFile)) {
       throw new Error(`PDF file not found on disk for version #${versionId}`);
     }
 
-    const buf = fs.readFileSync(filePath);
+    const buf = fs.readFileSync(resolvedFile);
     return {
       fileName: `job-${row.jobId}-v${row.versionNumber}-${docType}.pdf`,
       mimeType: 'application/pdf',

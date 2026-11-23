@@ -1,4 +1,5 @@
 import * as cheerio from 'cheerio';
+import { assertSafeOutboundUrl } from '../security/urlGuard';
 
 const ATS_HOSTS = [
   'greenhouse.io',
@@ -36,7 +37,7 @@ export async function scrapeCompanyAboutContext(params: {
 
   let origin = '';
   try {
-    const parsed = new URL(rawUrl);
+    const parsed = assertSafeOutboundUrl(rawUrl);
     if (isAtsOrBoardHost(parsed.hostname)) {
       return '';
     }

@@ -11,6 +11,7 @@ import {
 } from 'lucide-react';
 import {
   DOMAIN_TAGS,
+  sanitizeExternalHref,
   type ProjectInput,
   type ProjectRecord,
   type SemanticSearchResult,
@@ -364,11 +365,11 @@ export function ProjectsView({ onRefreshStats }: { onRefreshStats: () => Promise
                   </div>
                 )}
 
-                {(proj.githubUrl || proj.demoUrl) && (
+                {(sanitizeExternalHref(proj.githubUrl) || sanitizeExternalHref(proj.demoUrl)) && (
                   <div className="flex items-center gap-3 text-xs pt-1">
-                    {proj.githubUrl && (
+                    {sanitizeExternalHref(proj.githubUrl) && (
                       <a
-                        href={proj.githubUrl}
+                        href={sanitizeExternalHref(proj.githubUrl)}
                         target="_blank"
                         rel="noopener noreferrer"
                         className="text-[var(--accent)] hover:underline"
@@ -376,9 +377,9 @@ export function ProjectsView({ onRefreshStats }: { onRefreshStats: () => Promise
                         GitHub Repo
                       </a>
                     )}
-                    {proj.demoUrl && (
+                    {sanitizeExternalHref(proj.demoUrl) && (
                       <a
-                        href={proj.demoUrl}
+                        href={sanitizeExternalHref(proj.demoUrl)}
                         target="_blank"
                         rel="noopener noreferrer"
                         className="text-[var(--accent)] hover:underline"

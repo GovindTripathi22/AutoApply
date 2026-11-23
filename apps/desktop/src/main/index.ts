@@ -1,6 +1,6 @@
 import path from 'path';
-import { app, BrowserWindow, ipcMain, Notification, powerMonitor } from 'electron';
-import { IPC_CONTRACT, type IpcChannel } from '@autoapply/shared';
+import { app, BrowserWindow, ipcMain, Notification, powerMonitor, shell } from 'electron';
+import { IPC_CONTRACT, sanitizeExternalHref, type IpcChannel } from '@autoapply/shared';
 import {
   createCoreRuntime,
   dispatchIpc,
@@ -26,8 +26,41 @@ function createWindow(runtime: CoreRuntime): BrowserWindow {
       preload: path.join(__dirname, '../preload/index.js'),
       contextIsolation: true,
       nodeIntegration: false,
-      sandbox: false,
+      sandbox: true,
     },
+  });
+
+  const devUrl = process.env.ELECTRON_RENDERER_URL || 'http://localhost:3000';
+  const allowedDevOrigin = (() => {
+    try {
+      return new URL(devUrl).origin;
+    } catch {
+      return 'http://localhost:3000';
+    }
+  })();
+
+  // Prevent the privileged renderer window from ever navigating to external untrusted pages
+  win.webContents.on('will-navigate', (event, targetUrl) => {
+    const urlStr = typeof targetUrl === 'string' ? targetUrl : '';
+    const isAllowed =
+      urlStr.startsWith('file://') ||
+      (process.env.NODE_ENV === 'development' && urlStr.startsWith(allowedDevOrigin));
+    if (!isAllowed) {
+      (event as { preventDefault: () => void }).preventDefault();
+      const safeHref = sanitizeExternalHref(urlStr, { allowMailto: true });
+      if (safeHref) {
+        void shell.openExternal(safeHref);
+      }
+    }
+  });
+
+  // Deny in-app popups; route safe external http/https/mailto links to the OS browser
+  win.webContents.setWindowOpenHandler(({ url }) => {
+    const safeHref = sanitizeExternalHref(url, { allowMailto: true });
+    if (safeHref) {
+      void shell.openExternal(safeHref);
+    }
+    return { action: 'deny' };
   });
 
   win.on('close', (event) => {
@@ -39,7 +72,6 @@ function createWindow(runtime: CoreRuntime): BrowserWindow {
     }
   });
 
-  const devUrl = process.env.ELECTRON_RENDERER_URL || 'http://localhost:3000';
   if (process.env.NODE_ENV === 'development') {
     void win.loadURL(devUrl);
   } else {

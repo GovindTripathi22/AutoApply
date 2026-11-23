@@ -17,15 +17,16 @@ import {
   Send,
   X,
 } from 'lucide-react';
-import type {
-  AppSettings,
-  ApplicationBoardItem,
-  ApplicationStatus,
-  ApplicationTimelineEvent,
-  DocumentVersionRecord,
-  EmailClassification,
-  InboxEmailRecord,
-  InboxWeeklyAnalytics,
+import {
+  sanitizeExternalHref,
+  type AppSettings,
+  type ApplicationBoardItem,
+  type ApplicationStatus,
+  type ApplicationTimelineEvent,
+  type DocumentVersionRecord,
+  type EmailClassification,
+  type InboxEmailRecord,
+  type InboxWeeklyAnalytics,
 } from '@autoapply/shared';
 import { ipcClient } from '@/lib/ipcClient';
 import {
@@ -986,18 +987,22 @@ export function InboxView({ settings, onRefreshStats, onExportCsv }: InboxViewPr
                           </strong>
                         </span>
                       )}
-                      {em.extractedDetails.links.slice(0, 2).map((link) => (
-                        <a
-                          key={link}
-                          href={link}
-                          target="_blank"
-                          rel="noreferrer"
-                          className="inline-flex items-center gap-1 text-[var(--accent)] hover:underline"
-                        >
-                          <ExternalLink className="h-3 w-3" />
-                          Meeting / Assessment Link
-                        </a>
-                      ))}
+                      {em.extractedDetails.links
+                        .map((link) => sanitizeExternalHref(link))
+                        .filter(Boolean)
+                        .slice(0, 2)
+                        .map((safeLink) => (
+                          <a
+                            key={safeLink}
+                            href={safeLink}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="inline-flex items-center gap-1 text-[var(--accent)] hover:underline"
+                          >
+                            <ExternalLink className="h-3 w-3" />
+                            Meeting / Assessment Link
+                          </a>
+                        ))}
                     </div>
                   )}
 
@@ -1008,13 +1013,13 @@ export function InboxView({ settings, onRefreshStats, onExportCsv }: InboxViewPr
                         : em.suggestedReplyBody
                           ? 'Suggested reply drafted (never auto-sent without permission)'
                           : 'No reply needed'}
-                      {em.calendarEventLink && (
+                      {sanitizeExternalHref(em.calendarEventLink) && (
                         <>
                           {' · '}
                           <a
-                            href={em.calendarEventLink}
+                            href={sanitizeExternalHref(em.calendarEventLink)}
                             target="_blank"
-                            rel="noreferrer"
+                            rel="noopener noreferrer"
                             className="text-[var(--accent)] hover:underline"
                           >
                             View Google Calendar Event

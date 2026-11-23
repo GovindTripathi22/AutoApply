@@ -11,11 +11,12 @@ import {
   Sparkles,
   XCircle,
 } from 'lucide-react';
-import type {
-  AppSettings,
-  JobStatus,
-  ReviewQueuePackageItem,
-  TailoredResumeContent,
+import {
+  sanitizeExternalHref,
+  type AppSettings,
+  type JobStatus,
+  type ReviewQueuePackageItem,
+  type TailoredResumeContent,
 } from '@autoapply/shared';
 import { ipcClient } from '@/lib/ipcClient';
 import { Button } from '@/components/ui/button';
@@ -440,11 +441,11 @@ export function ReviewQueueView({
                     <h3 className="text-xs font-semibold uppercase tracking-wide text-[var(--muted-foreground)]">
                       Job Description
                     </h3>
-                    {activePackage.job.applyUrl && (
+                    {sanitizeExternalHref(activePackage.job.applyUrl) && (
                       <a
-                        href={activePackage.job.applyUrl}
+                        href={sanitizeExternalHref(activePackage.job.applyUrl)}
                         target="_blank"
-                        rel="noreferrer"
+                        rel="noopener noreferrer"
                         className="inline-flex items-center gap-1 text-xs text-[var(--accent)] hover:underline"
                       >
                         Posting URL <ExternalLink className="h-3 w-3" />

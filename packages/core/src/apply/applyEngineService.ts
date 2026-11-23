@@ -1,6 +1,6 @@
 import fs from 'fs';
 import path from 'path';
-import { desc, eq } from 'drizzle-orm';
+import { and, desc, eq } from 'drizzle-orm';
 import type {
   AnswerBankCategory,
   ApplicationStatus,
@@ -511,17 +511,25 @@ export class ApplyEngineService {
       }
     }
 
-    // Mark running
+    // Atomically claim queued item so concurrent workers cannot submit the same job twice
     const attemptCount = row.attemptCount + 1;
-    this.db
+    const claimResult = this.db
       .update(applyQueueTable)
       .set({
         status: 'running',
         attemptCount,
         updatedAt: nowIso,
       })
-      .where(eq(applyQueueTable.id, row.id))
+      .where(and(eq(applyQueueTable.id, row.id), eq(applyQueueTable.status, 'queued')))
       .run();
+
+    if (claimResult.changes !== 1) {
+      return {
+        processed: false,
+        item: null,
+        blockedReason: 'Queue item was already claimed by another worker.',
+      };
+    }
 
     const job = this.getJobRecord(row.jobId);
     const docs = this.resolveDocumentVersion(row.jobId, row.documentVersionId ?? undefined);
@@ -951,7 +959,8 @@ export class ApplyEngineService {
   } {
     const resolved = path.resolve(imagePath);
     const allowedRoot = path.resolve(this.screenshotsDir);
-    if (!resolved.startsWith(allowedRoot)) {
+    const allowedPrefix = allowedRoot.endsWith(path.sep) ? allowedRoot : `${allowedRoot}${path.sep}`;
+    if (!resolved.startsWith(allowedPrefix)) {
       throw new Error('Screenshot path outside workspace screenshots directory.');
     }
     if (!fs.existsSync(resolved)) {

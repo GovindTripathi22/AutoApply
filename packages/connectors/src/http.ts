@@ -1,3 +1,5 @@
+import net from 'node:net';
+
 export interface ConditionalFetchResult {
   status: number;
   notModified: boolean;
@@ -11,6 +13,78 @@ const DEFAULT_HEADERS: Record<string, string> = {
   Accept: 'application/json, text/html, application/xml, text/xml;q=0.9, */*;q=0.8',
 };
 
+const BLOCKED_HOSTS = new Set([
+  'localhost',
+  'localhost.localdomain',
+  'ip6-localhost',
+  'ip6-loopback',
+  'metadata.google.internal',
+  'metadata',
+  'instance-data',
+]);
+
+function isPrivateOrRestrictedHost(rawHostname: string): boolean {
+  const host = rawHostname.trim().toLowerCase().replace(/\.+$/, '').replace(/^\[|\]$/g, '');
+  if (!host) return true;
+  if (
+    BLOCKED_HOSTS.has(host) ||
+    host.endsWith('.localhost') ||
+    host.endsWith('.local') ||
+    host.endsWith('.internal') ||
+    host.endsWith('.lan') ||
+    host.endsWith('.home.arpa') ||
+    /^(?:0x[0-9a-f]+|\d+)$/i.test(host) ||
+    /^0\d+\./.test(host)
+  ) {
+    return true;
+  }
+  const ipVer = net.isIP(host);
+  if (ipVer === 4) {
+    const [a, b] = host.split('.').map(Number);
+    return (
+      a === 0 ||
+      a === 10 ||
+      a === 127 ||
+      (a === 169 && b === 254) ||
+      (a === 172 && b >= 16 && b <= 31) ||
+      (a === 192 && b === 168) ||
+      (a === 100 && b >= 64 && b <= 127) ||
+      a >= 224
+    );
+  }
+  if (ipVer === 6) {
+    return (
+      host === '::' ||
+      host === '::1' ||
+      host.startsWith('::ffff:') ||
+      host.startsWith('fe80:') ||
+      host.startsWith('fc') ||
+      host.startsWith('fd') ||
+      host.startsWith('ff')
+    );
+  }
+  return !host.includes('.');
+}
+
+function assertPublicHttpUrl(rawUrl: string): void {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    throw new Error('Invalid outbound request URL.');
+  }
+  const protocol = parsed.protocol.toLowerCase();
+  if (protocol !== 'https:' && protocol !== 'http:') {
+    throw new Error(`Blocked unsupported URL protocol "${protocol}".`);
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error('Blocked outbound URL containing embedded credentials.');
+  }
+  if (isPrivateOrRestrictedHost(parsed.hostname)) {
+    throw new Error(`Blocked outbound request to restricted host "${parsed.hostname}".`);
+  }
+}
+
 export async function conditionalFetch(
   url: string,
   options?: {
@@ -21,8 +95,13 @@ export async function conditionalFetch(
     lastModified?: string | null;
     timeoutMs?: number;
     fetchFn?: typeof fetch;
+    allowPrivateHosts?: boolean;
   }
 ): Promise<ConditionalFetchResult> {
+  if (!options?.allowPrivateHosts) {
+    assertPublicHttpUrl(url);
+  }
+
   const fetchFn = options?.fetchFn ?? fetch;
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), options?.timeoutMs ?? 12000);

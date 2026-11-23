@@ -20,6 +20,7 @@ import {
 } from 'lucide-react';
 import {
   formatRelativePostedTime,
+  sanitizeExternalHref,
   type ApplyQueueItemRecord,
   type AutoApplyPreflightStatus,
   type AutonomousApplyStatus,
@@ -765,11 +766,11 @@ export function JobsView({
                   >
                     <div className="min-w-0 space-y-1.5">
                       <div className="flex flex-wrap items-baseline gap-2">
-                        {job.applyUrl.startsWith('http') ? (
+                        {sanitizeExternalHref(job.applyUrl) ? (
                           <a
-                            href={job.applyUrl}
+                            href={sanitizeExternalHref(job.applyUrl)}
                             target="_blank"
-                            rel="noreferrer"
+                            rel="noopener noreferrer"
                             className="text-base font-semibold text-[var(--foreground)] hover:text-[var(--accent)] hover:underline inline-flex items-center gap-1.5"
                           >
                             {job.title}

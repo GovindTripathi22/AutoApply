@@ -1,4 +1,4 @@
-import test from 'node:test';
+import { test } from 'vitest';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -40,15 +40,15 @@ import {
 function makeFresherProfile(): CandidateProfile {
   return {
     ...DEFAULT_CANDIDATE_PROFILE,
-    fullName: 'GOVIND TRIPATHI',
-    email: 'govindtripathi62@gmail.com',
-    phone: '+91 9699124496',
+    fullName: 'ALEX SHARMA',
+    email: 'alex.sharma@example.com',
+    phone: '+1 555-010-9900',
     location: 'India',
     headline: 'Software Engineer Intern · Software Engineer',
     summary:
       'Final-year B.Tech Computer Science student (graduating May 2027) and full-stack AI engineer seeking SDE, full-stack and Generative AI internship or entry-level roles. Has shipped a 29-route production Next.js platform with LLM features, and built agentic AI systems with MCP servers, RAG, multi-agent workflows and human-in-the-loop safeguards, plus a Scikit-Learn classifier. Strong in data structures, algorithms and SQL.',
-    linkedinUrl: 'https://linkedin.com/in/govind-t-35360a290',
-    githubUrl: 'https://github.com/GovindTripathi22',
+    linkedinUrl: 'https://linkedin.com/in/alex-sharma-dev',
+    githubUrl: 'https://github.com/alexsharma-dev',
     education: [
       {
         id: 'edu-1',
@@ -444,7 +444,7 @@ test('DocumentGeneratorService produces impressive, deduplicated, zero-fabricati
 
     const version = await runtime.documentGenerator.generateForJob({ jobId: insertedJob.id, templateId: 'classic-ats' });
 
-    assert.equal(version.resumeContent.fullName, 'Govind Tripathi');
+    assert.equal(version.resumeContent.fullName, 'Alex Sharma');
     assert.doesNotMatch(version.resumeContent.summary, /with 1 years/i);
     assert.match(version.resumeContent.summary, /\.$/);
     assert.equal(version.resumeContent.education[0].school, 'Prof. Ram Meghe Institute of Technology & Research, Amravati');
@@ -566,12 +566,12 @@ test('highlightBulletImpactHtml subtly bolds verified metrics without modifying 
 test('auditResumeQuality computes accurate grade, metrics ratio, and flags weak verb openers', () => {
   const strongAudit = auditResumeQuality(
     {
-      fullName: 'Govind Tripathi',
+      fullName: 'Alex Sharma',
       headline: 'Software Engineer',
-      email: 'govind@example.com',
-      phone: '+91 9699124496',
+      email: 'alex.sharma@example.com',
+      phone: '+1 555-010-9900',
       location: 'India',
-      links: ['https://github.com/GovindTripathi22', 'https://linkedin.com/in/govind'],
+      links: ['https://github.com/alexsharma-dev', 'https://linkedin.com/in/alex-sharma-dev'],
       summary:
         'Final-year B.Tech Computer Science student and full-stack AI engineer shipping production TypeScript, Next.js, and Python LLM systems.',
       skills: ['TypeScript', 'Python', 'React', 'Next.js', 'SQL', 'LLM'],
@@ -706,13 +706,13 @@ test('Founder & HR outreach personas, quality grader, and Gmail/LinkedIn link bu
     roleTitle: 'Software Engineer Intern',
     recipientName: 'Founding Team',
     companyFocus: 'autonomous developer workflows',
-    candidateName: 'Govind Tripathi',
+    candidateName: 'Alex Sharma',
     eduLine: 'B.Tech Computer Science · Class of 2027',
     topSkills: 'TypeScript, Python, Next.js, LLMs',
     topProjectTitle: 'Voyage - AI Travel Planning Platform',
     topProjectSummary: '29-route production Next.js + Gemini + 7-tool MCP platform',
-    email: 'govindtripathi62@gmail.com',
-    githubUrl: 'https://github.com/GovindTripathi22',
+    email: 'alex.sharma@example.com',
+    githubUrl: 'https://github.com/alexsharma-dev',
   });
 
   const hrDraft = buildPersonaOutreachDraft({
@@ -720,19 +720,19 @@ test('Founder & HR outreach personas, quality grader, and Gmail/LinkedIn link bu
     company: 'Acme AI',
     roleTitle: 'Software Engineer Intern',
     recipientName: 'Founding Team',
-    candidateName: 'Govind Tripathi',
+    candidateName: 'Alex Sharma',
     eduLine: 'B.Tech Computer Science · Class of 2027',
     topSkills: 'TypeScript, Python, Next.js, LLMs',
     topProjectTitle: 'Voyage',
     topProjectSummary: '29-route Next.js AI platform',
-    email: 'govindtripathi62@gmail.com',
+    email: 'alex.sharma@example.com',
   });
 
   const followUp = buildPersonaOutreachDraft({
     persona: 'followup',
     company: 'Acme AI',
     roleTitle: 'Software Engineer Intern',
-    candidateName: 'Govind Tripathi',
+    candidateName: 'Alex Sharma',
     eduLine: 'B.Tech CS',
     topSkills: 'TypeScript, Python',
     topProjectTitle: 'Voyage',

@@ -52,6 +52,18 @@ export function createDatabase(
   const migrationsFolder = resolveMigrationsFolder(options?.migrationsFolder);
   migrate(db, { migrationsFolder });
 
+  // Performance indexes for hot lookup, queue claim, and auth session paths
+  sqlite.exec(`
+    CREATE INDEX IF NOT EXISTS idx_jobs_status_score ON jobs (status, match_score);
+    CREATE INDEX IF NOT EXISTS idx_jobs_source_posted ON jobs (source, posted_at);
+    CREATE INDEX IF NOT EXISTS idx_apply_queue_status_job ON apply_queue (status, job_id);
+    CREATE INDEX IF NOT EXISTS idx_applications_job_status ON applications (job_id, status);
+    CREATE INDEX IF NOT EXISTS idx_document_versions_job ON document_versions (job_id, version_number);
+    CREATE INDEX IF NOT EXISTS idx_auth_sessions_user_expires ON auth_sessions (user_id, expires_at);
+    CREATE INDEX IF NOT EXISTS idx_founder_outreach_job ON founder_outreach (job_id);
+    CREATE INDEX IF NOT EXISTS idx_app_notifications_read ON app_notifications (read, created_at);
+  `);
+
   return {
     sqlite,
     db,
@@ -60,3 +72,4 @@ export function createDatabase(
     close: () => sqlite.close(),
   };
 }
+

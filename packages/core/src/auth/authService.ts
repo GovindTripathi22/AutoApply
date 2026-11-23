@@ -41,6 +41,9 @@ function hashSecret(secret: string, saltHex?: string): { hash: string; salt: str
   return { hash: derived, salt };
 }
 
+const DUMMY_SALT = '00112233445566778899aabbccddeeff';
+const DUMMY_HASH = hashSecret('autoapply-timing-dummy-secret', DUMMY_SALT).hash;
+
 function verifySecret(secret: string, expectedHashHex: string, saltHex: string): boolean {
   try {
     const derived = crypto.scryptSync(secret, saltHex, 64);
@@ -167,6 +170,15 @@ export class AuthService {
       throw new AuthError('Password must be at least 8 characters long.', 400);
     }
 
+    const allUsers = this.db.select({ id: usersTable.id }).from(usersTable).limit(1).all();
+    const allowOpenRegistration = process.env.ALLOW_MULTI_USER_REGISTRATION === 'true';
+    if (allUsers.length > 0 && !allowOpenRegistration) {
+      throw new AuthError(
+        'Registration is closed for this private workspace. Please sign in with the owner account.',
+        403
+      );
+    }
+
     const existing = this.db
       .select({ id: usersTable.id })
       .from(usersTable)
@@ -176,7 +188,6 @@ export class AuthService {
       throw new AuthError('An account with this email already exists. Please sign in.', 409);
     }
 
-    const allUsers = this.db.select({ id: usersTable.id }).from(usersTable).limit(1).all();
     const role = allUsers.length === 0 ? 'owner' : 'member';
 
     const pw = hashSecret(params.password);
@@ -228,7 +239,10 @@ export class AuthService {
     this.assertNotRateLimited(rateKey);
 
     const user = this.db.select().from(usersTable).where(eq(usersTable.email, email)).get();
-    if (!user || !verifySecret(params.password, user.passwordHash, user.passwordSalt)) {
+    const validPassword = user
+      ? verifySecret(params.password, user.passwordHash, user.passwordSalt)
+      : (verifySecret(params.password, DUMMY_HASH, DUMMY_SALT), false);
+    if (!user || !validPassword) {
       this.recordFailure(rateKey);
       throw new AuthError('Invalid email or password.', 401);
     }
@@ -267,7 +281,10 @@ export class AuthService {
 
     const user = this.db.select().from(usersTable).where(eq(usersTable.email, email)).get();
     const normalizedKey = params.recoveryKey.trim().toUpperCase();
-    if (!user || !verifySecret(normalizedKey, user.recoveryHash, user.recoverySalt)) {
+    const validKey = user
+      ? verifySecret(normalizedKey, user.recoveryHash, user.recoverySalt)
+      : (verifySecret(normalizedKey, DUMMY_HASH, DUMMY_SALT), false);
+    if (!user || !validKey) {
       this.recordFailure(rateKey);
       throw new AuthError('Invalid email or recovery key.', 401);
     }
@@ -391,6 +408,19 @@ export class AuthService {
       })
       .where(eq(usersTable.id, user.id))
       .run();
+
+    // Revoke all other sessions for this account while preserving the active caller session
+    const currentHash = params.token ? hashSessionToken(params.token.trim()) : null;
+    const allUserSessions = this.db
+      .select({ id: authSessionsTable.id, tokenHash: authSessionsTable.tokenHash })
+      .from(authSessionsTable)
+      .where(eq(authSessionsTable.userId, user.id))
+      .all();
+    for (const s of allUserSessions) {
+      if (!currentHash || s.tokenHash !== currentHash) {
+        this.db.delete(authSessionsTable).where(eq(authSessionsTable.id, s.id)).run();
+      }
+    }
 
     this.logger?.info('auth', 'User changed password', { userId: user.id });
     return { ok: true, recoveryKey: nextRecoveryKey };

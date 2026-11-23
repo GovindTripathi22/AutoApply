@@ -168,8 +168,25 @@ export class AtsFormStrategy implements ApplyStrategy {
         };
       }
 
-      await clickButtonMatching(page, SUBMIT_PATTERNS);
-      await page.waitForTimeout(250);
+      const preSubmitUrl = page.url();
+      let observedSubmitPostOk = false;
+      const onResponse = (resp: { request: () => { method: () => string }; status: () => number }) => {
+        try {
+          const method = resp.request().method().toUpperCase();
+          if ((method === 'POST' || method === 'PUT') && resp.status() >= 200 && resp.status() < 300) {
+            observedSubmitPostOk = true;
+          }
+        } catch {
+          // Ignore response inspection errors
+        }
+      };
+      page.on('response', onResponse);
+      try {
+        await clickButtonMatching(page, SUBMIT_PATTERNS);
+        await page.waitForTimeout(1200);
+      } finally {
+        page.off('response', onResponse);
+      }
       await captureApplyScreenshot({
         page,
         screenshotsDir: ctx.screenshotsDir,
@@ -179,10 +196,89 @@ export class AtsFormStrategy implements ApplyStrategy {
         screenshots,
       });
 
+      const postSubmitCheck = await page
+        .evaluate(() => {
+          const bodyText = (document.body?.innerText ?? '').replace(/\s+/g, ' ').trim();
+          const invalidCount = document.querySelectorAll(
+            '[aria-invalid="true"], input:invalid, select:invalid, textarea:invalid'
+          ).length;
+          const alertTexts = Array.from(
+            document.querySelectorAll(
+              '[role="alert"], .error, .field-error, .form-error, .validation-error, .invalid-feedback'
+            )
+          )
+            .filter((el) => {
+              const s = window.getComputedStyle(el);
+              const r = el.getBoundingClientRect();
+              return s.display !== 'none' && s.visibility !== 'hidden' && r.width > 0 && r.height > 0;
+            })
+            .map((el) => (el.textContent ?? '').replace(/\s+/g, ' ').trim())
+            .filter((t) => t.length >= 4 && t.length <= 200);
+
+          return {
+            url: window.location.href,
+            bodySnippet: bodyText.slice(0, 4000),
+            invalidCount,
+            alertTexts: alertTexts.slice(0, 3),
+          };
+        })
+        .catch(() => ({
+          url: page.url(),
+          bodySnippet: '',
+          invalidCount: 0,
+          alertTexts: [] as string[],
+        }));
+
+      const confirmationRe =
+        /thank you|thanks for applying|application (?:has been )?(?:received|submitted|complete)|we(?:'ve| have) received your application|successfully submitted|confirmation/i;
+      const urlConfirmationRe = /confirm|thank|success|submitted|complete/i;
+      const errorTextRe = /required|invalid|please (?:enter|select|provide|fix|complete)|must be/i;
+
+      const hasConfirmation =
+        observedSubmitPostOk ||
+        confirmationRe.test(postSubmitCheck.bodySnippet) ||
+        (postSubmitCheck.url !== preSubmitUrl && urlConfirmationRe.test(postSubmitCheck.url));
+
+      const hasValidationError =
+        postSubmitCheck.invalidCount > 0 ||
+        postSubmitCheck.alertTexts.some((t) => errorTextRe.test(t));
+
+      if (hasValidationError && !hasConfirmation) {
+        const reason =
+          postSubmitCheck.alertTexts[0] ||
+          `${postSubmitCheck.invalidCount} required or invalid field(s) blocked submission.`;
+        return {
+          status: 'needs_human',
+          strategyId: this.id,
+          message: `ATS form showed validation errors after submit: ${reason}`,
+          screenshots,
+          answeredQuestions,
+          filledFields,
+          requiresFinalReview: true,
+          humanPrompt: `Form validation blocked submission (${reason}). Please review and complete manually.`,
+        };
+      }
+
+      const submitStillPresent = await hasButtonMatching(page, SUBMIT_PATTERNS);
+      if (!hasConfirmation && submitStillPresent && postSubmitCheck.url === preSubmitUrl) {
+        return {
+          status: 'needs_human',
+          strategyId: this.id,
+          message:
+            'Clicked Submit, but could not verify a confirmation message and the Submit button is still visible.',
+          screenshots,
+          answeredQuestions,
+          filledFields,
+          requiresFinalReview: true,
+          humanPrompt:
+            'Submission could not be confirmed automatically. Please check the screenshot and submit manually if needed.',
+        };
+      }
+
       return {
         status: 'success',
         strategyId: this.id,
-        message: `ATS application submitted (${Object.keys(filledFields).length} field(s), resume & cover letter handled).`,
+        message: `ATS application submitted and verified (${Object.keys(filledFields).length} field(s), resume & cover letter handled).`,
         screenshots,
         answeredQuestions,
         filledFields,
@@ -190,3 +286,4 @@ export class AtsFormStrategy implements ApplyStrategy {
     });
   }
 }
+

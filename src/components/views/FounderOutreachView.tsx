@@ -28,6 +28,7 @@ import {
   buildPersonaOutreachDraft,
   formatRelativePostedTime,
   gradeColdOutreachEmail,
+  sanitizeExternalHref,
   type CandidateProfile,
   type FounderOutreachRecord,
   type OutreachChannel,
@@ -711,9 +712,9 @@ export function FounderOutreachView({
                   </div>
 
                   <div className="flex items-center gap-2 shrink-0">
-                    {selected.jobUrl && (
+                    {sanitizeExternalHref(selected.jobUrl) && (
                       <a
-                        href={selected.jobUrl}
+                        href={sanitizeExternalHref(selected.jobUrl)}
                         target="_blank"
                         rel="noopener noreferrer"
                         className="inline-flex items-center gap-1 text-xs font-medium px-2.5 py-1.5 rounded-md border border-[var(--border)] hover:bg-[var(--secondary)]"
@@ -953,7 +954,10 @@ export function FounderOutreachView({
                       </Button>
 
                       <a
-                        href={founderLinkedinUrl || `https://www.linkedin.com/search/results/people/?keywords=${encodeURIComponent(`${selected.company} founder`)}`}
+                        href={
+                          sanitizeExternalHref(founderLinkedinUrl) ||
+                          `https://www.linkedin.com/search/results/people/?keywords=${encodeURIComponent(`${selected.company} founder`)}`
+                        }
                         target="_blank"
                         rel="noopener noreferrer"
                         onClick={() => void handleOpenedLinkedin()}

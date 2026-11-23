@@ -17,6 +17,12 @@ declare module 'electron' {
 
   export class BrowserWindow {
     constructor(options?: BrowserWindowConstructorOptions);
+    webContents: {
+      on(event: string, listener: (...args: unknown[]) => void): void;
+      setWindowOpenHandler(
+        handler: (details: { url: string }) => { action: 'allow' | 'deny' }
+      ): void;
+    };
     loadURL(url: string): Promise<void>;
     loadFile(filePath: string): Promise<void>;
     on(event: string, listener: (...args: unknown[]) => void): this;
@@ -29,6 +35,10 @@ declare module 'electron' {
     restore(): void;
     destroy(): void;
   }
+
+  export const shell: {
+    openExternal(url: string): Promise<void>;
+  };
 
   export class Tray {
     constructor(image: NativeImage | string);

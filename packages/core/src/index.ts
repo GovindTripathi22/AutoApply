@@ -20,6 +20,9 @@ export * from './outreach';
 export * from './autopilot';
 export * from './backup';
 export * from './auth/authService';
+export * from './security/urlGuard';
+export * from './security/httpSecurity';
 export * from './runtime';
 export * from './ipcHandler';
+
 

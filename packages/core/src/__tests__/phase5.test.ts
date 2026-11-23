@@ -594,6 +594,8 @@ describe('Phase 5 Apply Engine & Safety Rails', () => {
         fs.writeFileSync(outputPath, buf);
         return buf;
       },
+      fetchFn: ((input: RequestInfo | URL, init?: RequestInit) =>
+        globalThis.fetch(input, init)) as typeof fetch,
       getPlatformInfo: () => ({
         runtime: 'web',
         platform: 'linux',

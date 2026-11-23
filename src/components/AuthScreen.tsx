@@ -290,7 +290,7 @@ export function AuthScreen({ onAuthenticated }: AuthScreenProps) {
                   </p>
                 </div>
 
-                {mode !== 'reset' && (
+                {mode !== 'reset' && !hasUsers && (
                   <div
                     className="grid grid-cols-2 gap-1 p-1 rounded-lg bg-[var(--secondary)]"
                     role="tablist"
@@ -324,6 +324,13 @@ export function AuthScreen({ onAuthenticated }: AuthScreenProps) {
                     >
                       Create Account
                     </button>
+                  </div>
+                )}
+
+                {mode === 'login' && hasUsers && (
+                  <div className="flex items-center gap-2 rounded-lg border border-[var(--border)] bg-[var(--secondary)]/50 px-3 py-2 text-xs text-[var(--muted-foreground)]">
+                    <ShieldCheck className="h-3.5 w-3.5 shrink-0 text-emerald-600 dark:text-emerald-400" />
+                    <span>Private workspace — owner sign-in only (new signups locked).</span>
                   </div>
                 )}
 

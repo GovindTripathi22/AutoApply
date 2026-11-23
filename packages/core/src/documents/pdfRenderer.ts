@@ -65,10 +65,21 @@ export async function renderHtmlToPdfWithPlaywright(params: {
 }): Promise<Buffer> {
   const { chromium } = await import('playwright');
   const executablePath = resolveChromiumExecutablePath(chromium.executablePath());
-  const browser = await chromium.launch({
-    headless: true,
-    ...(executablePath ? { executablePath } : {}),
-  });
+  let browser;
+  try {
+    browser = await chromium.launch({
+      headless: true,
+      ...(executablePath ? { executablePath } : {}),
+    });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (/executable doesn't exist|browserType\.launch|ENOENT|cannot find|failed to launch/i.test(msg)) {
+      throw new Error(
+        'PDF rendering requires headless Chromium. Run "npx playwright install chromium" on the host and try again.'
+      );
+    }
+    throw new Error('Unable to launch headless browser for PDF generation. Check server logs for details.');
+  }
   try {
     const page = await browser.newPage();
     await page.setContent(params.html, { waitUntil: 'load' });
