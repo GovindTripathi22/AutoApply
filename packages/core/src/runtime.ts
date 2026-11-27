@@ -1,5 +1,5 @@
 import path from 'path';
-import type { BrowserScrapeFn } from '@autoapply/connectors';
+import { closeAllManagedBrowsers, type BrowserScrapeFn } from '@autoapply/connectors';
 import type { InboxNotificationAlert, PlatformInfo } from '@autoapply/shared';
 import { ApplyEngineService, PlatformAuthService, type EmailSendFn } from './apply';
 import { AuthService } from './auth/authService';
@@ -43,6 +43,7 @@ export interface CoreRuntime {
   getPlatformInfo: () => PlatformInfo;
   onTrayBackgroundChange?: (enabled: boolean) => void;
   onLaunchAtLoginChange?: (enabled: boolean) => void;
+  shutdown: () => Promise<void>;
 }
 
 export function createCoreRuntime(options: {
@@ -211,6 +212,49 @@ export function createCoreRuntime(options: {
     autopilot.recoverAndStartIfActive();
   }
 
+  let closed = false;
+  const shutdown = async (): Promise<void> => {
+    if (closed) return;
+    closed = true;
+    try {
+      scheduler.stop();
+    } catch (err) {
+      logger.warn('runtime', 'Error stopping discovery scheduler during shutdown', {
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+    try {
+      inboxTracker.stopPolling();
+    } catch (err) {
+      logger.warn('runtime', 'Error stopping inbox poller during shutdown', {
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+    try {
+      autopilot.stop();
+    } catch (err) {
+      logger.warn('runtime', 'Error stopping autopilot during shutdown', {
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+    try {
+      applyEngine.stopAutonomous();
+    } catch (err) {
+      logger.warn('runtime', 'Error stopping autonomous apply during shutdown', {
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+    await platformAuth.closeActiveLoginBrowser();
+    await closeAllManagedBrowsers();
+    try {
+      dbCtx.close();
+    } catch (err) {
+      logger.warn('runtime', 'Error closing SQLite database during shutdown', {
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  };
+
   return {
     dbCtx,
     logger,
@@ -234,5 +278,6 @@ export function createCoreRuntime(options: {
     getPlatformInfo: options.getPlatformInfo,
     onTrayBackgroundChange: options.onTrayBackgroundChange,
     onLaunchAtLoginChange: options.onLaunchAtLoginChange,
+    shutdown,
   };
 }

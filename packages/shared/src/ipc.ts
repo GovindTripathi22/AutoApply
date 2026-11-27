@@ -984,6 +984,7 @@ export const IPC_CONTRACT = {
       fullName: z.string().trim().min(2, 'Please enter your full name').max(120),
       email: z.string().trim().email('Please enter a valid email address').max(160),
       password: z.string().min(8, 'Password must be at least 8 characters').max(128),
+      setupCode: z.string().trim().max(128).optional(),
     }),
     output: AuthSessionResultSchema,
   },

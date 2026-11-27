@@ -1,3 +1,5 @@
+import fs from 'fs';
+import path from 'path';
 import { z } from 'zod';
 import {
   IPC_CONTRACT,
@@ -7,11 +9,46 @@ import {
   type IpcOutput,
   type WorkspaceStats,
 } from '@autoapply/shared';
-import { applicationsTable, jobsTable } from './db/schema';
 import { createLlmProvider } from './llm';
 import type { CoreRuntime } from './runtime';
 import { draftProjectFromGitHub, fetchGitHubRepos } from './vault/githubImporter';
 import { parseResumeWithLlm } from './vault/resumeParser';
+
+function resolveAppliedSchemaVersion(sqlite: CoreRuntime['dbCtx']['sqlite']): string {
+  try {
+    const countRow = sqlite
+      .prepare('SELECT COUNT(*) AS cnt FROM "__drizzle_migrations"')
+      .get() as { cnt?: number } | undefined;
+    const appliedCount = Number(countRow?.cnt ?? 0);
+    if (appliedCount > 0) {
+      const journalCandidates = [
+        path.resolve(import.meta.dirname, 'db', 'migrations', 'meta', '_journal.json'),
+        path.resolve(process.cwd(), 'packages', 'core', 'src', 'db', 'migrations', 'meta', '_journal.json'),
+      ];
+      for (const candidate of journalCandidates) {
+        if (fs.existsSync(candidate)) {
+          const parsed = JSON.parse(fs.readFileSync(candidate, 'utf8')) as {
+            entries?: Array<{ idx?: number; tag?: string }>;
+          };
+          const entries = parsed.entries ?? [];
+          const matched = entries[appliedCount - 1] ?? entries[entries.length - 1];
+          if (matched?.tag) {
+            return matched.tag;
+          }
+        }
+      }
+      const latestRow = sqlite
+        .prepare('SELECT hash FROM "__drizzle_migrations" ORDER BY id DESC LIMIT 1')
+        .get() as { hash?: string } | undefined;
+      if (latestRow?.hash) {
+        return `migration_${appliedCount}_${latestRow.hash.slice(0, 8)}`;
+      }
+    }
+  } catch {
+    // Fall back when __drizzle_migrations table is unavailable
+  }
+  return 'unknown';
+}
 
 export class IpcValidationError extends Error {
   constructor(message: string) {
@@ -217,28 +254,42 @@ export async function dispatchIpc<C extends IpcChannel>(
     }
 
     case 'db:stats': {
-      const jobs = runtime.dbCtx.db.select().from(jobsTable).all();
-      const apps = runtime.dbCtx.db.select().from(applicationsTable).all();
-      const projects = runtime.projectVault.listProjects();
-      const skills = runtime.profileVault.listSkills();
-      const answers = runtime.profileVault.listAnswerBank();
-      const reviewQueueJobs = jobs.filter((j) => j.status === 'review_queue').length;
+      const sqlite = runtime.dbCtx.sqlite;
+      const jobCounts = sqlite
+        .prepare(
+          `SELECT
+            SUM(CASE WHEN status != 'closed' THEN 1 ELSE 0 END) AS activeCount,
+            SUM(CASE WHEN status = 'eligible' THEN 1 ELSE 0 END) AS eligibleCount,
+            SUM(CASE WHEN is_new = 1 AND status != 'closed' THEN 1 ELSE 0 END) AS newCount,
+            SUM(CASE WHEN status = 'review_queue' THEN 1 ELSE 0 END) AS reviewQueueCount
+          FROM jobs`
+        )
+        .get() as {
+          activeCount: number | null;
+          eligibleCount: number | null;
+          newCount: number | null;
+          reviewQueueCount: number | null;
+        };
+      const countTable = (sqlQuery: string): number => {
+        const row = sqlite.prepare(sqlQuery).get() as { cnt?: number } | undefined;
+        return Number(row?.cnt ?? 0);
+      };
 
       const stats: WorkspaceStats = {
-        jobsCount: jobs.filter((j) => j.status !== 'closed').length,
-        eligibleJobsCount: jobs.filter((j) => j.status === 'eligible').length,
-        newJobsCount: jobs.filter((j) => j.isNew === 1 && j.status !== 'closed').length,
-        applicationsCount: apps.length,
-        reviewQueueCount: reviewQueueJobs,
-        projectsCount: projects.length,
-        skillsCount: skills.length,
-        answerBankCount: answers.length,
+        jobsCount: Number(jobCounts?.activeCount ?? 0),
+        eligibleJobsCount: Number(jobCounts?.eligibleCount ?? 0),
+        newJobsCount: Number(jobCounts?.newCount ?? 0),
+        applicationsCount: countTable('SELECT COUNT(*) AS cnt FROM applications'),
+        reviewQueueCount: Number(jobCounts?.reviewQueueCount ?? 0),
+        projectsCount: countTable('SELECT COUNT(*) AS cnt FROM projects'),
+        skillsCount: countTable('SELECT COUNT(*) AS cnt FROM skills'),
+        answerBankCount: countTable('SELECT COUNT(*) AS cnt FROM answer_bank'),
         embeddingsCount: runtime.embeddings.countEmbeddings(),
         auditEventsCount: runtime.rateLimiter.countAuditLogs(),
         logEntriesCount: runtime.logger.count(),
         dbPath: runtime.dbCtx.dbPath,
         logFilePath: runtime.logger.getFilePath(),
-        schemaVersion: '0007_outreach_and_platforms',
+        schemaVersion: resolveAppliedSchemaVersion(sqlite),
       };
       result = stats;
       break;
@@ -969,21 +1020,24 @@ export async function dispatchIpc<C extends IpcChannel>(
     // Phase 8: Setup Readiness, Platform Connections & Founder Outreach
     case 'setup:getStatus': {
       const profile = runtime.profileVault.getProfile();
-      const skills = runtime.profileVault.listSkills();
-      const projects = runtime.projectVault.listProjects();
+      const sqlite = runtime.dbCtx.sqlite;
+      const countSql = (q: string): number => {
+        const row = sqlite.prepare(q).get() as { cnt?: number } | undefined;
+        return Number(row?.cnt ?? 0);
+      };
+      const skillsCount = countSql('SELECT COUNT(*) AS cnt FROM skills');
+      const projectsCount = countSql('SELECT COUNT(*) AS cnt FROM projects');
+      const eligibleJobsCount = countSql(
+        "SELECT COUNT(*) AS cnt FROM jobs WHERE status = 'eligible'"
+      );
       const connections = runtime.platformAuth.listConnections();
-      const eligibleJobsCount = runtime.dbCtx.db
-        .select()
-        .from(jobsTable)
-        .all()
-        .filter((j) => j.status === 'eligible').length;
 
       const resumeUploaded =
         Boolean(profile.fullName.trim()) &&
-        (skills.length > 0 || profile.education.length > 0 || profile.experience.length > 0);
+        (skillsCount > 0 || profile.education.length > 0 || profile.experience.length > 0);
       const profileComplete = Boolean(profile.fullName.trim() && profile.email.trim());
       const preferencesComplete =
-        profile.preferences.targetRoles.length > 0 || (resumeUploaded && skills.length >= 3);
+        profile.preferences.targetRoles.length > 0 || (resumeUploaded && skillsCount >= 3);
       const missingSteps: string[] = [];
       if (!resumeUploaded) missingSteps.push('Upload your Universal Resume');
       if (!profileComplete) missingSteps.push('Add your Full Name and Email');
@@ -993,8 +1047,8 @@ export async function dispatchIpc<C extends IpcChannel>(
         resumeUploaded,
         profileComplete,
         preferencesComplete,
-        skillsCount: skills.length,
-        projectsCount: projects.length,
+        skillsCount,
+        projectsCount,
         platformsConnectedCount: connections.filter((c) => c.connected).length,
         eligibleJobsCount,
         readyForAutoApply: resumeUploaded && profileComplete && preferencesComplete,

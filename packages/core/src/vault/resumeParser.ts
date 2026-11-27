@@ -840,15 +840,37 @@ ${clippedText}`;
     });
 
     if (result.parsed) {
+      const det = parseResumeDeterministic(rawText);
+      const mergedDraft: ParsedResumeDraft = {
+        ...result.parsed,
+        fullName: result.parsed.fullName.trim() || det.fullName,
+        email: result.parsed.email.trim() || det.email,
+        phone: result.parsed.phone.trim() || det.phone,
+        location: result.parsed.location.trim() || det.location,
+        headline: result.parsed.headline.trim() || det.headline,
+        summary: result.parsed.summary.trim() || det.summary,
+        linkedinUrl: result.parsed.linkedinUrl.trim() || det.linkedinUrl,
+        githubUrl: result.parsed.githubUrl.trim() || det.githubUrl,
+        portfolioUrl: result.parsed.portfolioUrl.trim() || det.portfolioUrl,
+        skills: result.parsed.skills.length > 0 ? result.parsed.skills : det.skills,
+        education: result.parsed.education.length > 0 ? result.parsed.education : det.education,
+        experience: result.parsed.experience.length > 0 ? result.parsed.experience : det.experience,
+        projects: result.parsed.projects.length > 0 ? result.parsed.projects : det.projects,
+        certifications:
+          result.parsed.certifications.length > 0 ? result.parsed.certifications : det.certifications,
+        achievements:
+          result.parsed.achievements.length > 0 ? result.parsed.achievements : det.achievements,
+        languages: result.parsed.languages.length > 0 ? result.parsed.languages : det.languages,
+      };
       params.logger?.info('resume-import', `Parsed resume "${params.fileName}" via ${result.provider}`, {
         extractedCharacters: rawText.length,
-        skillsFound: result.parsed.skills.length,
-        experiencesFound: result.parsed.experience.length,
-        projectsFound: result.parsed.projects.length,
+        skillsFound: mergedDraft.skills.length,
+        experiencesFound: mergedDraft.experience.length,
+        projectsFound: mergedDraft.projects.length,
       });
 
       return {
-        draft: result.parsed,
+        draft: mergedDraft,
         extractedCharacters: rawText.length,
         providerUsed: `${result.provider} (${result.model})`,
       };

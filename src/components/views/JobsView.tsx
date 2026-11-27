@@ -32,6 +32,7 @@ import {
   type NormalizedJobRecord,
 } from '@autoapply/shared';
 import { ipcClient } from '@/lib/ipcClient';
+import { usePolling } from '@/lib/usePolling';
 import { AutoApplyPreflightModal } from '@/components/AutoApplyPreflightModal';
 import { AutoApplyProgressPanel } from '@/components/AutoApplyProgressPanel';
 import { LiveDiscoveryGraph } from '@/components/LiveDiscoveryGraph';
@@ -171,41 +172,38 @@ export function JobsView({
     void loadAll();
   }, [loadAll]);
 
-  // Poll live discovery progress bar & source graph every 450ms while searching
-  useEffect(() => {
-    if (!syncing) return;
-    const poll = () => {
-      void ipcClient
-        .invoke('discovery:getProgress')
-        .then((snap) => {
-          setDiscoveryProgress(snap);
-          setShowDiscoveryGraph(true);
-        })
-        .catch(() => {});
-    };
-    poll();
-    const timer = setInterval(poll, 450);
-    return () => clearInterval(timer);
-  }, [syncing]);
+  // Poll live discovery progress bar & source graph every 1s while searching
+  usePolling({
+    enabled: syncing,
+    intervalMs: 1000,
+    immediate: true,
+    onPoll: async () => {
+      const snap = await ipcClient.invoke('discovery:getProgress');
+      setDiscoveryProgress(snap);
+      setShowDiscoveryGraph(true);
+    },
+    onError: (err) => {
+      console.warn('Discovery progress poll failed:', err);
+    },
+  });
 
-  // Poll live status every 1.1s while Autonomous Auto-Apply is active
-  useEffect(() => {
-    if (!autoStatus?.running) return;
-    const timer = setInterval(() => {
-      void ipcClient
-        .invoke('apply:getAutonomousStatus')
-        .then((next) => {
-          setAutoStatus(next);
-          if (next.processedCount !== lastProcessedRef.current || !next.running) {
-            lastProcessedRef.current = next.processedCount;
-            void loadAll();
-            void onRefreshStats();
-          }
-        })
-        .catch(() => {});
-    }, 1100);
-    return () => clearInterval(timer);
-  }, [autoStatus?.running, loadAll, onRefreshStats]);
+  // Poll live status every 2s while Autonomous Auto-Apply is active
+  usePolling({
+    enabled: Boolean(autoStatus?.running),
+    intervalMs: 2000,
+    onPoll: async () => {
+      const next = await ipcClient.invoke('apply:getAutonomousStatus');
+      setAutoStatus(next);
+      if (next.processedCount !== lastProcessedRef.current || !next.running) {
+        lastProcessedRef.current = next.processedCount;
+        await loadAll();
+        await onRefreshStats();
+      }
+    },
+    onError: (err) => {
+      console.warn('Autonomous status poll failed:', err);
+    },
+  });
 
   const startAutonomousNow = async () => {
     setTogglingAuto(true);

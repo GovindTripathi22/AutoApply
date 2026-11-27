@@ -17,6 +17,7 @@ import type {
   ParsedResumeDraft,
 } from '@autoapply/shared';
 import { ipcClient } from '@/lib/ipcClient';
+import { usePolling } from '@/lib/usePolling';
 import { LiveDiscoveryGraph } from '@/components/LiveDiscoveryGraph';
 import { Button } from '@/components/ui/button';
 import { cn } from '@/lib/utils';
@@ -127,18 +128,18 @@ export function OnboardingWizard({
     return () => clearInterval(timer);
   }, [scanning]);
 
-  useEffect(() => {
-    if (!discoveringLive) return;
-    const poll = () => {
-      void ipcClient
-        .invoke('discovery:getProgress')
-        .then((snap) => setLiveProgress(snap))
-        .catch(() => {});
-    };
-    poll();
-    const timer = setInterval(poll, 450);
-    return () => clearInterval(timer);
-  }, [discoveringLive]);
+  usePolling({
+    enabled: discoveringLive,
+    intervalMs: 1000,
+    immediate: true,
+    onPoll: async () => {
+      const snap = await ipcClient.invoke('discovery:getProgress');
+      setLiveProgress(snap);
+    },
+    onError: (err) => {
+      console.warn('Onboarding discovery progress poll failed:', err);
+    },
+  });
 
   if (!open) return null;
 
@@ -223,7 +224,8 @@ export function OnboardingWizard({
       eligibleJobsCount = rescore.eligibleCount;
       const finalProgress = await ipcClient.invoke('discovery:getProgress');
       setLiveProgress(finalProgress);
-    } catch {
+    } catch (err) {
+      console.warn('Onboarding discovery sync fell back to cached stats:', err);
       const stats = await ipcClient.invoke('db:stats');
       eligibleJobsCount = stats.eligibleJobsCount;
     } finally {
@@ -241,6 +243,13 @@ export function OnboardingWizard({
   };
 
   const handleFile = async (file: File) => {
+    const MAX_RESUME_BYTES = 10 * 1024 * 1024;
+    if (file.size > MAX_RESUME_BYTES) {
+      setError(
+        `Resume file "${file.name}" is ${(file.size / (1024 * 1024)).toFixed(1)} MB. Please upload a PDF, DOCX, or TXT under 10 MB.`
+      );
+      return;
+    }
     setScanning(true);
     setDiscoveringLive(false);
     setLiveProgress(null);

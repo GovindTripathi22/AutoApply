@@ -17,47 +17,64 @@ interface TemplateTheme {
   headerAlign: 'center' | 'left';
   accentColor: string;
   headingBorder: string;
+  headingSmallCaps: boolean;
+  pageMargin: string;
   sectionGap: string;
   entryGap: string;
   bulletGap: string;
+  headerRule: string;
+  leftAccentBar?: string;
 }
 
 const TEMPLATE_STYLES: Record<ResumeTemplateId, TemplateTheme> = {
   'classic-ats': {
-    fontFamily: 'Georgia, "Cambria", "Times New Roman", Times, serif',
-    bodyFontSize: '9.7pt',
-    lineHeight: '1.35',
-    nameSize: '20pt',
+    // Authentic Jake's Resume / Overleaf LaTeX engineering aesthetic
+    fontFamily: '"Charter", "Cambria", "Liberation Serif", Georgia, "Times New Roman", serif',
+    bodyFontSize: '9.8pt',
+    lineHeight: '1.33',
+    nameSize: '21pt',
     headerAlign: 'center',
-    accentColor: '#0f172a',
-    headingBorder: '1.25px solid #0f172a',
-    sectionGap: '10px',
-    entryGap: '7.5px',
-    bulletGap: '2.2px',
+    accentColor: '#111827',
+    headingBorder: '0.85pt solid #111827',
+    headingSmallCaps: true,
+    pageMargin: '0.38in 0.46in',
+    sectionGap: '9.5px',
+    entryGap: '7px',
+    bulletGap: '2px',
+    headerRule: 'none',
   },
   'modern-ats': {
-    fontFamily: '"Inter", "Segoe UI", "Helvetica Neue", Arial, sans-serif',
-    bodyFontSize: '9.5pt',
-    lineHeight: '1.37',
-    nameSize: '20pt',
+    // Jobright / Teal Executive Modern Sans-Serif
+    fontFamily: '"Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", "Helvetica Neue", Arial, sans-serif',
+    bodyFontSize: '9.4pt',
+    lineHeight: '1.36',
+    nameSize: '20.5pt',
     headerAlign: 'left',
-    accentColor: '#1e3a8a',
-    headingBorder: '1.5px solid #1e3a8a',
+    accentColor: '#1d4ed8',
+    headingBorder: '1.25pt solid #1e3a8a',
+    headingSmallCaps: false,
+    pageMargin: '0.4in 0.48in',
     sectionGap: '10.5px',
     entryGap: '7.5px',
     bulletGap: '2.2px',
+    headerRule: '1.5pt solid #0f172a',
+    leftAccentBar: '3px solid #1d4ed8',
   },
   'compact-ats': {
-    fontFamily: '"Calibri", "Helvetica Neue", Arial, sans-serif',
-    bodyFontSize: '9.1pt',
-    lineHeight: '1.27',
+    // High-Density Strict 1-Page Technical Resume
+    fontFamily: '"Calibri", "Inter", "Helvetica Neue", Arial, sans-serif',
+    bodyFontSize: '9pt',
+    lineHeight: '1.25',
     nameSize: '17.5pt',
     headerAlign: 'center',
     accentColor: '#111827',
-    headingBorder: '1px solid #334155',
-    sectionGap: '7.5px',
-    entryGap: '5.5px',
-    bulletGap: '1.6px',
+    headingBorder: '0.75pt solid #334155',
+    headingSmallCaps: true,
+    pageMargin: '0.32in 0.4in',
+    sectionGap: '7px',
+    entryGap: '5px',
+    bulletGap: '1.4px',
+    headerRule: '0.75pt solid #cbd5e1',
   },
 };
 
@@ -68,7 +85,7 @@ const TEMPLATE_STYLES: Record<ResumeTemplateId, TemplateTheme> = {
 export function highlightBulletImpactHtml(rawText: string): string {
   const escaped = escapeHtml(rawText);
   return escaped.replace(
-    /(\bunder\s+\d+(?:\.\d+)?\s*(?:ms|s|sec|seconds)\b|\b\d+(?:\.\d+)?%|\b\d+(?:[.,]\d+)?\+?\s*(?:production\s+routes?|routes?|sources?|tools?|stages?|tiers?|users?|requests?(?:\/min|\/sec)?|queries(?:\/min|\/sec)?|microservices?|endpoints?|models?|ms|x)\b|\b\d+[-–](?:stage|tier|tool|dimension|class|step)\b|\bN-1\s+transfers?\b|\$\d+(?:\.\d+)?[kKmMbB]?\+?)/gi,
+    /(\b(?:under|sub[-–])\s*\d+(?:\.\d+)?\s*(?:ms|s|sec|seconds)\b|\b\d+(?:\.\d+)?%|\b\d+(?:[.,]\d+)?[kKmMbB]?\+?\s*(?:production\s+routes?|routes?|sources?|tools?|stages?|tiers?|users?|engineers?|developers?|customers?|requests?(?:\/min|\/sec)?|events?(?:\/min|\/sec)?|queries(?:\/min|\/sec)?|workflows?|docs|documents|microservices?|endpoints?|models?|ms|x)\b|\b\d+[-–](?:stage|tier|tool|dimension|class|step|route)\b|\bN-1\s+transfers?\b|\$\d+(?:\.\d+)?[kKmMbB]?\+?)/gi,
     '<strong class="metric">$1</strong>'
   );
 }
@@ -152,7 +169,6 @@ export function groupSkillsForResume(skills: string[]): GroupedSkillRow[] {
     }
   }
 
-  // Merge small Additional bucket into Databases/Tools so we don't have a 1-item orphan row
   if (buckets['Additional'].length > 0 && buckets['Additional'].length <= 2) {
     buckets['Databases, Cloud & Tools'].push(...buckets['Additional']);
     buckets['Additional'] = [];
@@ -165,15 +181,15 @@ export function groupSkillsForResume(skills: string[]): GroupedSkillRow[] {
 
 function renderContactHtml(content: TailoredResumeContent): string {
   const parts: string[] = [];
-  if (content.email.trim()) {
-    const email = content.email.trim();
-    parts.push(`<a href="mailto:${escapeHtml(email)}">${escapeHtml(email)}</a>`);
+  if (content.location.trim()) {
+    parts.push(`<span>${escapeHtml(content.location.trim())}</span>`);
   }
   if (content.phone.trim()) {
     parts.push(`<span>${escapeHtml(content.phone.trim())}</span>`);
   }
-  if (content.location.trim()) {
-    parts.push(`<span>${escapeHtml(content.location.trim())}</span>`);
+  if (content.email.trim()) {
+    const email = content.email.trim();
+    parts.push(`<a href="mailto:${escapeHtml(email)}">${escapeHtml(email)}</a>`);
   }
   for (const rawUrl of content.links) {
     const url = rawUrl.trim();
@@ -181,13 +197,13 @@ function renderContactHtml(content: TailoredResumeContent): string {
     const href = /^https?:\/\//i.test(url) ? url : `https://${url}`;
     parts.push(`<a href="${escapeHtml(href)}">${escapeHtml(formatLinkDisplay(url))}</a>`);
   }
-  return parts.join('<span class="sep">·</span>');
+  return parts.join('<span class="sep">|</span>');
 }
 
 /**
  * Renders strictly single-column ATS-safe HTML (no tables, images, SVGs,
- * text boxes, or multi-column CSS grids). Uses clean FAANG / LaTeX-grade
- * typography and standard ATS section headings:
+ * text boxes, or multi-column CSS grids). Uses Overleaf Jake's Resume LaTeX
+ * and FAANG-standard executive typography with standard ATS headings:
  * Summary, Technical Skills, Experience, Projects, Education, Certifications.
  */
 export function renderResumeHtml(
@@ -222,12 +238,19 @@ export function renderResumeHtml(
   ${content.experience
     .map((exp) => {
       const dates = formatDateRange(exp.startDate, exp.endDate, exp.current);
-      const subtitle = [exp.company, exp.location].filter(Boolean).join(' · ');
       return `<article class="entry">
     <div class="entry-head">
-      <div class="entry-left"><strong>${escapeHtml(exp.title)}</strong>${subtitle ? ` <span class="entry-sub">| ${escapeHtml(subtitle)}</span>` : ''}</div>
+      <div class="entry-left"><strong>${escapeHtml(exp.title)}</strong></div>
       ${dates ? `<div class="entry-right">${escapeHtml(dates)}</div>` : ''}
     </div>
+    ${
+      exp.company || exp.location
+        ? `<div class="entry-subhead">
+      <div class="entry-company">${escapeHtml(exp.company)}</div>
+      ${exp.location ? `<div class="entry-loc">${escapeHtml(exp.location)}</div>` : ''}
+    </div>`
+        : ''
+    }
     ${
       exp.bullets.length > 0
         ? `<ul>${exp.bullets.map((b) => `<li>${highlightBulletImpactHtml(b)}</li>`).join('')}</ul>`
@@ -246,11 +269,16 @@ export function renderResumeHtml(
   ${content.projects
     .map((proj) => {
       const dates = formatDateRange(proj.startDate, proj.endDate, false);
+      const roleTrim = (proj.role || '').trim();
       const rolePart =
-        proj.role && !/^developer$/i.test(proj.role.trim()) ? ` · ${escapeHtml(proj.role)}` : '';
-      const stackPart =
-        proj.techStackTags.length > 0
-          ? `<span class="entry-stack"> | ${escapeHtml(proj.techStackTags.join(', '))}</span>`
+        roleTrim && !/^(?:developer|creator|author|owner|contributor|engineer)$/i.test(roleTrim)
+          ? ` — ${escapeHtml(roleTrim)}`
+          : '';
+      const stackText = proj.techStackTags.join(', ');
+      const stackOnSubline = stackText.length > 0 && proj.title.length + stackText.length > 56;
+      const inlineStackPart =
+        stackText && !stackOnSubline
+          ? `<span class="entry-stack"> | <em>${escapeHtml(stackText)}</em></span>`
           : '';
       const rawLink = (proj.githubUrl || proj.demoUrl || '').trim();
       const linkHtml = rawLink
@@ -262,9 +290,14 @@ export function renderResumeHtml(
 
       return `<article class="entry">
     <div class="entry-head">
-      <div class="entry-left"><strong>${escapeHtml(proj.title)}</strong>${rolePart}${stackPart}</div>
+      <div class="entry-left"><strong>${escapeHtml(proj.title)}</strong>${rolePart}${inlineStackPart}</div>
       ${rightMeta ? `<div class="entry-right">${rightMeta}</div>` : ''}
     </div>
+    ${
+      stackOnSubline
+        ? `<div class="entry-subhead"><div class="entry-company">${escapeHtml(stackText)}</div></div>`
+        : ''
+    }
     ${
       proj.bullets.length > 0
         ? `<ul>${proj.bullets.map((b) => `<li>${highlightBulletImpactHtml(b)}</li>`).join('')}</ul>`
@@ -284,7 +317,7 @@ export function renderResumeHtml(
     .map((edu) => {
       const degreeLine = [edu.degree, edu.field].filter(Boolean).join(' in ');
       const dates = formatDateRange(edu.startDate, edu.endDate, false);
-      const gpa = edu.gpa?.trim() ? ` · GPA: ${edu.gpa.trim()}` : '';
+      const gpa = edu.gpa?.trim() ? `GPA: ${edu.gpa.trim()}` : '';
       const coursework = edu.coursework?.trim() ?? '';
       return `<article class="entry edu-entry">
     <div class="entry-head">
@@ -293,7 +326,10 @@ export function renderResumeHtml(
     </div>
     ${
       edu.school && (degreeLine || gpa)
-        ? `<p class="edu-degree">${escapeHtml(`${degreeLine}${gpa}`)}</p>`
+        ? `<div class="entry-subhead">
+      <div class="entry-company">${escapeHtml(degreeLine)}</div>
+      ${gpa ? `<div class="entry-loc">${escapeHtml(gpa)}</div>` : ''}
+    </div>`
         : ''
     }
     ${
@@ -329,7 +365,7 @@ export function renderResumeHtml(
 <style>
   @page {
     size: letter;
-    margin: 0.42in 0.48in;
+    margin: ${theme.pageMargin};
   }
   * {
     box-sizing: border-box;
@@ -338,64 +374,83 @@ export function renderResumeHtml(
     margin: 0;
     padding: 0;
     background: #ffffff;
-    color: #1f2937;
+    color: #111827;
     font-family: ${theme.fontFamily};
     font-size: ${theme.bodyFontSize};
     line-height: ${theme.lineHeight};
     -webkit-font-smoothing: antialiased;
+    text-rendering: optimizeLegibility;
   }
   .page {
     width: 100%;
-    max-width: 740px;
+    max-width: 760px;
     margin: 0 auto;
-    padding: 4px 2px;
+    padding: 20px 26px;
+  }
+  @media print {
+    .page {
+      max-width: none;
+      padding: 0;
+    }
   }
   header {
     text-align: ${theme.headerAlign};
     margin-bottom: ${theme.sectionGap};
-    padding-bottom: 7px;
-    border-bottom: 1px solid #cbd5e1;
+    padding-bottom: ${theme.headerRule === 'none' ? '2px' : '7px'};
+    border-bottom: ${theme.headerRule};
+    ${theme.leftAccentBar ? `border-left: ${theme.leftAccentBar}; padding-left: 11px;` : ''}
   }
   h1 {
     margin: 0 0 2px 0;
     font-size: ${theme.nameSize};
     font-weight: 700;
-    letter-spacing: 0.015em;
-    color: #0f172a;
-    line-height: 1.15;
+    letter-spacing: ${theme.headingSmallCaps ? '0.03em' : '-0.015em'};
+    color: #09090b;
+    line-height: 1.12;
   }
   .headline {
-    margin: 0 0 5px 0;
-    font-size: 10pt;
-    color: #334155;
+    margin: 0 0 4px 0;
+    font-size: 9.8pt;
+    color: #374151;
     font-weight: 600;
     letter-spacing: 0.01em;
   }
   .contact {
     margin: 0;
-    font-size: 8.8pt;
+    font-size: 8.5pt;
     color: #374151;
-    line-height: 1.4;
+    line-height: 1.45;
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: ${theme.headerAlign === 'center' ? 'center' : 'flex-start'};
+    align-items: center;
+  }
+  .contact span,
+  .contact a {
+    white-space: nowrap;
   }
   .contact a {
-    color: #1f2937;
-    text-decoration: none;
+    color: #111827;
+    text-decoration: underline;
+    text-decoration-color: #cbd5e1;
+    text-underline-offset: 2px;
   }
   .contact .sep {
-    margin: 0 6px;
-    color: #94a3b8;
+    margin: 0 5px;
+    color: #9ca3af;
   }
   section {
     margin-top: ${theme.sectionGap};
   }
   h2 {
     margin: 0 0 5px 0;
-    padding-bottom: 2px;
+    padding-bottom: 1.5px;
     border-bottom: ${theme.headingBorder};
-    font-size: 10pt;
+    font-size: ${theme.headingSmallCaps ? '10.4pt' : '9.6pt'};
     font-weight: 700;
     text-transform: uppercase;
-    letter-spacing: 0.07em;
+    ${theme.headingSmallCaps ? 'font-variant: small-caps;' : ''}
+    letter-spacing: 0.075em;
     color: ${theme.accentColor};
   }
   p {
@@ -405,20 +460,23 @@ export function renderResumeHtml(
     margin: 0;
     color: #1f2937;
     text-align: left;
+    line-height: ${theme.lineHeight};
   }
   .skills-list {
     display: block;
   }
   .skill-row {
-    margin: 0 0 2.5px 0;
-    font-size: 9.4pt;
+    margin: 0 0 2px 0;
+    font-size: 9.3pt;
     line-height: 1.32;
+    color: #1f2937;
   }
   .skill-row:last-child {
     margin-bottom: 0;
   }
   .skill-row strong {
-    color: #0f172a;
+    color: #09090b;
+    font-weight: 700;
   }
   .entry {
     margin-bottom: ${theme.entryGap};
@@ -431,62 +489,77 @@ export function renderResumeHtml(
     display: flex;
     justify-content: space-between;
     align-items: baseline;
-    gap: 10px;
+    gap: 12px;
+    margin-bottom: 1px;
+  }
+  .entry-subhead {
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+    gap: 12px;
     margin-bottom: 2px;
   }
   .entry-left {
-    color: #0f172a;
+    color: #09090b;
     font-size: ${theme.bodyFontSize};
-    line-height: 1.3;
+    line-height: 1.28;
   }
-  .entry-sub {
-    color: #475569;
-    font-weight: 500;
+  .entry-company {
+    font-style: italic;
+    color: #374151;
+    font-size: 9.3pt;
+    line-height: 1.25;
+  }
+  .entry-loc {
+    flex-shrink: 0;
+    font-style: italic;
+    font-size: 8.8pt;
+    color: #4b5563;
+    white-space: nowrap;
   }
   .entry-stack {
-    color: #475569;
-    font-style: italic;
+    color: #4b5563;
     font-size: 9pt;
     font-weight: 400;
   }
   .entry-right {
     flex-shrink: 0;
     font-size: 8.8pt;
-    color: #475569;
-    font-weight: 500;
+    color: #1f2937;
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
     white-space: nowrap;
   }
   .entry-link {
-    color: #1e3a8a;
-    text-decoration: none;
+    color: ${theme.accentColor};
+    text-decoration: underline;
+    text-decoration-color: #94a3b8;
+    text-underline-offset: 2px;
     font-weight: 600;
   }
   ul {
     margin: 2px 0 0 0;
     padding-left: 15px;
+    list-style-type: disc;
   }
   li {
     margin-bottom: ${theme.bulletGap};
     color: #1f2937;
     line-height: ${theme.lineHeight};
+    padding-left: 1px;
   }
   li:last-child {
     margin-bottom: 0;
   }
   strong.metric {
     font-weight: 700;
-    color: #0f172a;
-  }
-  .edu-degree {
-    margin: 1px 0 0 0;
-    font-style: italic;
-    color: #334155;
-    font-size: 9.4pt;
+    color: #09090b;
   }
   .edu-coursework {
     margin: 2px 0 0 0;
-    font-size: 9pt;
+    font-size: 8.9pt;
     color: #374151;
+    line-height: 1.3;
   }
 </style>
 </head>

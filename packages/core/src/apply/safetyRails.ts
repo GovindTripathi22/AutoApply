@@ -78,18 +78,41 @@ export function computeRandomDelayMs(
 }
 
 const CHALLENGE_PATTERNS: Array<{ label: string; regex: RegExp }> = [
-  { label: 'CAPTCHA verification', regex: /\b(recaptcha|hcaptcha|turnstile|captcha|i am not a robot)\b/i },
-  { label: 'Cloudflare security check', regex: /\b(checking your browser|cloudflare.*challenge|attention required)\b/i },
-  { label: 'OTP / 2FA verification', regex: /\b(enter\s+(?:the\s+)?otp|one[- ]time\s+password|two[- ]factor|2fa|verification code sent)\b/i },
-  { label: 'Login challenge', regex: /\b(unusual activity|security verification|verify your identity|sign in to continue|please log in to apply)\b/i },
+  {
+    label: 'CAPTCHA verification',
+    regex:
+      /\b(please\s+solve\s+(?:the\s+)?(?:re)?captcha|complete\s+(?:the\s+)?(?:re)?captcha|verify\s+(?:that\s+)?you\s+are\s+(?:a\s+)?human|i\s+am\s+not\s+a\s+robot|are\s+you\s+a\s+robot|captcha\s+challenge|hcaptcha\s+challenge|cloudflare\s+turnstile|solve\s+the\s+puzzle)\b/i,
+  },
+  {
+    label: 'Cloudflare security check',
+    regex: /\b(checking your browser|cloudflare.*challenge|attention required.*cloudflare|just a moment\.\.\.)\b/i,
+  },
+  {
+    label: 'OTP / 2FA verification',
+    regex: /\b(enter\s+(?:the\s+)?(?:\d+-digit\s+)?otp|one[- ]time\s+password|two[- ]factor|2fa|verification code sent)\b/i,
+  },
+  {
+    label: 'Login challenge',
+    regex: /\b(unusual activity|security verification|verify your identity|sign in to continue|please log in to apply|log in to apply)\b/i,
+  },
 ];
+
+const PASSIVE_RECAPTCHA_FOOTER_RE =
+  /(?:this\s+site\s+is\s+)?protected\s+by\s+(?:re)?captcha(?:\s+enterprise)?(?:\s+and\s+the\s+google\s+privacy\s+policy\s+and\s+terms\s+of\s+service\s+apply)?\.?/gi;
 
 export function detectChallengeOrCaptcha(textOrHtml: string): string | null {
   if (!textOrHtml) return null;
+  const cleaned = textOrHtml
+    .replace(PASSIVE_RECAPTCHA_FOOTER_RE, ' ')
+    .replace(/\brecaptcha\s*[-–|]\s*privacy\s*[-–|]\s*terms\b/gi, ' ');
   for (const pat of CHALLENGE_PATTERNS) {
-    if (pat.regex.test(textOrHtml)) {
+    if (pat.regex.test(cleaned)) {
       return pat.label;
     }
+  }
+  // Catch standalone explicit "captcha" prompts only when not a passive badge/footer
+  if (/\b(?:captcha|hcaptcha|turnstile)\b/i.test(cleaned) && !/\bprivacy\s+policy\b/i.test(cleaned)) {
+    return 'CAPTCHA verification';
   }
   return null;
 }

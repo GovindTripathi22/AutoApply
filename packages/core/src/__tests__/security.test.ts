@@ -44,8 +44,6 @@ function createTempWorkspace() {
 describe('Security Hardening & Deployment Controls', () => {
   it('locks registration after the owner account is created and revokes other sessions on password change', () => {
     const ws = createTempWorkspace();
-    const prevEnv = process.env.ALLOW_MULTI_USER_REGISTRATION;
-    delete process.env.ALLOW_MULTI_USER_REGISTRATION;
 
     try {
       const owner = ws.runtime.auth.register({
@@ -93,9 +91,6 @@ describe('Security Hardening & Deployment Controls', () => {
       expect(ws.runtime.auth.verifySession(owner.token)?.id).toBe(owner.user.id);
       expect(ws.runtime.auth.verifySession(secondSession.token)).toBeNull();
     } finally {
-      if (prevEnv !== undefined) {
-        process.env.ALLOW_MULTI_USER_REGISTRATION = prevEnv;
-      }
       ws.cleanup();
     }
   });
@@ -335,7 +330,7 @@ describe('Security Hardening & Deployment Controls', () => {
     }
   });
 
-  it('sanitizes 5xx internal error messages without leaking filesystem paths or SQLite internals', () => {
+  it('sanitizes 5xx internal error messages without leaking filesystem paths or corrupting URLs', () => {
     const leaked = new Error(
       'SQLITE_CONSTRAINT: UNIQUE constraint failed at /app/applet/packages/core/src/db/client.ts:42'
     );
@@ -347,5 +342,10 @@ describe('Security Hardening & Deployment Controls', () => {
     const safe400 = sanitizeApiErrorMessage(pathErr, 400);
     expect(safe400).not.toContain('/home/ubuntu/secret/config.json');
     expect(safe400).toContain('[internal-path]');
+
+    // Legitimate https:// URLs must remain intact
+    const urlErr = new Error('Could not reach https://boards-api.greenhouse.io/v1/boards/stripe/jobs');
+    const safeUrl = sanitizeApiErrorMessage(urlErr, 400);
+    expect(safeUrl).toContain('https://boards-api.greenhouse.io/v1/boards/stripe/jobs');
   });
 });

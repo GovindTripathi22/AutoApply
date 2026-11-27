@@ -1659,6 +1659,7 @@ export const AuthStatusSchema = z.object({
   hasUsers: z.boolean(),
   suggestedEmail: z.string().optional(),
   suggestedName: z.string().optional(),
+  setupCodeRequired: z.boolean().optional(),
 });
 
 export const AuthSessionResultSchema = z.object({

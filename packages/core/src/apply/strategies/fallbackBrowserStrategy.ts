@@ -8,11 +8,26 @@ import type {
 import {
   captureApplyScreenshot,
   checkPageForChallenge,
-  extractVisibleFormFields,
+  clickButtonMatching,
   fillDiscoveredFields,
+  hasButtonMatching,
+  resolveFormFrame,
+  waitForSpaFormReady,
   withPersistentApplyPage,
 } from '../playwrightRunner';
+import { EmailApplyStrategy } from './emailApplyStrategy';
 import type { ApplyStrategy, ApplyStrategyContext } from '../types';
+
+const NEXT_PATTERNS = [/\bnext\b/i, /\bcontinue\b/i, /\bproceed\b/i];
+const SUBMIT_PATTERNS = [
+  /\bsubmit\s+application\b/i,
+  /\bsend\s+application\b/i,
+  /\bcomplete\s+application\b/i,
+  /\bsubmit\b/i,
+  /\bapply\s+now\b/i,
+];
+const RECRUITING_EMAIL_RE =
+  /\b(?:careers|jobs|hiring|talent|recruiting|recruit|people|hr)@[a-z0-9.-]+\.[a-z]{2,}\b/i;
 
 export class FallbackBrowserStrategy implements ApplyStrategy {
   readonly id = 'fallback_assisted';
@@ -48,8 +63,14 @@ export class FallbackBrowserStrategy implements ApplyStrategy {
       };
     }
 
-    return withPersistentApplyPage(settings.playwrightProfileDir, async (page) => {
+    let discoveredRecruitingEmail: string | null = null;
+
+    const browserResult: ApplyStrategyResult = await withPersistentApplyPage(
+      settings.playwrightProfileDir,
+      async (initialPage, context): Promise<ApplyStrategyResult> => {
+      let page = initialPage;
       await page.goto(targetUrl, { waitUntil: 'domcontentloaded' });
+      await waitForSpaFormReady(page);
       await captureApplyScreenshot({
         page,
         screenshotsDir: ctx.screenshotsDir,
@@ -62,7 +83,7 @@ export class FallbackBrowserStrategy implements ApplyStrategy {
       const challenge = await checkPageForChallenge(page);
       if (challenge) {
         return {
-          status: 'needs_human',
+          status: 'needs_human' as const,
           strategyId: this.id,
           message: `Automation stopped immediately: ${challenge} detected.`,
           screenshots,
@@ -73,69 +94,124 @@ export class FallbackBrowserStrategy implements ApplyStrategy {
         };
       }
 
-      let fields = await extractVisibleFormFields(page);
+      let resolved = await resolveFormFrame(page);
 
-      // If landed on an aggregator/listing page with no form inputs, follow the external Apply button
-      if (fields.length === 0) {
+      // Follow up to 2 hops from aggregator/listing pages (handles both <a href> and new-tab buttons)
+      for (let hop = 0; hop < 2 && resolved.fields.length === 0; hop++) {
         try {
           const applyLink = await page.evaluate(() => {
             const anchors = Array.from(document.querySelectorAll('a[href]')) as HTMLAnchorElement[];
-            const candidate = anchors.find((a) => {
-              const href = a.href || '';
-              if (!href.startsWith('http') || href.includes('#')) return false;
-              const text = (a.textContent || a.getAttribute('aria-label') || '').trim();
-              return /\b(apply|submit application|apply now|apply for this)\b/i.test(text);
-            });
-            return candidate?.href || null;
+            const scored = anchors
+              .map((a) => {
+                const href = a.href || '';
+                if (!href.startsWith('http') || href.includes('#')) return null;
+                const text = (a.textContent || a.getAttribute('aria-label') || '').trim();
+                const isApplyText = /\b(apply\s+for\s+this|apply\s+now|submit\s+application|apply\s+on|apply\s+here|apply)\b/i.test(text);
+                const isKnownAts = /greenhouse\.io|lever\.co|ashbyhq\.com|workable\.com|smartrecruiters|breezy\.hr|recruitee|rippling|bamboohr/i.test(href);
+                if (!isApplyText && !isKnownAts) return null;
+                return { href, score: (isKnownAts ? 3 : 0) + (isApplyText ? 2 : 0) };
+              })
+              .filter((x): x is { href: string; score: number } => Boolean(x))
+              .sort((a, b) => b.score - a.score);
+            return scored[0]?.href || null;
           });
 
           if (applyLink && applyLink !== page.url()) {
             await page.goto(applyLink, { waitUntil: 'domcontentloaded' });
-            const followedChallenge = await checkPageForChallenge(page);
-            if (followedChallenge) {
-              return {
-                status: 'needs_human',
-                strategyId: this.id,
-                message: `Automation stopped on external site: ${followedChallenge} detected.`,
-                screenshots,
-                answeredQuestions,
-                filledFields,
-                challengeDetected: followedChallenge,
-                humanPrompt: `Detected ${followedChallenge} on ${page.url()}. Open the link below to finish applying with your tailored resume.`,
-              };
+            await waitForSpaFormReady(page);
+          } else {
+            const popupPromise = context.waitForEvent('page', { timeout: 2500 }).catch(() => null);
+            const clicked = await clickButtonMatching(page, [
+              /\bapply\s+for\s+this\s+job\b/i,
+              /\bapply\s+now\b/i,
+              /\bapply\s+for\s+position\b/i,
+              /^apply$/i,
+            ]);
+            if (!clicked) break;
+            const popup = await popupPromise;
+            if (popup) {
+              page = popup;
+              page.setDefaultTimeout(12_000);
+              await page.waitForLoadState('domcontentloaded').catch(() => {});
             }
-            fields = await extractVisibleFormFields(page);
+            await waitForSpaFormReady(page);
           }
+
+          const followedChallenge = await checkPageForChallenge(page);
+          if (followedChallenge) {
+            return {
+              status: 'needs_human' as const,
+              strategyId: this.id,
+              message: `Automation stopped on external site: ${followedChallenge} detected.`,
+              screenshots,
+              answeredQuestions,
+              filledFields,
+              challengeDetected: followedChallenge,
+              humanPrompt: `Detected ${followedChallenge} on ${page.url()}. Open the link below to finish applying with your tailored resume.`,
+            };
+          }
+          resolved = await resolveFormFrame(page);
         } catch {
-          // Non-fatal: continue with current page
+          break;
         }
       }
 
+      let formTarget = resolved.target;
+      let fields = resolved.fields;
+
       if (fields.length > 0) {
-        await fillDiscoveredFields({
-          page,
-          ctx,
-          fields,
-          filledFields,
-          answeredQuestions,
-          allowOptionalUnknown: true,
-        });
+        for (let stepIdx = 1; stepIdx <= 3; stepIdx++) {
+          await fillDiscoveredFields({
+            page: formTarget,
+            ctx,
+            fields,
+            filledFields,
+            answeredQuestions,
+            allowOptionalUnknown: true,
+          });
+
+          const submitNow = await hasButtonMatching(formTarget, SUBMIT_PATTERNS);
+          const nextNow = await hasButtonMatching(formTarget, NEXT_PATTERNS);
+          if (ctx.mode === 'auto' && nextNow && !submitNow && stepIdx < 3) {
+            await clickButtonMatching(formTarget, NEXT_PATTERNS);
+            await waitForSpaFormReady(page);
+            const nextResolved = await resolveFormFrame(page);
+            formTarget = nextResolved.target;
+            fields = nextResolved.fields;
+            if (fields.length === 0) break;
+            continue;
+          }
+          break;
+        }
 
         await captureApplyScreenshot({
           page,
           screenshotsDir: ctx.screenshotsDir,
           queueItemId: ctx.queueItemId,
-          step: 2,
+          step: screenshots.length + 1,
           label: 'fallback-prefilled',
           screenshots,
         });
+      } else {
+        // No form fields found — scan page text & mailto links for a recruiting email address
+        discoveredRecruitingEmail = await page
+          .evaluate(() => {
+            const mailto = Array.from(document.querySelectorAll('a[href^="mailto:"]'))
+              .map((a) => (a.getAttribute('href') || '').replace(/^mailto:/i, '').split('?')[0].trim())
+              .find((addr) => addr.includes('@'));
+            if (mailto) return mailto;
+            const body = document.body?.innerText || '';
+            const match = body.match(/\b(?:careers|jobs|hiring|talent|recruiting|recruit|people|hr)@[a-z0-9.-]+\.[a-z]{2,}\b/i);
+            return match ? match[0] : null;
+          })
+          .catch(() => null);
       }
 
       const resolvedUrl = page.url().startsWith('http') ? page.url() : targetUrl;
 
       if (ctx.dryRun) {
         return {
-          status: 'success',
+          status: 'success' as const,
           strategyId: this.id,
           message: `Dry-run assisted preparation finished (${Object.keys(filledFields).length} field(s) pre-filled; final submit left for human).`,
           screenshots,
@@ -146,7 +222,7 @@ export class FallbackBrowserStrategy implements ApplyStrategy {
 
       if (ctx.approvedFinalSubmit) {
         return {
-          status: 'success',
+          status: 'success' as const,
           strategyId: this.id,
           message: `User confirmed manual completion after pre-filling ${Object.keys(filledFields).length} field(s).`,
           screenshots,
@@ -157,24 +233,26 @@ export class FallbackBrowserStrategy implements ApplyStrategy {
 
       // In autonomous mode, attempt to submit if we filled real form fields cleanly
       if (ctx.mode === 'auto' && Object.keys(filledFields).length > 0) {
-        const submitSelector =
-          'button[type="submit"], input[type="submit"], button:has-text("Submit Application"), button:has-text("Submit"), button:has-text("Apply Now")';
-        const submitBtn = page.locator(submitSelector).first();
-        if (await submitBtn.isVisible().catch(() => false)) {
-          await submitBtn.click().catch(() => {});
-          await page.waitForTimeout(1000);
+        const submitTarget = (await hasButtonMatching(formTarget, SUBMIT_PATTERNS))
+          ? formTarget
+          : (await hasButtonMatching(page.mainFrame(), SUBMIT_PATTERNS))
+            ? page.mainFrame()
+            : null;
+        if (submitTarget) {
+          await clickButtonMatching(submitTarget, SUBMIT_PATTERNS).catch(() => {});
+          await page.waitForTimeout(1200);
           await captureApplyScreenshot({
             page,
             screenshotsDir: ctx.screenshotsDir,
             queueItemId: ctx.queueItemId,
-            step: 3,
+            step: screenshots.length + 1,
             label: 'fallback-submitted',
             screenshots,
           });
           const postChallenge = await checkPageForChallenge(page);
           if (!postChallenge) {
             return {
-              status: 'success',
+              status: 'success' as const,
               strategyId: this.id,
               message: `Auto-filled ${Object.keys(filledFields).length} field(s) and submitted application on ${resolvedUrl}.`,
               screenshots,
@@ -187,7 +265,7 @@ export class FallbackBrowserStrategy implements ApplyStrategy {
 
       const prefilledCount = Object.keys(filledFields).length;
       return {
-        status: 'needs_human',
+        status: 'needs_human' as const,
         strategyId: this.id,
         message:
           prefilledCount > 0
@@ -204,10 +282,40 @@ export class FallbackBrowserStrategy implements ApplyStrategy {
         pendingQuestion: {
           id: '__confirm_submit__',
           question: `Confirm submission for ${ctx.job.title} at ${ctx.job.company}?`,
-          fieldType: 'confirm_submit',
+          fieldType: 'confirm_submit' as const,
           reason: 'Open the external application link with your tailored resume and confirm once submitted.',
         },
       };
     });
+
+    // If no browser form was found, check if a recruiting email exists (page or JD) and mail is configured
+    if (browserResult.status === 'needs_human' && Object.keys(filledFields).length === 0) {
+      const jdEmailMatch = (ctx.job.description || '').match(RECRUITING_EMAIL_RE);
+      const fallbackEmail = discoveredRecruitingEmail || jdEmailMatch?.[0] || null;
+      const mailConfigured = Boolean(
+        (settings.smtpHost && settings.smtpUser && ctx.deps.settingsStore.getSecret('smtp_password')) ||
+          ctx.deps.settingsStore.getSecret('gmail_access_token')
+      );
+
+      if (fallbackEmail && mailConfigured) {
+        const emailStrategy = new EmailApplyStrategy();
+        const emailCtx: ApplyStrategyContext = {
+          ...ctx,
+          job: {
+            ...ctx.job,
+            applyUrl: `mailto:${fallbackEmail}`,
+          },
+        };
+        const emailResult = await emailStrategy.apply(emailCtx);
+        if (emailResult.status === 'success') {
+          return {
+            ...emailResult,
+            screenshots: [...screenshots, ...emailResult.screenshots],
+          };
+        }
+      }
+    }
+
+    return browserResult;
   }
 }

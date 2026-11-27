@@ -1,28 +1,47 @@
 import 'dotenv/config';
+import fs from 'fs';
 import path from 'path';
+import { fileURLToPath } from 'url';
 import express from 'express';
 import { createServer as createViteServer } from 'vite';
-import { IPC_CONTRACT, type IpcChannel } from '@autoapply/shared';
+import { IPC_CONTRACT, type AuthSessionResult, type IpcChannel } from '@autoapply/shared';
 import {
   AUTH_RATE_LIMIT,
   AUTH_RATE_LIMITED_CHANNELS,
-  AuthError,
   EXPENSIVE_ACTION_RATE_LIMIT,
   EXPENSIVE_IPC_CHANNELS,
   GLOBAL_API_RATE_LIMIT,
-  IpcValidationError,
+  POLLING_API_RATE_LIMIT,
+  POLLING_IPC_CHANNELS,
+  SESSION_COOKIE_NAME,
   SlidingWindowRateLimiter,
   applySecurityHeaders,
+  buildClearSessionCookieHeader,
+  buildSessionCookieHeader,
   createCoreRuntime,
+  detectChromiumAvailability,
   dispatchIpc,
   extractClientIp,
   isAllowedOrigin,
+  isHttpsRequest,
+  parseCookies,
+  resolveHttpStatusForError,
   sanitizeApiErrorMessage,
+  type CoreRuntime,
   type RateLimitRule,
 } from '@autoapply/core';
 
+export const PROJECT_ROOT = import.meta.dirname;
+
 const PUBLIC_IPC_CHANNELS = new Set<string>([
   'auth:getStatus',
+  'auth:register',
+  'auth:login',
+  'auth:resetPassword',
+  'auth:me',
+]);
+
+const SESSION_ISSUING_CHANNELS = new Set<string>([
   'auth:register',
   'auth:login',
   'auth:resetPassword',
@@ -35,10 +54,91 @@ const TOKEN_BOUND_CHANNELS = new Set<string>([
   'auth:changePassword',
 ]);
 
+export interface ResolvedServerConfig {
+  mode: 'dev' | 'production';
+  host: string;
+  port: number;
+  trustProxy: number;
+  dataDir: string;
+  distDir: string;
+}
+
+export function isHostedEnvironment(env: NodeJS.ProcessEnv = process.env): boolean {
+  return Boolean(
+    env.K_SERVICE ||
+      env.CLOUD_RUN_JOB ||
+      env.DISABLE_HMR === 'true' ||
+      env.AUTOAPPLY_HOSTED === 'true'
+  );
+}
+
+export function isLoopbackHost(host: string): boolean {
+  const clean = host.trim().toLowerCase();
+  return clean === '127.0.0.1' || clean === 'localhost' || clean === '::1';
+}
+
+export function resolveServerConfig(
+  argv: string[] = process.argv.slice(2),
+  env: NodeJS.ProcessEnv = process.env
+): ResolvedServerConfig {
+  let mode: 'dev' | 'production';
+  if (argv.includes('--dev')) {
+    mode = 'dev';
+  } else if (argv.includes('--production') || argv.includes('--prod')) {
+    mode = 'production';
+  } else {
+    mode = env.NODE_ENV === 'production' ? 'production' : 'dev';
+  }
+
+  const hosted = isHostedEnvironment(env);
+
+  const parsedPort = Number(env.PORT);
+  const port =
+    Number.isInteger(parsedPort) && parsedPort >= 1 && parsedPort <= 65535
+      ? parsedPort
+      : 3000;
+
+  const host = (env.HOST ?? '').trim() || (hosted ? '0.0.0.0' : '127.0.0.1');
+
+  let trustProxy = hosted ? 1 : 0;
+  if (env.TRUST_PROXY !== undefined && env.TRUST_PROXY.trim() !== '') {
+    const raw = env.TRUST_PROXY.trim().toLowerCase();
+    if (raw === 'false' || raw === '0') {
+      trustProxy = 0;
+    } else if (raw === 'true') {
+      trustProxy = 1;
+    } else {
+      const hops = Number(raw);
+      if (Number.isInteger(hops) && hops >= 0 && hops <= 10) {
+        trustProxy = hops;
+      }
+    }
+  }
+
+  const rawDataDir = (env.DATA_DIR ?? '').trim();
+  const dataDir = rawDataDir
+    ? path.isAbsolute(rawDataDir)
+      ? rawDataDir
+      : path.resolve(PROJECT_ROOT, rawDataDir)
+    : path.resolve(PROJECT_ROOT, 'data');
+
+  const distDir = path.resolve(PROJECT_ROOT, 'dist');
+
+  return { mode, host, port, trustProxy, dataDir, distDir };
+}
+
 function extractBearerToken(authHeader?: string): string | null {
   if (!authHeader || !authHeader.startsWith('Bearer ')) return null;
   const token = authHeader.slice(7).trim();
   return token.length > 0 ? token : null;
+}
+
+function extractSessionToken(req: express.Request): string | null {
+  const bearer = extractBearerToken(req.headers.authorization);
+  if (bearer) return bearer;
+  const cookies = parseCookies(req.headers.cookie);
+  const cookieToken = cookies[SESSION_COOKIE_NAME]?.trim();
+  return cookieToken && cookieToken.length > 0 ? cookieToken : null;
 }
 
 function enforceRateLimit(
@@ -61,57 +161,96 @@ function enforceRateLimit(
   return true;
 }
 
-async function startServer() {
-  const app = express();
-  const PORT = 3000;
+export interface CreatedServerApp {
+  app: express.Express;
+  runtime: CoreRuntime;
+  rateLimiter: SlidingWindowRateLimiter;
+  config: ResolvedServerConfig;
+}
 
+export function createServerApp(options?: {
+  config?: Partial<ResolvedServerConfig>;
+  runtime?: CoreRuntime;
+  startScheduler?: boolean;
+}): CreatedServerApp {
+  const baseConfig = resolveServerConfig();
+  const config: ResolvedServerConfig = {
+    ...baseConfig,
+    ...(options?.config ?? {}),
+  };
+
+  const app = express();
   app.disable('x-powered-by');
-  app.set('trust proxy', 1);
+  if (config.trustProxy > 0) {
+    app.set('trust proxy', config.trustProxy);
+  } else {
+    app.set('trust proxy', false);
+  }
   app.use(applySecurityHeaders);
-  app.use(express.json({ limit: '10mb' }));
+  // 16mb accommodates up to 10 MB PDF/DOCX uploads encoded as base64 JSON payloads
+  app.use(express.json({ limit: '16mb' }));
 
   const rateLimiter = new SlidingWindowRateLimiter();
 
-  const dataDir = path.resolve(process.cwd(), 'data');
-  const dbPath = path.join(dataDir, 'autoapply.db');
-  const logPath = path.join(dataDir, 'logs', 'autoapply.log');
-  const vaultKeyPath = path.join(dataDir, '.vault.key');
+  const dbPath = path.join(config.dataDir, 'autoapply.db');
+  const logPath = path.join(config.dataDir, 'logs', 'autoapply.log');
+  const vaultKeyPath = path.join(config.dataDir, '.vault.key');
 
-  const runtime = createCoreRuntime({
-    dbPath,
-    logPath,
-    vaultKeyPath,
-    startScheduler: true,
-    getPlatformInfo: () => ({
-      runtime: 'web',
-      platform: process.platform,
-      traySupported: false,
-      safeStorageAvailable: false,
-    }),
-  });
+  const runtime =
+    options?.runtime ??
+    createCoreRuntime({
+      dbPath,
+      logPath,
+      vaultKeyPath,
+      startScheduler: options?.startScheduler ?? true,
+      getPlatformInfo: () => ({
+        runtime: 'web',
+        platform: process.platform,
+        traySupported: false,
+        safeStorageAvailable: false,
+      }),
+    });
 
   runtime.logger.info('server', 'AutoApply runtime initialized', {
-    dbPath,
+    mode: config.mode,
+    host: config.host,
+    port: config.port,
+    trustProxy: config.trustProxy,
+    dbPath: runtime.dbCtx.dbPath,
     logPath,
     migrationsFolder: runtime.dbCtx.migrationsFolder,
     activeProvider: runtime.settingsStore.getSettings().activeProvider,
   });
 
-  app.get('/api/health', (_req, res) => {
-    res.json({ ok: true, runtime: 'web' });
-  });
+  app.get('/api/health', async (_req, res) => {
+    const browser = await detectChromiumAvailability();
+    const settings = runtime.settingsStore.getSettings();
+    const secrets = runtime.settingsStore.getSecretStatus();
+    const providerConfigured =
+      settings.activeProvider === 'gemini'
+        ? secrets.geminiKeyConfigured
+        : settings.activeProvider === 'groq'
+          ? secrets.groqKeyConfigured
+          : Boolean(settings.ollamaBaseUrl);
 
-  // Global API IP rate limiting
-  app.use('/api', (req, res, next) => {
-    if (req.path === '/health') {
-      next();
-      return;
-    }
-    const clientIp = extractClientIp(req);
-    if (!enforceRateLimit(rateLimiter, clientIp, GLOBAL_API_RATE_LIMIT, res)) {
-      return;
-    }
-    next();
+    res.json({
+      ok: true,
+      runtime: 'web',
+      mode: config.mode,
+      database: {
+        ok: true,
+        path: runtime.dbCtx.dbPath,
+      },
+      browser: {
+        available: browser.available,
+        channel: browser.channel,
+        ...(browser.error ? { error: browser.error } : {}),
+      },
+      provider: {
+        active: settings.activeProvider,
+        configured: providerConfigured,
+      },
+    });
   });
 
   const validChannels = new Set<string>(Object.keys(IPC_CONTRACT));
@@ -141,12 +280,21 @@ async function startServer() {
     }
 
     const channel = typeof channelRaw === 'string' ? channelRaw.trim() : '';
+    const clientIp = extractClientIp(req);
+
+    // Polling channels use a higher-budget polling bucket; all other channels use the global API bucket
+    const baseRule = POLLING_IPC_CHANNELS.has(channel)
+      ? POLLING_API_RATE_LIMIT
+      : GLOBAL_API_RATE_LIMIT;
+    if (!enforceRateLimit(rateLimiter, clientIp, baseRule, res)) {
+      return;
+    }
+
     if (!channel || !validChannels.has(channel)) {
       res.status(404).json({ ok: false, error: `Unknown IPC channel: ${channel || '(empty)'}` });
       return;
     }
 
-    const clientIp = extractClientIp(req);
     if (AUTH_RATE_LIMITED_CHANNELS.has(channel)) {
       if (!enforceRateLimit(rateLimiter, clientIp, AUTH_RATE_LIMIT, res)) {
         return;
@@ -157,11 +305,11 @@ async function startServer() {
       }
     }
 
-    const bearerToken = extractBearerToken(req.headers.authorization);
+    const sessionToken = extractSessionToken(req);
     let requestInput = rawInput;
 
     if (!PUBLIC_IPC_CHANNELS.has(channel)) {
-      const authenticatedUser = runtime.auth.verifySession(bearerToken);
+      const authenticatedUser = runtime.auth.verifySession(sessionToken);
       if (!authenticatedUser) {
         res.status(401).json({ ok: false, error: 'Please sign in to continue.' });
         return;
@@ -173,25 +321,38 @@ async function startServer() {
         });
         return;
       }
-      if (TOKEN_BOUND_CHANNELS.has(channel)) {
-        const baseObj =
-          requestInput && typeof requestInput === 'object' && !Array.isArray(requestInput)
-            ? (requestInput as Record<string, unknown>)
-            : {};
-        requestInput = { ...baseObj, token: bearerToken };
-      }
+    }
+
+    if (TOKEN_BOUND_CHANNELS.has(channel)) {
+      const baseObj =
+        requestInput && typeof requestInput === 'object' && !Array.isArray(requestInput)
+          ? (requestInput as Record<string, unknown>)
+          : {};
+      requestInput = { ...baseObj, token: sessionToken ?? undefined };
     }
 
     try {
       const result = await dispatchIpc(runtime, channel as IpcChannel, requestInput);
-      res.json({ ok: true, data: result });
+      const secureCookie = isHttpsRequest(req);
+
+      if (SESSION_ISSUING_CHANNELS.has(channel) && result && typeof result === 'object') {
+        const sessionRes = result as Partial<AuthSessionResult>;
+        if (typeof sessionRes.token === 'string' && sessionRes.token.length >= 16) {
+          res.setHeader('Set-Cookie', buildSessionCookieHeader(sessionRes.token, secureCookie));
+        }
+      } else if (channel === 'auth:logout') {
+        res.setHeader('Set-Cookie', buildClearSessionCookieHeader(secureCookie));
+      } else if (channel === 'auth:me' && result && typeof result === 'object') {
+        const me = result as { user?: { role?: string } | null };
+        if (me.user && me.user.role !== 'owner') {
+          res.json({ ok: true, data: { user: null } });
+          return;
+        }
+      }
+
+      res.json({ ok: true, data: result ?? null });
     } catch (error) {
-      const status =
-        error instanceof AuthError
-          ? error.statusCode
-          : error instanceof IpcValidationError
-            ? 400
-            : 500;
+      const status = resolveHttpStatusForError(error);
       const rawMessage = error instanceof Error ? error.message : String(error);
       runtime.logger.error('ipc-http', `Channel ${channel} failed`, {
         message: rawMessage,
@@ -220,7 +381,7 @@ async function startServer() {
     });
   });
 
-  // Ensure JSON parse or middleware errors on /api/* always return JSON instead of HTML
+  // Ensure JSON parse or payload-too-large middleware errors on /api/* always return JSON instead of HTML
   app.use(
     '/api',
     (
@@ -229,32 +390,91 @@ async function startServer() {
       res: express.Response,
       _next: express.NextFunction
     ) => {
-      const safeMessage = sanitizeApiErrorMessage(err, 400);
-      res.status(400).json({ ok: false, error: safeMessage });
+      const errObj = err as { status?: number; statusCode?: number; type?: string } | null;
+      const status =
+        errObj?.type === 'entity.too.large'
+          ? 413
+          : typeof errObj?.status === 'number'
+            ? errObj.status
+            : typeof errObj?.statusCode === 'number'
+              ? errObj.statusCode
+              : 400;
+      const safeMessage =
+        status === 413
+          ? 'Uploaded file is too large. Please keep resume files under 10 MB.'
+          : sanitizeApiErrorMessage(err, status);
+      res.status(status).json({ ok: false, error: safeMessage });
     }
   );
 
-  if (process.env.NODE_ENV !== 'production') {
+  return { app, runtime, rateLimiter, config };
+}
+
+export async function startServer() {
+  const { app, runtime, config } = createServerApp();
+
+  if (config.mode === 'dev') {
     const vite = await createViteServer({
+      root: PROJECT_ROOT,
       server: { middlewareMode: true },
       appType: 'spa',
     });
     app.use(vite.middlewares);
   } else {
-    const distDir = path.resolve(process.cwd(), 'dist');
-    app.use(express.static(distDir));
+    const indexHtmlPath = path.join(config.distDir, 'index.html');
+    if (!fs.existsSync(indexHtmlPath)) {
+      console.error(
+        `Production build missing: ${indexHtmlPath} does not exist.\nRun "npm run build" first (or use "npm run dev" for development).`
+      );
+      await runtime.shutdown();
+      process.exit(1);
+    }
+    app.use(express.static(config.distDir));
     app.get('*', (_req, res) => {
-      res.sendFile(path.join(distDir, 'index.html'));
+      res.sendFile(indexHtmlPath);
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
-    console.log(`AutoApply server listening on http://localhost:${PORT}`);
+  // Loud startup warning if bound on a non-loopback interface before owner registration without OWNER_SETUP_CODE
+  const authStatus = runtime.auth.getStatus();
+  if (!isLoopbackHost(config.host) && !authStatus.hasUsers && !authStatus.setupCodeRequired) {
+    console.warn(
+      '[SECURITY WARNING] AutoApply is listening on a non-loopback address (' +
+        config.host +
+        ') with no owner account yet and no OWNER_SETUP_CODE set. Create your owner account immediately or set OWNER_SETUP_CODE in your environment.'
+    );
+  }
+
+  const server = app.listen(config.port, config.host, () => {
+    const displayHost = config.host === '0.0.0.0' ? 'localhost' : config.host;
+    console.log(
+      `AutoApply (${config.mode}) listening on http://${displayHost}:${config.port} [bind=${config.host}, trustProxy=${config.trustProxy}, db=${runtime.dbCtx.dbPath}]`
+    );
   });
+
+  let shuttingDown = false;
+  const handleShutdown = async (signal: string) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    console.log(`Received ${signal}; shutting down AutoApply gracefully...`);
+    server.close();
+    await runtime.shutdown();
+    process.exit(0);
+  };
+
+  process.once('SIGINT', () => void handleShutdown('SIGINT'));
+  process.once('SIGTERM', () => void handleShutdown('SIGTERM'));
+
+  return { app, server, runtime, config };
 }
 
-startServer().catch((err) => {
-  console.error('Failed to start AutoApply server:', err);
-  process.exit(1);
-});
+const isDirectEntry =
+  typeof process.argv[1] === 'string' &&
+  path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
 
+if (isDirectEntry) {
+  startServer().catch((err) => {
+    console.error('Failed to start AutoApply server:', err);
+    process.exit(1);
+  });
+}

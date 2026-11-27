@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { Suspense, lazy, useCallback, useEffect, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import { FileUp, Menu, Moon, Search, Sun } from 'lucide-react';
 import {
@@ -25,19 +25,39 @@ import { NAV_ITEMS, Sidebar } from '@/components/Sidebar';
 import { OnboardingWizard } from '@/components/OnboardingWizard';
 import { ToastContainer, type ToastItem } from '@/components/ToastContainer';
 import { DashboardView } from '@/components/views/DashboardView';
-import { SettingsView } from '@/components/views/SettingsView';
-import { LogsView } from '@/components/views/LogsView';
-import { ProfileView } from '@/components/views/ProfileView';
-import { ProjectsView } from '@/components/views/ProjectsView';
-import { JobsView } from '@/components/views/JobsView';
-import { ApplicationsView } from '@/components/views/ApplicationsView';
-import { ReviewQueueView } from '@/components/views/ReviewQueueView';
-import { InboxView } from '@/components/views/InboxView';
-import { FounderOutreachView } from '@/components/views/FounderOutreachView';
 import { Button } from '@/components/ui/button';
+
+const SettingsView = lazy(() =>
+  import('@/components/views/SettingsView').then((m) => ({ default: m.SettingsView }))
+);
+const LogsView = lazy(() =>
+  import('@/components/views/LogsView').then((m) => ({ default: m.LogsView }))
+);
+const ProfileView = lazy(() =>
+  import('@/components/views/ProfileView').then((m) => ({ default: m.ProfileView }))
+);
+const ProjectsView = lazy(() =>
+  import('@/components/views/ProjectsView').then((m) => ({ default: m.ProjectsView }))
+);
+const JobsView = lazy(() =>
+  import('@/components/views/JobsView').then((m) => ({ default: m.JobsView }))
+);
+const ApplicationsView = lazy(() =>
+  import('@/components/views/ApplicationsView').then((m) => ({ default: m.ApplicationsView }))
+);
+const ReviewQueueView = lazy(() =>
+  import('@/components/views/ReviewQueueView').then((m) => ({ default: m.ReviewQueueView }))
+);
+const InboxView = lazy(() =>
+  import('@/components/views/InboxView').then((m) => ({ default: m.InboxView }))
+);
+const FounderOutreachView = lazy(() =>
+  import('@/components/views/FounderOutreachView').then((m) => ({ default: m.FounderOutreachView }))
+);
 
 export default function App() {
   const [authUser, setAuthUser] = useState<AuthUser | null>(null);
+  const [authChecking, setAuthChecking] = useState(true);
   const [activeSection, setActiveSection] = useState<NavSection>('dashboard');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [settings, setSettings] = useState<AppSettings>(DEFAULT_APP_SETTINGS);
@@ -93,6 +113,28 @@ export default function App() {
   }, []);
 
   useEffect(() => {
+    let active = true;
+    void ipcClient
+      .invoke('auth:me')
+      .then((res) => {
+        if (!active) return;
+        if (res.user) {
+          setAuthUser(res.user);
+        }
+      })
+      .catch((err) => {
+        if (!active) return;
+        console.warn('Could not restore session on startup:', err);
+      })
+      .finally(() => {
+        if (active) setAuthChecking(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  useEffect(() => {
     setUnauthorizedHandler(() => {
       setAuthUser(null);
       setAccountModalOpen(false);
@@ -107,8 +149,8 @@ export default function App() {
       const res = await ipcClient.invoke('notifications:list');
       setNotifications(res.notifications);
       setUnreadNotifications(res.unreadCount);
-    } catch {
-      // Keep prior notifications on transient failure
+    } catch (err) {
+      console.warn('Failed to refresh notifications:', err);
     }
   }, []);
 
@@ -299,6 +341,14 @@ export default function App() {
     await refreshStatsAndAudit();
   }, [refreshStatsAndAudit]);
 
+  if (authChecking) {
+    return (
+      <div className="min-h-screen flex items-center justify-center bg-[var(--background)] text-[var(--muted-foreground)] text-sm">
+        Restoring workspace session...
+      </div>
+    );
+  }
+
   if (!authUser) {
     return (
       <>
@@ -442,76 +492,85 @@ export default function App() {
                 exit={{ opacity: 0, y: -4 }}
                 transition={{ duration: 0.16, ease: [0.2, 0, 0, 1] }}
               >
-                {activeSection === 'dashboard' ? (
-                  <DashboardView
-                    settings={settings}
-                    secrets={secrets}
-                    stats={stats}
-                    auditLogs={auditLogs}
-                    platformInfo={platformInfo}
-                    onNavigate={setActiveSection}
-                    onOpenOnboarding={() => setWizardOpen(true)}
-                    onOpenResumeImport={handleOpenResumeImport}
-                    onRefreshWorkspace={refreshStatsAndAudit}
-                    onUpdateSettings={handleUpdateSettings}
-                    onToast={pushToast}
-                  />
-                ) : activeSection === 'jobs' ? (
-                  <JobsView
-                    onRefreshStats={refreshStatsAndAudit}
-                    onTailorJob={handleOpenTailorStudio}
-                    onMessageFounder={handleMessageFounderForJob}
-                    onNavigateToProfile={() => {
-                      setProfileInitialTab('details');
-                      setActiveSection('profile');
-                    }}
-                    onToast={pushToast}
-                  />
-                ) : activeSection === 'outreach' ? (
-                  <FounderOutreachView
-                    initialOutreachId={outreachTargetId}
-                    onRefreshStats={refreshStatsAndAudit}
-                  />
-                ) : activeSection === 'applications' ? (
-                  <ApplicationsView
-                    initialJobId={tailorJobId}
-                    onRefreshStats={refreshStatsAndAudit}
-                    onNavigateToJobs={() => setActiveSection('jobs')}
-                  />
-                ) : activeSection === 'review-queue' ? (
-                  <ReviewQueueView
-                    settings={settings}
-                    onRefreshStats={refreshStatsAndAudit}
-                    onNavigateToJobs={() => setActiveSection('jobs')}
-                    onTailorJob={handleOpenTailorStudio}
-                  />
-                ) : activeSection === 'profile' ? (
-                  <ProfileView
-                    initialTab={profileInitialTab}
-                    onRefreshStats={refreshStatsAndAudit}
-                    onGoToDashboard={() => setActiveSection('dashboard')}
-                  />
-                ) : activeSection === 'projects' ? (
-                  <ProjectsView onRefreshStats={refreshStatsAndAudit} />
-                ) : activeSection === 'settings' ? (
-                  <SettingsView
-                    settings={settings}
-                    secrets={secrets}
-                    stats={stats}
-                    onSaveSettings={handleUpdateSettings}
-                    onRefreshData={async () => {
-                      await loadAll();
-                    }}
-                  />
-                ) : activeSection === 'logs' ? (
-                  <LogsView />
-                ) : (
-                  <InboxView
-                    settings={settings}
-                    onRefreshStats={refreshStatsAndAudit}
-                    onExportCsv={handleExportCsv}
-                  />
-                )}
+                <Suspense
+                  fallback={
+                    <div className="space-y-4">
+                      <div className="h-7 w-48 rounded bg-[var(--secondary)] animate-pulse" />
+                      <div className="h-40 rounded-lg bg-[var(--secondary)] animate-pulse" />
+                    </div>
+                  }
+                >
+                  {activeSection === 'dashboard' ? (
+                    <DashboardView
+                      settings={settings}
+                      secrets={secrets}
+                      stats={stats}
+                      auditLogs={auditLogs}
+                      platformInfo={platformInfo}
+                      onNavigate={setActiveSection}
+                      onOpenOnboarding={() => setWizardOpen(true)}
+                      onOpenResumeImport={handleOpenResumeImport}
+                      onRefreshWorkspace={refreshStatsAndAudit}
+                      onUpdateSettings={handleUpdateSettings}
+                      onToast={pushToast}
+                    />
+                  ) : activeSection === 'jobs' ? (
+                    <JobsView
+                      onRefreshStats={refreshStatsAndAudit}
+                      onTailorJob={handleOpenTailorStudio}
+                      onMessageFounder={handleMessageFounderForJob}
+                      onNavigateToProfile={() => {
+                        setProfileInitialTab('details');
+                        setActiveSection('profile');
+                      }}
+                      onToast={pushToast}
+                    />
+                  ) : activeSection === 'outreach' ? (
+                    <FounderOutreachView
+                      initialOutreachId={outreachTargetId}
+                      onRefreshStats={refreshStatsAndAudit}
+                    />
+                  ) : activeSection === 'applications' ? (
+                    <ApplicationsView
+                      initialJobId={tailorJobId}
+                      onRefreshStats={refreshStatsAndAudit}
+                      onNavigateToJobs={() => setActiveSection('jobs')}
+                    />
+                  ) : activeSection === 'review-queue' ? (
+                    <ReviewQueueView
+                      settings={settings}
+                      onRefreshStats={refreshStatsAndAudit}
+                      onNavigateToJobs={() => setActiveSection('jobs')}
+                      onTailorJob={handleOpenTailorStudio}
+                    />
+                  ) : activeSection === 'profile' ? (
+                    <ProfileView
+                      initialTab={profileInitialTab}
+                      onRefreshStats={refreshStatsAndAudit}
+                      onGoToDashboard={() => setActiveSection('dashboard')}
+                    />
+                  ) : activeSection === 'projects' ? (
+                    <ProjectsView onRefreshStats={refreshStatsAndAudit} />
+                  ) : activeSection === 'settings' ? (
+                    <SettingsView
+                      settings={settings}
+                      secrets={secrets}
+                      stats={stats}
+                      onSaveSettings={handleUpdateSettings}
+                      onRefreshData={async () => {
+                        await loadAll();
+                      }}
+                    />
+                  ) : activeSection === 'logs' ? (
+                    <LogsView />
+                  ) : (
+                    <InboxView
+                      settings={settings}
+                      onRefreshStats={refreshStatsAndAudit}
+                      onExportCsv={handleExportCsv}
+                    />
+                  )}
+                </Suspense>
               </motion.div>
             </AnimatePresence>
           )}

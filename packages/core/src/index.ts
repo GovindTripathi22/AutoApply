@@ -24,5 +24,16 @@ export * from './security/urlGuard';
 export * from './security/httpSecurity';
 export * from './runtime';
 export * from './ipcHandler';
-
-
+export {
+  CHROMIUM_INSTALL_MESSAGE,
+  ChromiumNotFoundError,
+  closeAllManagedBrowsers,
+  detectChromiumAvailability,
+  getManagedBrowserCount,
+  launchBrowser,
+  launchPersistentBrowserContext,
+  resolveChromiumExecutablePath,
+  setChromiumProviderForTests,
+  type ChromiumAvailability,
+  type ChromiumTypeLike,
+} from '@autoapply/connectors';

@@ -1313,6 +1313,7 @@ export interface AuthStatus {
   hasUsers: boolean;
   suggestedEmail?: string;
   suggestedName?: string;
+  setupCodeRequired?: boolean;
 }
 
 export interface AuthSessionResult {

@@ -9,17 +9,22 @@ import {
   captureApplyScreenshot,
   checkPageForChallenge,
   clickButtonMatching,
-  extractVisibleFormFields,
   fillDiscoveredFields,
   hasButtonMatching,
+  resolveFormFrame,
+  waitForSpaFormReady,
   withPersistentApplyPage,
 } from '../playwrightRunner';
 import type { ApplyStrategy, ApplyStrategyContext } from '../types';
 
 const ATS_SOURCES = new Set<ApplySourceKey>(['greenhouse', 'lever', 'ashby', 'workable']);
 
+const NEXT_PATTERNS = [/\bnext\b/i, /\bcontinue\b/i, /\bproceed\b/i];
+
 const SUBMIT_PATTERNS = [
   /\bsubmit\s+application\b/i,
+  /\bsend\s+application\b/i,
+  /\bcomplete\s+application\b/i,
   /\bsubmit\b/i,
   /\bapply\s+for\s+this\s+job\b/i,
   /\bapply\b/i,
@@ -36,7 +41,14 @@ export class AtsFormStrategy implements ApplyStrategy {
       url.includes('greenhouse.io') ||
       url.includes('lever.co') ||
       url.includes('ashbyhq.com') ||
-      url.includes('workable.com')
+      url.includes('workable.com') ||
+      url.includes('smartrecruiters.com') ||
+      url.includes('breezy.hr') ||
+      url.includes('recruitee.com') ||
+      url.includes('rippling.com') ||
+      url.includes('bamboohr.com') ||
+      url.includes('jazzhr.com') ||
+      url.includes('comeet.com')
     );
   }
 
@@ -49,6 +61,7 @@ export class AtsFormStrategy implements ApplyStrategy {
 
     return withPersistentApplyPage(settings.playwrightProfileDir, async (page) => {
       await page.goto(targetUrl, { waitUntil: 'domcontentloaded' });
+      await waitForSpaFormReady(page);
       await captureApplyScreenshot({
         page,
         screenshotsDir: ctx.screenshotsDir,
@@ -72,16 +85,22 @@ export class AtsFormStrategy implements ApplyStrategy {
         };
       }
 
-      // Some Ashby/Workable pages show the JD first with an "Apply for this job" tab/button
-      let fields = await extractVisibleFormFields(page);
-      if (fields.length === 0) {
-        const opened = await clickButtonMatching(page, [/\bapply\s+for\s+this\s+job\b/i, /\bapply\s+now\b/i]);
+      // Discover form fields across main page AND embedded ATS iframes (Greenhouse/Ashby/Workable)
+      let resolved = await resolveFormFrame(page);
+      if (resolved.fields.length === 0) {
+        const opened = await clickButtonMatching(page, [
+          /\bapply\s+for\s+this\s+job\b/i,
+          /\bapply\s+now\b/i,
+          /\bapply\s+for\s+position\b/i,
+          /^apply$/i,
+        ]);
         if (opened) {
-          fields = await extractVisibleFormFields(page);
+          await waitForSpaFormReady(page);
+          resolved = await resolveFormFrame(page);
         }
       }
 
-      if (fields.length === 0) {
+      if (resolved.fields.length === 0) {
         return {
           status: 'needs_human',
           strategyId: this.id,
@@ -94,37 +113,68 @@ export class AtsFormStrategy implements ApplyStrategy {
         };
       }
 
-      const outcome = await fillDiscoveredFields({
-        page,
-        ctx,
-        fields,
-        filledFields,
-        answeredQuestions,
-      });
+      // Support single-page and multi-step (up to 4 wizard steps) ATS forms
+      let formTarget = resolved.target;
+      let fields = resolved.fields;
+      for (let stepIdx = 1; stepIdx <= 4; stepIdx++) {
+        const outcome = await fillDiscoveredFields({
+          page: formTarget,
+          ctx,
+          fields,
+          filledFields,
+          answeredQuestions,
+        });
+
+        if (outcome.pendingQuestion) {
+          await captureApplyScreenshot({
+            page,
+            screenshotsDir: ctx.screenshotsDir,
+            queueItemId: ctx.queueItemId,
+            step: screenshots.length + 1,
+            label: `ats-question-step-${stepIdx}`,
+            screenshots,
+          });
+          return {
+            status: 'needs_human',
+            strategyId: this.id,
+            message: `Paused on required/legal ATS question: "${outcome.pendingQuestion.question}"`,
+            screenshots,
+            answeredQuestions,
+            filledFields,
+            pendingQuestion: outcome.pendingQuestion,
+            humanPrompt: outcome.pendingQuestion.reason,
+          };
+        }
+
+        const submitNow = await hasButtonMatching(formTarget, SUBMIT_PATTERNS);
+        const nextNow = await hasButtonMatching(formTarget, NEXT_PATTERNS);
+        if (nextNow && !submitNow && stepIdx < 4) {
+          await clickButtonMatching(formTarget, NEXT_PATTERNS);
+          await waitForSpaFormReady(page);
+          const nextResolved = await resolveFormFrame(page);
+          formTarget = nextResolved.target;
+          fields = nextResolved.fields;
+          if (fields.length === 0) break;
+          continue;
+        }
+        break;
+      }
 
       await captureApplyScreenshot({
         page,
         screenshotsDir: ctx.screenshotsDir,
         queueItemId: ctx.queueItemId,
-        step: 2,
+        step: screenshots.length + 1,
         label: 'ats-filled',
         screenshots,
       });
 
-      if (outcome.pendingQuestion) {
-        return {
-          status: 'needs_human',
-          strategyId: this.id,
-          message: `Paused on required/legal ATS question: "${outcome.pendingQuestion.question}"`,
-          screenshots,
-          answeredQuestions,
-          filledFields,
-          pendingQuestion: outcome.pendingQuestion,
-          humanPrompt: outcome.pendingQuestion.reason,
-        };
-      }
+      const submitBtn =
+        (await hasButtonMatching(formTarget, SUBMIT_PATTERNS)) ??
+        (formTarget !== page.mainFrame() ? await hasButtonMatching(page.mainFrame(), SUBMIT_PATTERNS) : null);
+      const submitTarget =
+        (await hasButtonMatching(formTarget, SUBMIT_PATTERNS)) ? formTarget : page.mainFrame();
 
-      const submitBtn = await hasButtonMatching(page, SUBMIT_PATTERNS);
       if (ctx.dryRun) {
         return {
           status: 'success',
@@ -182,8 +232,8 @@ export class AtsFormStrategy implements ApplyStrategy {
       };
       page.on('response', onResponse);
       try {
-        await clickButtonMatching(page, SUBMIT_PATTERNS);
-        await page.waitForTimeout(1200);
+        await clickButtonMatching(submitTarget, SUBMIT_PATTERNS);
+        await page.waitForTimeout(1400);
       } finally {
         page.off('response', onResponse);
       }
@@ -191,43 +241,52 @@ export class AtsFormStrategy implements ApplyStrategy {
         page,
         screenshotsDir: ctx.screenshotsDir,
         queueItemId: ctx.queueItemId,
-        step: 3,
+        step: screenshots.length + 1,
         label: 'ats-submitted',
         screenshots,
       });
 
-      const postSubmitCheck = await page
-        .evaluate(() => {
-          const bodyText = (document.body?.innerText ?? '').replace(/\s+/g, ' ').trim();
-          const invalidCount = document.querySelectorAll(
-            '[aria-invalid="true"], input:invalid, select:invalid, textarea:invalid'
-          ).length;
-          const alertTexts = Array.from(
-            document.querySelectorAll(
-              '[role="alert"], .error, .field-error, .form-error, .validation-error, .invalid-feedback'
+      const inspectTarget = async (target: typeof formTarget) =>
+        target
+          .evaluate(() => {
+            const bodyText = (document.body?.innerText ?? '').replace(/\s+/g, ' ').trim();
+            const invalidCount = document.querySelectorAll(
+              '[aria-invalid="true"], input:invalid, select:invalid, textarea:invalid'
+            ).length;
+            const alertTexts = Array.from(
+              document.querySelectorAll(
+                '[role="alert"], .error, .field-error, .form-error, .validation-error, .invalid-feedback'
+              )
             )
-          )
-            .filter((el) => {
-              const s = window.getComputedStyle(el);
-              const r = el.getBoundingClientRect();
-              return s.display !== 'none' && s.visibility !== 'hidden' && r.width > 0 && r.height > 0;
-            })
-            .map((el) => (el.textContent ?? '').replace(/\s+/g, ' ').trim())
-            .filter((t) => t.length >= 4 && t.length <= 200);
+              .filter((el) => {
+                const s = window.getComputedStyle(el);
+                const r = el.getBoundingClientRect();
+                return s.display !== 'none' && s.visibility !== 'hidden' && r.width > 0 && r.height > 0;
+              })
+              .map((el) => (el.textContent ?? '').replace(/\s+/g, ' ').trim())
+              .filter((t) => t.length >= 4 && t.length <= 200);
 
-          return {
-            url: window.location.href,
-            bodySnippet: bodyText.slice(0, 4000),
-            invalidCount,
-            alertTexts: alertTexts.slice(0, 3),
-          };
-        })
-        .catch(() => ({
-          url: page.url(),
-          bodySnippet: '',
-          invalidCount: 0,
-          alertTexts: [] as string[],
-        }));
+            return {
+              url: window.location.href,
+              bodySnippet: bodyText.slice(0, 4000),
+              invalidCount,
+              alertTexts: alertTexts.slice(0, 3),
+            };
+          })
+          .catch(() => ({
+            url: page.url(),
+            bodySnippet: '',
+            invalidCount: 0,
+            alertTexts: [] as string[],
+          }));
+
+      const primaryCheck = await inspectTarget(submitTarget);
+      const mainCheck =
+        submitTarget !== page.mainFrame() ? await inspectTarget(page.mainFrame()) : primaryCheck;
+
+      const combinedSnippet = `${primaryCheck.bodySnippet} ${mainCheck.bodySnippet}`;
+      const combinedAlerts = [...primaryCheck.alertTexts, ...mainCheck.alertTexts];
+      const invalidCount = primaryCheck.invalidCount + (submitTarget !== page.mainFrame() ? mainCheck.invalidCount : 0);
 
       const confirmationRe =
         /thank you|thanks for applying|application (?:has been )?(?:received|submitted|complete)|we(?:'ve| have) received your application|successfully submitted|confirmation/i;
@@ -236,17 +295,16 @@ export class AtsFormStrategy implements ApplyStrategy {
 
       const hasConfirmation =
         observedSubmitPostOk ||
-        confirmationRe.test(postSubmitCheck.bodySnippet) ||
-        (postSubmitCheck.url !== preSubmitUrl && urlConfirmationRe.test(postSubmitCheck.url));
+        confirmationRe.test(combinedSnippet) ||
+        (mainCheck.url !== preSubmitUrl && urlConfirmationRe.test(mainCheck.url));
 
       const hasValidationError =
-        postSubmitCheck.invalidCount > 0 ||
-        postSubmitCheck.alertTexts.some((t) => errorTextRe.test(t));
+        invalidCount > 0 || combinedAlerts.some((t) => errorTextRe.test(t));
 
       if (hasValidationError && !hasConfirmation) {
         const reason =
-          postSubmitCheck.alertTexts[0] ||
-          `${postSubmitCheck.invalidCount} required or invalid field(s) blocked submission.`;
+          combinedAlerts[0] ||
+          `${invalidCount} required or invalid field(s) blocked submission.`;
         return {
           status: 'needs_human',
           strategyId: this.id,
@@ -259,8 +317,8 @@ export class AtsFormStrategy implements ApplyStrategy {
         };
       }
 
-      const submitStillPresent = await hasButtonMatching(page, SUBMIT_PATTERNS);
-      if (!hasConfirmation && submitStillPresent && postSubmitCheck.url === preSubmitUrl) {
+      const submitStillPresent = await hasButtonMatching(submitTarget, SUBMIT_PATTERNS).catch(() => null);
+      if (!hasConfirmation && submitStillPresent && mainCheck.url === preSubmitUrl) {
         return {
           status: 'needs_human',
           strategyId: this.id,

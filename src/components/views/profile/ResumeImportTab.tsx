@@ -78,7 +78,15 @@ export function ResumeImportTab({
     return () => clearInterval(interval);
   }, [parsing]);
 
+  const MAX_RESUME_BYTES = 10 * 1024 * 1024;
+
   const processFile = async (file: File) => {
+    if (file.size > MAX_RESUME_BYTES) {
+      setError(
+        `Resume file "${file.name}" is ${(file.size / (1024 * 1024)).toFixed(1)} MB. Maximum supported size is 10 MB.`
+      );
+      return;
+    }
     setParsing(true);
     setScanningFileName(file.name);
     setError(null);

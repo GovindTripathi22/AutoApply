@@ -67,7 +67,9 @@ export function CommandPalette({
         if (!active) return;
         setJobs(res.jobs.filter((j) => j.hardFilterPassed && j.status !== 'skipped').slice(0, 25));
       })
-      .catch(() => {});
+      .catch((err) => {
+        console.warn('Command palette jobs load failed:', err);
+      });
 
     return () => {
       active = false;

@@ -10,12 +10,43 @@ import {
 import { GOOGLE_WORKSPACE_SCOPES } from '@autoapply/shared';
 import firebaseConfig from '../../firebase-applet-config.json';
 
-function getFirebaseApp(): FirebaseApp {
-  return getApps().length > 0 ? getApp() : initializeApp(firebaseConfig);
+const PLACEHOLDER_RE = /^(MY_|YOUR_|CHANGE|REPLACE|<|EXAMPLE_|PLACEHOLDER)/i;
+
+function resolveClean(val: string | undefined): string {
+  const trimmed = (val ?? '').trim();
+  if (!trimmed || PLACEHOLDER_RE.test(trimmed)) return '';
+  return trimmed;
 }
 
-const app = getFirebaseApp();
-const auth: Auth = getAuth(app);
+const resolvedConfig = {
+  ...firebaseConfig,
+  apiKey: resolveClean(import.meta.env.VITE_FIREBASE_API_KEY) || resolveClean(firebaseConfig.apiKey),
+  authDomain:
+    resolveClean(import.meta.env.VITE_FIREBASE_AUTH_DOMAIN) || resolveClean(firebaseConfig.authDomain),
+  projectId:
+    resolveClean(import.meta.env.VITE_FIREBASE_PROJECT_ID) || resolveClean(firebaseConfig.projectId),
+  appId: resolveClean(import.meta.env.VITE_FIREBASE_APP_ID) || resolveClean(firebaseConfig.appId),
+  oAuthClientId:
+    resolveClean(import.meta.env.VITE_GOOGLE_CLIENT_ID) || resolveClean(firebaseConfig.oAuthClientId),
+};
+
+export function isGoogleWorkspaceConfigured(): boolean {
+  return Boolean(resolvedConfig.apiKey && resolvedConfig.authDomain && resolvedConfig.projectId);
+}
+
+let cachedAuth: Auth | null = null;
+function getWorkspaceAuth(): Auth | null {
+  if (!isGoogleWorkspaceConfigured()) return null;
+  if (cachedAuth) return cachedAuth;
+  try {
+    const app: FirebaseApp = getApps().length > 0 ? getApp() : initializeApp(resolvedConfig);
+    cachedAuth = getAuth(app);
+    return cachedAuth;
+  } catch (err) {
+    console.warn('Google Workspace Firebase auth could not be initialized:', err);
+    return null;
+  }
+}
 
 const provider = new GoogleAuthProvider();
 for (const scope of GOOGLE_WORKSPACE_SCOPES) {
@@ -34,6 +65,11 @@ export function initWorkspaceAuth(
   onAuthSuccess?: (user: User, accessToken: string) => void,
   onAuthSignedOut?: () => void
 ): () => void {
+  const auth = getWorkspaceAuth();
+  if (!auth) {
+    onAuthSignedOut?.();
+    return () => {};
+  }
   return onAuthStateChanged(auth, (user) => {
     if (user) {
       if (cachedAccessToken) {
@@ -53,6 +89,12 @@ export async function signInWithGoogleWorkspace(): Promise<{
   user: User;
   accessToken: string;
 } | null> {
+  const auth = getWorkspaceAuth();
+  if (!auth) {
+    throw new Error(
+      'Google Workspace OAuth is not configured. Configure firebase-applet-config.json or set VITE_GOOGLE_CLIENT_ID in .env, or use IMAP/SMTP in Settings.'
+    );
+  }
   isSigningIn = true;
   try {
     const result = await signInWithPopup(auth, provider);
@@ -68,7 +110,10 @@ export async function signInWithGoogleWorkspace(): Promise<{
 }
 
 export async function signOutWorkspace(): Promise<void> {
-  await auth.signOut();
+  const auth = getWorkspaceAuth();
+  if (auth) {
+    await auth.signOut();
+  }
   cachedAccessToken = null;
 }
 
@@ -81,5 +126,5 @@ export function clearWorkspaceAccessToken(): void {
 }
 
 export function getCurrentWorkspaceUser(): User | null {
-  return auth.currentUser;
+  return getWorkspaceAuth()?.currentUser ?? null;
 }

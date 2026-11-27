@@ -28,6 +28,7 @@ import {
 import type { DocumentGeneratorService } from '../documents';
 import { createLlmProvider } from '../llm';
 import type { StructuredLogger } from '../logger';
+import { BadRequestError, NotFoundError } from '../security/httpSecurity';
 import type { AuditAndRateLimiter } from '../rateLimiter';
 import type { SettingsStore } from '../settings';
 import type { ProfileVaultService } from '../vault/profileService';
@@ -171,12 +172,19 @@ export class InboxTrackerService {
     this.startPolling();
   }
 
+  private pollInFlight = false;
+
   private scheduleNextPoll(): void {
     if (!this.pollingActive) return;
     const settings = this.settingsStore.getSettings();
     if (!settings.inboxPollEnabled) return;
     const delayMs = Math.max(60_000, settings.inboxPollMinutes * 60_000);
     this.pollTimer = setTimeout(async () => {
+      if (this.pollInFlight) {
+        if (this.pollingActive) this.scheduleNextPoll();
+        return;
+      }
+      this.pollInFlight = true;
       try {
         await this.syncNow({ provider: 'auto', triggerAutoGhost: true });
       } catch (err) {
@@ -184,6 +192,7 @@ export class InboxTrackerService {
           error: err instanceof Error ? err.message : String(err),
         });
       } finally {
+        this.pollInFlight = false;
         if (this.pollingActive) this.scheduleNextPoll();
       }
     }, delayMs);
@@ -997,7 +1006,7 @@ export class InboxTrackerService {
         .from(inboxEmailsTable)
         .where(eq(inboxEmailsTable.id, input.emailId))
         .get();
-      if (!emailRow) throw new Error(`Email #${input.emailId} not found.`);
+      if (!emailRow) throw new NotFoundError(`Email #${input.emailId} not found.`);
       if (emailRow.icsContent) {
         return { fileName: `invite-${emailRow.id}.ics`, icsContent: emailRow.icsContent };
       }
@@ -1031,7 +1040,7 @@ export class InboxTrackerService {
         .from(applicationsTable)
         .where(eq(applicationsTable.id, input.applicationId))
         .get();
-      if (!appRow) throw new Error(`Application #${input.applicationId} not found.`);
+      if (!appRow) throw new NotFoundError(`Application #${input.applicationId} not found.`);
       const job = this.db.select().from(jobsTable).where(eq(jobsTable.id, appRow.jobId)).get();
       const startIso = new Date(Date.now() + 86_400_000).toISOString();
       const endIso = new Date(new Date(startIso).getTime() + 45 * 60_000).toISOString();
@@ -1046,7 +1055,7 @@ export class InboxTrackerService {
       };
     }
 
-    throw new Error('Provide emailId or applicationId to export ICS.');
+    throw new BadRequestError('Provide emailId or applicationId to export ICS.');
   }
 
   async testImapConfiguration(): Promise<{ ok: boolean; message: string }> {

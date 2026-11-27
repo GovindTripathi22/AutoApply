@@ -8,6 +8,7 @@ export class DiscoveryScheduler {
   private readonly settingsStore: SettingsStore;
   private readonly logger?: StructuredLogger;
   private timers: Partial<Record<ConnectorFrequencyTier, NodeJS.Timeout>> = {};
+  private inFlightTiers = new Set<ConnectorFrequencyTier>();
   private running = false;
 
   constructor(options: {
@@ -18,6 +19,20 @@ export class DiscoveryScheduler {
     this.discoveryService = options.discoveryService;
     this.settingsStore = options.settingsStore;
     this.logger = options.logger;
+  }
+
+  async runTierNow(tier: ConnectorFrequencyTier): Promise<boolean> {
+    if (this.inFlightTiers.has(tier)) {
+      this.logger?.debug('scheduler', `Skipping overlapping ${tier} discovery sync (already in flight)`);
+      return false;
+    }
+    this.inFlightTiers.add(tier);
+    try {
+      await this.discoveryService.syncNow({ tier });
+      return true;
+    } finally {
+      this.inFlightTiers.delete(tier);
+    }
   }
 
   private scheduleTier(tier: ConnectorFrequencyTier): void {
@@ -38,7 +53,7 @@ export class DiscoveryScheduler {
 
     this.timers[tier] = setTimeout(async () => {
       try {
-        await this.discoveryService.syncNow({ tier });
+        await this.runTierNow(tier);
       } catch (err) {
         this.logger?.warn('scheduler', `Tier ${tier} poll error`, {
           error: err instanceof Error ? err.message : String(err),

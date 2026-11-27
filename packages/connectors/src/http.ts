@@ -118,12 +118,46 @@ export async function conditionalFetch(
   }
 
   try {
-    const response = await fetchFn(url, {
-      method: options?.method ?? 'GET',
-      headers,
-      body: options?.body,
-      signal: controller.signal,
-    });
+    let currentUrl = url;
+    let response: Response | null = null;
+    const maxRedirects = 5;
+
+    for (let hop = 0; hop <= maxRedirects; hop += 1) {
+      response = await fetchFn(currentUrl, {
+        method: options?.method ?? 'GET',
+        headers,
+        body: options?.body,
+        redirect: 'manual',
+        signal: controller.signal,
+      });
+
+      const isRedirect =
+        response.status === 301 ||
+        response.status === 302 ||
+        response.status === 303 ||
+        response.status === 307 ||
+        response.status === 308;
+      if (!isRedirect) {
+        break;
+      }
+
+      const location = response.headers.get('location');
+      if (!location) {
+        break;
+      }
+      if (hop === maxRedirects) {
+        throw new Error(`Too many redirects fetching ${url}`);
+      }
+      const nextUrl = new URL(location, currentUrl).toString();
+      if (!options?.allowPrivateHosts) {
+        assertPublicHttpUrl(nextUrl);
+      }
+      currentUrl = nextUrl;
+    }
+
+    if (!response) {
+      throw new Error(`No response received fetching ${url}`);
+    }
 
     const etag = response.headers.get('etag');
     const lastModified = response.headers.get('last-modified');

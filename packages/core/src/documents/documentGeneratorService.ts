@@ -27,7 +27,7 @@ import {
   isLikelyTechStackLine,
 } from '../vault/resumeParser';
 import { detectCandidateLevel, estimateCandidateYears } from '../discovery/hardFilter';
-import { createLlmProvider, type LlmProvider } from '../llm';
+import { resolveReadyLlmProvider, type LlmProvider } from '../llm';
 import type { StructuredLogger } from '../logger';
 import type { MatchingEngineService } from '../matching/matchingService';
 import type { AuditAndRateLimiter } from '../rateLimiter';
@@ -46,17 +46,38 @@ import { runRuleBasedTruthfulnessCheck, verifyTruthfulness } from './truthfulnes
 
 const STRONG_ACTION_VERBS = [
   'Engineered',
-  'Built',
-  'Designed',
-  'Implemented',
-  'Developed',
   'Architected',
+  'Built',
+  'Developed',
+  'Implemented',
+  'Designed',
   'Delivered',
   'Optimized',
+  'Automated',
+  'Shipped',
+  'Spearheaded',
+  'Streamlined',
 ];
 
 const ALREADY_ACTION_LED_RE =
-  /^(?:Shipped|Built|Designed|Implemented|Trained|Engineered|Architected|Developed|Created|Deployed|Integrated|Optimized|Automated|Launched|Led|Crafted|Established|Reduced|Improved|Scaled|Constructed|Maintained|Migrated|Delivered|Drove|Streamlined|Spearheaded|Orchestrated|Refactored|Published|Authored|Formulated|Modeled|Evaluated|Resolved|Accelerated)\b/;
+  /^(?:Shipped|Built|Designed|Implemented|Trained|Engineered|Architected|Developed|Created|Deployed|Integrated|Optimized|Automated|Launched|Led|Crafted|Established|Reduced|Improved|Scaled|Constructed|Maintained|Migrated|Delivered|Drove|Streamlined|Spearheaded|Orchestrated|Refactored|Published|Authored|Formulated|Modeled|Evaluated|Resolved|Accelerated|Pioneered|Enhanced|Executed|Validated)\b/;
+
+const WEAK_OPENER_REPLACEMENTS: Array<{ re: RegExp; replacement: string }> = [
+  { re: /^worked\s+on\s+(?:building|creating|developing)\s+/i, replacement: 'Engineered ' },
+  { re: /^worked\s+on\s+/i, replacement: 'Engineered ' },
+  { re: /^responsible\s+for\s+(?:building|developing|creating)\s+/i, replacement: 'Architected ' },
+  { re: /^responsible\s+for\s+(?:managing|leading)\s+/i, replacement: 'Led ' },
+  { re: /^responsible\s+for\s+/i, replacement: 'Owned and delivered ' },
+  { re: /^helped\s+(?:with|to|in)\s+(?:building|developing|creating)\s+/i, replacement: 'Collaborated to build ' },
+  { re: /^helped\s+(?:with|to|in)\s+/i, replacement: 'Contributed to ' },
+  { re: /^assisted\s+(?:in|with)\s+/i, replacement: 'Supported and delivered ' },
+  { re: /^participated\s+in\s+/i, replacement: 'Contributed to ' },
+  { re: /^tasked\s+with\s+/i, replacement: 'Executed ' },
+  { re: /^involved\s+in\s+/i, replacement: 'Engineered ' },
+  { re: /^used\s+([A-Za-z0-9.+#/-]+(?:\s+and\s+[A-Za-z0-9.+#/-]+)?)\s+to\s+([a-z]+)/i, replacement: 'Leveraged $1 to $2' },
+  { re: /^made\s+(?:a|an|the)\s+/i, replacement: 'Built ' },
+  { re: /^created\s+(?:a|an)\s+/i, replacement: 'Engineered ' },
+];
 
 const LlmResumeRewriteSchema = z.object({
   summary: z.string(),
@@ -83,22 +104,96 @@ const LlmCoverLetterSchema = z.object({
   coverLetterText: z.string(),
 });
 
-function ensureStrongBulletVerb(bullet: string, index: number): string {
-  const trimmed = bullet
+function polishBulletProse(raw: string): string {
+  let s = raw
     .replace(/\s+/g, ' ')
     .trim()
-    .replace(/^[-•*]\s*/, '');
-  if (!trimmed) return '';
-  const withPeriod = /[.!?]$/.test(trimmed) ? trimmed : `${trimmed}.`;
+    .replace(/^[-•*▪‣]+\s*/, '')
+    .replace(/\s+([,.;:!?])/g, '$1');
+
+  if (!s) return '';
+
+  // Tighten verbose filler phrases without altering any factual claim or metric
+  s = s
+    .replace(/\bin order to\b/gi, 'to')
+    .replace(/\bwas able to\s+/gi, '')
+    .replace(/\bsuccessfully\s+/gi, '')
+    .replace(/\bthat allows users to\b/gi, 'enabling users to')
+    .replace(/\bwhich allows users to\b/gi, 'enabling users to')
+    .replace(/\bwith the help of\b/gi, 'using')
+    .replace(/\butilizing\b/gi, 'using')
+    .replace(/\bmake use of\b/gi, 'use')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+
+  // Upgrade weak passive openers into strong engineering action verbs
+  for (const rule of WEAK_OPENER_REPLACEMENTS) {
+    if (rule.re.test(s)) {
+      s = s.replace(rule.re, rule.replacement);
+      break;
+    }
+  }
+
+  return s.charAt(0).toUpperCase() + s.slice(1);
+}
+
+function ensureStrongBulletVerb(
+  bullet: string,
+  index: number,
+  usedVerbs?: Set<string>
+): string {
+  const polished = polishBulletProse(bullet);
+  if (!polished) return '';
+  const withPeriod = /[.!?]$/.test(polished) ? polished : `${polished}.`;
+
+  const firstWordMatch = withPeriod.match(/^([A-Za-z]+)/);
+  const firstWord = firstWordMatch?.[1] ?? '';
+  const firstLower = firstWord.toLowerCase();
+
   if (ALREADY_ACTION_LED_RE.test(withPeriod) || /^[A-Z][a-z]+ed\b/.test(withPeriod)) {
+    // Avoid repeating the exact same opener twice in the same experience/project block
+    if (usedVerbs && usedVerbs.has(firstLower)) {
+      const altVerb =
+        STRONG_ACTION_VERBS.find((v) => !usedVerbs.has(v.toLowerCase())) ??
+        STRONG_ACTION_VERBS[index % STRONG_ACTION_VERBS.length];
+      if (['built', 'created', 'made', 'developed', 'implemented', 'designed', 'engineered'].includes(firstLower)) {
+        usedVerbs.add(altVerb.toLowerCase());
+        return withPeriod.replace(/^[A-Za-z]+/, altVerb);
+      }
+    }
+    usedVerbs?.add(firstLower);
     return withPeriod;
   }
-  const verb = STRONG_ACTION_VERBS[index % STRONG_ACTION_VERBS.length];
+
+  const verb =
+    (usedVerbs
+      ? STRONG_ACTION_VERBS.find((v) => !usedVerbs.has(v.toLowerCase()))
+      : undefined) ?? STRONG_ACTION_VERBS[index % STRONG_ACTION_VERBS.length];
+  usedVerbs?.add(verb.toLowerCase());
+
   const loweredFirst =
-    /^[A-Z]{2,}\b/.test(withPeriod) || /^(?:Next\.js|Node\.js|TypeScript|JavaScript|Python|React|SQL|API|LLM|RAG|MCP|FAISS|Scikit-Learn|Firebase)/.test(withPeriod)
+    /^[A-Z]{2,}\b/.test(withPeriod) ||
+    /^(?:Next\.js|Node\.js|TypeScript|JavaScript|Python|React|SQL|API|LLM|RAG|MCP|FAISS|Scikit-Learn|Firebase|PostgreSQL|Docker|Kubernetes|GraphQL)/.test(
+      withPeriod
+    )
       ? withPeriod
       : withPeriod.charAt(0).toLowerCase() + withPeriod.slice(1);
   return `${verb} ${loweredFirst}`;
+}
+
+function scoreBulletJdRelevance(bullet: string, requirements: ExtractedJobRequirements): number {
+  const lower = bullet.toLowerCase();
+  let score = 0;
+  for (const kw of requirements.mustHaveSkills) {
+    if (kw.length >= 2 && lower.includes(kw.toLowerCase())) score += 3;
+  }
+  for (const kw of requirements.niceToHaveSkills) {
+    if (kw.length >= 2 && lower.includes(kw.toLowerCase())) score += 1.5;
+  }
+  for (const kw of requirements.keywords.slice(0, 12)) {
+    if (kw.length >= 3 && lower.includes(kw.toLowerCase())) score += 1;
+  }
+  return score;
 }
 
 function truncateAtSentenceBoundary(text: string, maxChars: number): string {
@@ -176,7 +271,11 @@ function deduplicateBullets(candidates: string[]): string[] {
   return kept;
 }
 
-function extractCleanProjectBullets(proj: ProjectRecord, maxBullets: number): string[] {
+function extractCleanProjectBullets(
+  proj: ProjectRecord,
+  maxBullets: number,
+  requirements?: ExtractedJobRequirements
+): string[] {
   const rawLines: string[] = [];
 
   const pushLines = (block: string) => {
@@ -185,10 +284,12 @@ function extractCleanProjectBullets(proj: ProjectRecord, maxBullets: number): st
       const s = part.trim();
       if (!s || isLikelyTechStackLine(s)) continue;
       // Split accidental "TechStackShipped..." concatenation if still present
-      const cleaned = s.replace(
-        /^.*?(?:Tailwind CSS|Web Speech API|AI Agents|Multi-Agent|Vite)\s*(?=(?:Shipped|Built|Designed|Implemented|Trained|Engineered)\b)/i,
-        ''
-      ).trim();
+      const cleaned = s
+        .replace(
+          /^.*?(?:Tailwind CSS|Web Speech API|AI Agents|Multi-Agent|Vite)\s*(?=(?:Shipped|Built|Designed|Implemented|Trained|Engineered)\b)/i,
+          ''
+        )
+        .trim();
       if (cleaned && !isLikelyTechStackLine(cleaned)) {
         rawLines.push(cleaned);
       }
@@ -202,17 +303,20 @@ function extractCleanProjectBullets(proj: ProjectRecord, maxBullets: number): st
   pushLines(proj.oneLineSummary);
 
   const deduped = deduplicateBullets(rawLines);
-  // Sort quantified bullets higher while preserving narrative order for ties
+  // Rank bullets by quantification + JD relevance while preserving narrative order for ties
   const scored = deduped.map((b, idx) => ({
     bullet: b,
     idx,
-    quant: scoreBulletQuantification(b),
+    score:
+      scoreBulletQuantification(b) * 2 +
+      (requirements ? scoreBulletJdRelevance(b, requirements) : 0),
   }));
-  scored.sort((a, b) => (b.quant !== a.quant ? b.quant - a.quant : a.idx - b.idx));
+  scored.sort((a, b) => (b.score !== a.score ? b.score - a.score : a.idx - b.idx));
 
+  const usedVerbs = new Set<string>();
   return scored
     .slice(0, maxBullets)
-    .map((item, idx) => ensureStrongBulletVerb(item.bullet, idx))
+    .map((item, idx) => ensureStrongBulletVerb(item.bullet, idx, usedVerbs))
     .filter(Boolean);
 }
 
@@ -390,7 +494,6 @@ export class DocumentGeneratorService {
   private readonly documentsRootDir: string;
   private readonly renderPdfFn?: HtmlToPdfRenderFn;
   private readonly fetchFn?: typeof fetch;
-  private ollamaReachableCache: { url: string; ok: boolean; checkedAt: number } | null = null;
 
   constructor(options: {
     db: AutoApplyDb;
@@ -422,38 +525,10 @@ export class DocumentGeneratorService {
   }
 
   private async getActiveLlmIfReady(): Promise<LlmProvider | null> {
-    const settings = this.settingsStore.getSettings();
-    const providerId = settings.activeProvider;
-    if (providerId === 'gemini' && !this.settingsStore.getSecret('gemini_api_key')) {
-      return null;
-    }
-    if (providerId === 'groq' && !this.settingsStore.getSecret('groq_api_key')) {
-      return null;
-    }
-    if (providerId === 'ollama') {
-      const now = Date.now();
-      const url = settings.ollamaBaseUrl;
-      if (
-        this.ollamaReachableCache &&
-        this.ollamaReachableCache.url === url &&
-        now - this.ollamaReachableCache.checkedAt < 15_000
-      ) {
-        if (!this.ollamaReachableCache.ok) return null;
-      } else {
-        try {
-          const res = await (this.fetchFn ?? fetch)(`${url.replace(/\/+$/, '')}/api/tags`, {
-            method: 'GET',
-            signal: AbortSignal.timeout(500),
-          });
-          this.ollamaReachableCache = { url, ok: res.ok, checkedAt: now };
-          if (!res.ok) return null;
-        } catch {
-          this.ollamaReachableCache = { url, ok: false, checkedAt: now };
-          return null;
-        }
-      }
-    }
-    return createLlmProvider(providerId, this.settingsStore, { logger: this.logger });
+    return resolveReadyLlmProvider(this.settingsStore, {
+      logger: this.logger,
+      fetchFn: this.fetchFn,
+    });
   }
 
   private hydrateVersionRow(row: typeof documentVersionsTable.$inferSelect): DocumentVersionRecord {
@@ -630,31 +705,39 @@ export class DocumentGeneratorService {
       matchedTruthfulSkills.length > 0 ? matchedTruthfulSkills : orderedSkills
     ).slice(0, passNumber >= 2 ? 7 : 5);
 
-    // Craft a crisp, cohesive, recruiter-grade summary — NEVER prepend robotic "with 1 years" prefixes or truncate mid-sentence
+    // Craft a sharp, recruiter-grade 2-3 sentence summary tailored to the target role (zero fabrication)
     const baseSummary = profile.summary.replace(/\s+/g, ' ').trim();
+    const missingFromBase = focusSkills.filter(
+      (sk) => !baseSummary.toLowerCase().includes(sk.toLowerCase())
+    );
+    const verifiedAddonTerms = Array.from(
+      new Set([...(passNumber >= 2 ? verifiedMissingTerms : []), ...missingFromBase])
+    ).slice(0, 5);
+
     let summary = '';
     if (baseSummary.length >= 60) {
-      const verifiedAddon =
-        passNumber >= 2 && verifiedMissingTerms.length > 0
-          ? ` Core technical strengths include ${verifiedMissingTerms.slice(0, 5).join(', ')}.`
-          : focusSkills.length >= 2 && !focusSkills.every((s) => baseSummary.toLowerCase().includes(s.toLowerCase()))
-            ? ` Core stack: ${focusSkills.slice(0, 5).join(', ')}.`
+      const tailoredTail =
+        verifiedAddonTerms.length >= 2
+          ? ` Hands-on expertise across ${verifiedAddonTerms.join(', ')} aligned with ${jobTitle} engineering workflows.`
+          : verifiedAddonTerms.length === 1
+            ? ` Experienced with ${verifiedAddonTerms[0]} in production software delivery.`
             : '';
       summary = truncateAtSentenceBoundary(
-        `${baseSummary}${verifiedAddon}`,
-        compactPass ? 390 : 580
+        `${baseSummary}${tailoredTail}`,
+        compactPass ? 340 : 460
       );
     } else {
       const yearsPhrase =
         !level.isFresherOrEntry && level.candidateYears >= 2
-          ? ` with ${level.candidateYears} years of hands-on engineering experience`
+          ? ` with ${level.candidateYears}+ years of production engineering experience`
           : level.graduationYear
             ? ` (Class of ${level.graduationYear})`
             : '';
-      const rawFallback = `${headline}${yearsPhrase} focused on building reliable production software${
-        focusSkills.length > 0 ? ` with ${focusSkills.join(', ')}` : ''
-      }.`;
-      summary = truncateAtSentenceBoundary(rawFallback, compactPass ? 340 : 480);
+      const topProjectRef = projects[0] ? ` Proven delivery on systems including ${cleanProjectTitle(projects[0].title)}.` : '';
+      const rawFallback = `${headline}${yearsPhrase} focused on shipping reliable, scalable software${
+        focusSkills.length > 0 ? ` using ${focusSkills.slice(0, 6).join(', ')}` : ''
+      }.${topProjectRef}`;
+      summary = truncateAtSentenceBoundary(rawFallback, compactPass ? 320 : 440);
     }
 
     const expLimit = compactPass ? 2 : 3;
@@ -663,9 +746,12 @@ export class DocumentGeneratorService {
       .slice(0, expLimit)
       .map((exp) => {
         const cleanBullets = deduplicateBullets(exp.bullets);
-        const prioritizedBullets = [...cleanBullets].sort(
-          (a, b) => scoreBulletQuantification(b) - scoreBulletQuantification(a)
-        );
+        const prioritizedBullets = [...cleanBullets].sort((a, b) => {
+          const scoreA = scoreBulletQuantification(a) * 2 + scoreBulletJdRelevance(a, requirements);
+          const scoreB = scoreBulletQuantification(b) * 2 + scoreBulletJdRelevance(b, requirements);
+          return scoreB - scoreA;
+        });
+        const usedVerbs = new Set<string>();
         return {
           id: exp.id,
           company: exp.company,
@@ -676,7 +762,7 @@ export class DocumentGeneratorService {
           current: exp.current,
           bullets: prioritizedBullets
             .slice(0, bulletLimit)
-            .map((b, idx) => ensureStrongBulletVerb(b, idx))
+            .map((b, idx) => ensureStrongBulletVerb(b, idx, usedVerbs))
             .filter(Boolean),
         };
       });
@@ -736,7 +822,7 @@ export class DocumentGeneratorService {
           techStackTags: cleanTags,
           githubUrl: proj.githubUrl,
           demoUrl: proj.demoUrl,
-          bullets: extractCleanProjectBullets(proj, projBulletLimit),
+          bullets: extractCleanProjectBullets(proj, projBulletLimit, requirements),
         };
       })
       .filter((p) => p.title.length >= 2 && p.bullets.length > 0);
@@ -882,12 +968,14 @@ export class DocumentGeneratorService {
     priorViolations: string[];
   }): Promise<TailoredResumeContent> {
     const prompt = [
-      `Tailor the candidate's summary, skill priority order, and STAR/impact bullets for "${params.jobTitle}" at ${params.company}.`,
-      `STRICT RULES:`,
-      `- NEVER invent or add any skill, employer, title, degree, date, or metric/number not present in BASE_RESUME.`,
-      `- Write a crisp, recruiter-ready 2–3 sentence summary (45–70 words) with complete sentences — never truncate mid-sentence.`,
-      `- Integrate exact JD keywords ONLY where they truthfully reflect existing experience/projects.`,
-      `- Write punchy XYZ/STAR impact bullets led by strong past-tense action verbs; NEVER output raw tech-stack lists as bullets or duplicate bullets.`,
+      `You are a Principal Engineering Hiring Manager & Executive Resume Writer (Google / Stripe / Overleaf Jake's Resume standard).`,
+      `Rewrite the candidate's summary, skill ordering, and experience/project bullets specifically for "${params.jobTitle}" at ${params.company}.`,
+      `GOOGLE XYZ FORMULA & EXECUTIVE RULES:`,
+      `1. ZERO FABRICATION: NEVER invent or add any skill, tool, employer, title, degree, date, or metric/number not explicitly present in BASE_RESUME.`,
+      `2. SUMMARY (42–65 words, 2–3 crisp sentences): Open with the candidate's engineering identity tailored to "${params.jobTitle}", weave 4–6 exact JD-matching verified skills naturally, and highlight their strongest verified impact. No clichés ("passionate", "hardworking", "team player").`,
+      `3. GOOGLE XYZ BULLETS: Rewrite every bullet using "Accomplished [X], as measured by [Y] (preserve exact verified numbers from BASE_RESUME), by doing [Z] (specific architecture/tech)".`,
+      `4. SCANNABILITY: Keep each bullet crisp (16–32 words, 1–2 lines max). Start every bullet with a DISTINCT strong past-tense action verb (Architected, Engineered, Built, Optimized, Automated, Delivered, Scaled, Designed, Implemented, Shipped). NEVER repeat the same opening verb within a role/project.`,
+      `5. NATURAL JD ALIGNMENT: Mirror exact terminology from JD_REQUIREMENTS where truthfully supported by BASE_RESUME. Never output raw tech-stack lists as bullets or duplicate ideas.`,
       params.customInstructions ? `User instructions: ${params.customInstructions}` : '',
       params.priorFixes.length > 0
         ? `ATS fixes to address: ${params.priorFixes.join(' | ')}`
@@ -929,24 +1017,32 @@ export class DocumentGeneratorService {
       if (!mergedSkills.includes(s)) mergedSkills.push(s);
     }
 
+    const polishLlmBullets = (raw: string[], limit: number): string[] => {
+      const usedVerbs = new Set<string>();
+      return deduplicateBullets(raw)
+        .slice(0, limit)
+        .map((b, idx) => ensureStrongBulletVerb(b, idx, usedVerbs))
+        .filter(Boolean);
+    };
+
     return {
       ...params.baseResume,
       summary: parsed.summary.trim()
-        ? truncateAtSentenceBoundary(parsed.summary.trim(), 580)
+        ? truncateAtSentenceBoundary(parsed.summary.trim(), 480)
         : params.baseResume.summary,
       skills: mergedSkills,
       experience: params.baseResume.experience.map((exp) => ({
         ...exp,
         bullets:
           (expMap.get(exp.id)?.length ?? 0) > 0
-            ? deduplicateBullets(expMap.get(exp.id)!).slice(0, 4)
+            ? polishLlmBullets(expMap.get(exp.id)!, 4)
             : exp.bullets,
       })),
       projects: params.baseResume.projects.map((proj) => ({
         ...proj,
         bullets:
           (projMap.get(proj.projectId)?.length ?? 0) > 0
-            ? deduplicateBullets(projMap.get(proj.projectId)!).slice(0, 3)
+            ? polishLlmBullets(projMap.get(proj.projectId)!, 3)
             : proj.bullets,
       })),
     };

@@ -1,5 +1,29 @@
 import type { NextFunction, Request, Response } from 'express';
 
+export class HttpDomainError extends Error {
+  readonly statusCode: number;
+
+  constructor(message: string, statusCode: number) {
+    super(message);
+    this.name = 'HttpDomainError';
+    this.statusCode = statusCode;
+  }
+}
+
+export class BadRequestError extends HttpDomainError {
+  constructor(message: string) {
+    super(message, 400);
+    this.name = 'BadRequestError';
+  }
+}
+
+export class NotFoundError extends HttpDomainError {
+  constructor(message: string) {
+    super(message, 404);
+    this.name = 'NotFoundError';
+  }
+}
+
 export interface RateLimitRule {
   name: string;
   windowMs: number;
@@ -105,6 +129,12 @@ export const GLOBAL_API_RATE_LIMIT: RateLimitRule = {
   maxRequests: 240,
 };
 
+export const POLLING_API_RATE_LIMIT: RateLimitRule = {
+  name: 'api_polling',
+  windowMs: 60 * 1000, // 1 minute
+  maxRequests: 600,
+};
+
 export const AUTH_RATE_LIMITED_CHANNELS = new Set<string>([
   'auth:login',
   'auth:register',
@@ -125,13 +155,82 @@ export const EXPENSIVE_IPC_CHANNELS = new Set<string>([
   'llm:generate',
 ]);
 
+export const POLLING_IPC_CHANNELS = new Set<string>([
+  'apply:getAutonomousStatus',
+  'apply:listQueue',
+  'discovery:getProgress',
+  'autopilot:getStatus',
+  'autopilot:listTasks',
+  'notifications:list',
+  'dashboard:getSummary',
+  'setup:getStatus',
+]);
+
+export const SESSION_COOKIE_NAME = 'aa_session';
+export const SESSION_COOKIE_MAX_AGE_SECONDS = 7 * 24 * 60 * 60; // 7 days
+
+/**
+ * Extracts client IP strictly from Express's trust-proxy-validated `req.ip`
+ * or socket address (never trusting a raw spoofable `x-forwarded-for` header).
+ */
 export function extractClientIp(req: Request): string {
-  const xff = req.headers['x-forwarded-for'];
-  if (typeof xff === 'string' && xff.trim()) {
-    const first = xff.split(',')[0]?.trim();
-    if (first) return first;
-  }
   return req.ip || req.socket?.remoteAddress || 'unknown';
+}
+
+export function parseCookies(cookieHeader?: string): Record<string, string> {
+  const result: Record<string, string> = {};
+  if (!cookieHeader) return result;
+  for (const part of cookieHeader.split(';')) {
+    const eqIdx = part.indexOf('=');
+    if (eqIdx <= 0) continue;
+    const key = part.slice(0, eqIdx).trim();
+    const rawVal = part.slice(eqIdx + 1).trim();
+    if (!key) continue;
+    try {
+      result[key] = decodeURIComponent(rawVal);
+    } catch {
+      result[key] = rawVal;
+    }
+  }
+  return result;
+}
+
+export function isHttpsRequest(req: Request): boolean {
+  return (
+    Boolean(req.secure) ||
+    String(req.headers['x-forwarded-proto'] ?? '')
+      .toLowerCase()
+      .split(',')
+      .some((p) => p.trim() === 'https')
+  );
+}
+
+export function buildSessionCookieHeader(token: string, secure: boolean): string {
+  const parts = [
+    `${SESSION_COOKIE_NAME}=${encodeURIComponent(token)}`,
+    'HttpOnly',
+    'SameSite=Strict',
+    'Path=/',
+    `Max-Age=${SESSION_COOKIE_MAX_AGE_SECONDS}`,
+  ];
+  if (secure) {
+    parts.push('Secure');
+  }
+  return parts.join('; ');
+}
+
+export function buildClearSessionCookieHeader(secure: boolean): string {
+  const parts = [
+    `${SESSION_COOKIE_NAME}=`,
+    'HttpOnly',
+    'SameSite=Strict',
+    'Path=/',
+    'Max-Age=0',
+  ];
+  if (secure) {
+    parts.push('Secure');
+  }
+  return parts.join('; ');
 }
 
 export function isAllowedOrigin(params: {
@@ -164,7 +263,10 @@ export function isAllowedOrigin(params: {
       if (h.trim()) allowedHosts.add(h.trim().toLowerCase());
     }
   }
-  if (params.appUrl) {
+  if (
+    params.appUrl &&
+    !/^(MY_|YOUR_|CHANGE|REPLACE|<|EXAMPLE_|PLACEHOLDER)/i.test(params.appUrl.trim())
+  ) {
     try {
       allowedHosts.add(new URL(params.appUrl).host.toLowerCase());
     } catch {
@@ -189,12 +291,7 @@ export function applySecurityHeaders(req: Request, res: Response, next: NextFunc
   res.setHeader('Cross-Origin-Opener-Policy', 'same-origin-allow-popups');
   res.setHeader('X-Permitted-Cross-Domain-Policies', 'none');
 
-  const isHttps =
-    req.secure ||
-    String(req.headers['x-forwarded-proto'] ?? '')
-      .toLowerCase()
-      .includes('https');
-  if (isHttps) {
+  if (isHttpsRequest(req)) {
     res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
   }
 
@@ -203,7 +300,7 @@ export function applySecurityHeaders(req: Request, res: Response, next: NextFunc
   const csp = [
     "default-src 'self'",
     "base-uri 'self'",
-    "object-src 'none'",
+    "object-src 'self' blob:",
     "form-action 'self'",
     "script-src 'self' 'unsafe-inline' https://accounts.google.com https://apis.google.com",
     "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
@@ -222,17 +319,20 @@ export function applySecurityHeaders(req: Request, res: Response, next: NextFunc
   next();
 }
 
+const UNIX_INTERNAL_PATH_RE =
+  /(^|[\s("'`])(\/(?:home|Users|var|tmp|mnt|app|etc|opt|root|usr|srv|private|Volumes)(?:\/[a-zA-Z0-9._@+-]+)+)/g;
+const WINDOWS_INTERNAL_PATH_RE = /[A-Za-z]:\\(?:[^\\\s"']+\\){1,}[^\s"']*/g;
+
 /**
  * Prevents leaking internal filesystem paths, SQLite internals, or raw stack traces
- * to HTTP clients on unexpected 5xx server failures.
+ * to HTTP clients while preserving legitimate http:// and https:// URLs in messages.
  */
 export function sanitizeApiErrorMessage(error: unknown, statusCode: number): string {
   const raw = error instanceof Error ? error.message : String(error ?? 'Request failed');
 
-  // Keep user-facing 4xx validation / auth errors readable, still stripping filesystem paths
   const withoutPaths = raw
-    .replace(/(?:\/[a-zA-Z0-9._-]+){3,}/g, '[internal-path]')
-    .replace(/[A-Za-z]:\\(?:[^\\\s]+\\){2,}[^\s]*/g, '[internal-path]')
+    .replace(UNIX_INTERNAL_PATH_RE, '$1[internal-path]')
+    .replace(WINDOWS_INTERNAL_PATH_RE, '[internal-path]')
     .replace(/\s+at\s+\S+\s+\([^)]+\)/g, '')
     .trim();
 
@@ -246,4 +346,34 @@ export function sanitizeApiErrorMessage(error: unknown, statusCode: number): str
   }
 
   return withoutPaths || 'Request failed. Please try again.';
+}
+
+export function resolveHttpStatusForError(error: unknown): number {
+  if (error instanceof HttpDomainError) {
+    return error.statusCode;
+  }
+  if (
+    error &&
+    typeof error === 'object' &&
+    'statusCode' in error &&
+    typeof (error as { statusCode?: unknown }).statusCode === 'number'
+  ) {
+    return (error as { statusCode: number }).statusCode;
+  }
+  if (error instanceof Error) {
+    if (error.name === 'IpcValidationError' || error.name === 'ZodError') {
+      return 400;
+    }
+    if (/\bnot found\b|\bdoes not exist\b/i.test(error.message)) {
+      return 404;
+    }
+    if (
+      /\bprovide\b.+\bor\b|\bcannot be empty\b|\bplaceholder\b|\bunsupported\b|\bmust be\b|\binvalid\b/i.test(
+        error.message
+      )
+    ) {
+      return 400;
+    }
+  }
+  return 500;
 }

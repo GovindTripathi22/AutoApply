@@ -116,7 +116,7 @@ export function AutoApplyProgressPanel({
                 className="inline-flex items-center gap-1 text-amber-600 dark:text-amber-400 font-semibold hover:underline cursor-pointer"
               >
                 <AlertTriangle className="h-3 w-3" />
-                {totalNeedsReview} needs review — Open Link
+                {totalNeedsReview} quick answer needed
               </button>
             )}
             {status.failedCount > 0 && (
@@ -175,13 +175,15 @@ export function AutoApplyProgressPanel({
                     onClick={onOpenNeedsReview}
                     className="inline-flex items-center gap-1 text-xs font-semibold text-amber-600 dark:text-amber-400 hover:underline cursor-pointer"
                   >
-                    Review &amp; Open Link
+                    Quick Answer
                     <ExternalLink className="h-3 w-3" />
                   </button>
                 ) : res.outcome === 'applied' || res.outcome === 'dry_run' ? (
                   <span className="text-emerald-600 dark:text-emerald-400 font-medium">
-                    {res.outcome === 'dry_run' ? 'Prepared (Preview)' : 'Submitted'}
+                    {res.outcome === 'dry_run' ? 'Prepared (Preview)' : 'Auto-Submitted'}
                   </span>
+                ) : res.outcome === 'skipped' ? (
+                  <span className="text-[var(--muted-foreground)]">Auto-skipped (external login)</span>
                 ) : (
                   <span className="text-[var(--muted-foreground)] capitalize">{res.outcome}</span>
                 )}

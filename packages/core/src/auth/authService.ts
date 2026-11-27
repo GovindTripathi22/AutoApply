@@ -19,6 +19,7 @@ import {
   usersTable,
 } from '../db/schema';
 import type { StructuredLogger } from '../logger';
+import { NotFoundError } from '../security/httpSecurity';
 import type { ProfileVaultService } from '../vault/profileService';
 
 const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
@@ -149,21 +150,32 @@ export class AuthService {
     return { token, expiresAt };
   }
 
+  private getConfiguredSetupCode(): string | null {
+    const raw = (process.env.OWNER_SETUP_CODE ?? '').trim();
+    return raw.length > 0 ? raw : null;
+  }
+
   getStatus(): AuthStatus {
     const existing = this.db.select({ id: usersTable.id }).from(usersTable).limit(1).all();
     const hasUsers = existing.length > 0;
     if (hasUsers) {
-      return { hasUsers: true };
+      return { hasUsers: true, setupCodeRequired: false };
     }
     const profile = this.profileVault.getProfile();
     return {
       hasUsers: false,
       suggestedEmail: profile.email || undefined,
       suggestedName: profile.fullName || undefined,
+      setupCodeRequired: Boolean(this.getConfiguredSetupCode()),
     };
   }
 
-  register(params: { fullName: string; email: string; password: string }): AuthSessionResult {
+  register(params: {
+    fullName: string;
+    email: string;
+    password: string;
+    setupCode?: string;
+  }): AuthSessionResult {
     const email = params.email.trim().toLowerCase();
     const fullName = params.fullName.trim();
     if (params.password.length < 8) {
@@ -171,12 +183,24 @@ export class AuthService {
     }
 
     const allUsers = this.db.select({ id: usersTable.id }).from(usersTable).limit(1).all();
-    const allowOpenRegistration = process.env.ALLOW_MULTI_USER_REGISTRATION === 'true';
-    if (allUsers.length > 0 && !allowOpenRegistration) {
+    if (allUsers.length > 0) {
       throw new AuthError(
         'Registration is closed for this private workspace. Please sign in with the owner account.',
         403
       );
+    }
+
+    const expectedSetupCode = this.getConfiguredSetupCode();
+    if (expectedSetupCode) {
+      const provided = (params.setupCode ?? '').trim();
+      const expectedDigest = crypto.createHash('sha256').update(expectedSetupCode).digest();
+      const providedDigest = crypto.createHash('sha256').update(provided).digest();
+      if (!provided || !crypto.timingSafeEqual(expectedDigest, providedDigest)) {
+        throw new AuthError(
+          'A valid owner setup code is required to initialize this workspace.',
+          403
+        );
+      }
     }
 
     const existing = this.db
@@ -188,7 +212,7 @@ export class AuthService {
       throw new AuthError('An account with this email already exists. Please sign in.', 409);
     }
 
-    const role = allUsers.length === 0 ? 'owner' : 'member';
+    const role = 'owner' as const;
 
     const pw = hashSecret(params.password);
     const recoveryKey = generateRecoveryKey();
@@ -451,7 +475,7 @@ export class AuthService {
     } else {
       const job = this.db.select({ id: jobsTable.id }).from(jobsTable).where(eq(jobsTable.id, jobId)).get();
       if (!job) {
-        throw new Error(`Job #${jobId} not found`);
+        throw new NotFoundError(`Job #${jobId} not found`);
       }
       this.db
         .insert(savedJobsTable)

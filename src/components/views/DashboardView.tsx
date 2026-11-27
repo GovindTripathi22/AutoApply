@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { motion } from 'motion/react';
 import {
   AlertTriangle,
@@ -24,8 +24,10 @@ import type {
   WorkspaceStats,
 } from '@autoapply/shared';
 import { ipcClient } from '@/lib/ipcClient';
+import { usePolling } from '@/lib/usePolling';
 import { AutoApplyPreflightModal } from '@/components/AutoApplyPreflightModal';
 import { AutoApplyProgressPanel } from '@/components/AutoApplyProgressPanel';
+import { AutopilotControlCard } from '@/components/AutopilotControlCard';
 import { NeedsReviewModal } from '@/components/NeedsReviewModal';
 import { PlatformConnectionsCard } from '@/components/PlatformConnectionsCard';
 import { Button } from '@/components/ui/button';
@@ -61,9 +63,14 @@ export function DashboardView({
   const [needsReviewItems, setNeedsReviewItems] = useState<ApplyQueueItemRecord[]>([]);
   const [togglingAuto, setTogglingAuto] = useState(false);
   const [actionMsg, setActionMsg] = useState<string | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [reviewModalOpen, setReviewModalOpen] = useState(false);
   const [preflightModalOpen, setPreflightModalOpen] = useState(false);
   const [preflightStatus, setPreflightStatus] = useState<AutoApplyPreflightStatus | null>(null);
+  const lastPollStateRef = useRef<{ running: boolean; processedCount: number }>({
+    running: false,
+    processedCount: 0,
+  });
 
   const loadSnapshot = useCallback(async () => {
     try {
@@ -76,13 +83,18 @@ export function DashboardView({
       setSnapshot(res);
       setSetupStatus(setupRes);
       setAutoStatus(autoRes);
+      lastPollStateRef.current = {
+        running: autoRes.running,
+        processedCount: autoRes.processedCount,
+      };
       setNeedsReviewItems(
         queueRes.items.filter(
           (item) => item.status === 'needs_human' || item.status === 'review_pending'
         )
       );
-    } catch {
-      // Keep previous snapshot on transient read failure
+      setLoadError(null);
+    } catch (err) {
+      setLoadError(err instanceof Error ? err.message : 'Could not refresh dashboard summary.');
     }
   }, []);
 
@@ -90,13 +102,42 @@ export function DashboardView({
     void loadSnapshot();
   }, [loadSnapshot, stats?.jobsCount, stats?.applicationsCount, stats?.skillsCount]);
 
-  useEffect(() => {
-    if (!autoStatus?.running) return;
-    const timer = setInterval(() => {
-      void loadSnapshot();
-    }, 1100);
-    return () => clearInterval(timer);
-  }, [autoStatus?.running, loadSnapshot]);
+  // Lightweight 2s status/queue poll only while Auto-Apply is actively running;
+  // full summary/setup reloads only when running state or processedCount changes.
+  usePolling({
+    enabled: Boolean(autoStatus?.running),
+    intervalMs: 2000,
+    onPoll: async () => {
+      const [autoRes, queueRes] = await Promise.all([
+        ipcClient.invoke('apply:getAutonomousStatus'),
+        ipcClient.invoke('apply:listQueue', { limit: 40 }),
+      ]);
+      setAutoStatus(autoRes);
+      setNeedsReviewItems(
+        queueRes.items.filter(
+          (item) => item.status === 'needs_human' || item.status === 'review_pending'
+        )
+      );
+      setLoadError(null);
+
+      const prev = lastPollStateRef.current;
+      if (prev.running !== autoRes.running || prev.processedCount !== autoRes.processedCount) {
+        lastPollStateRef.current = {
+          running: autoRes.running,
+          processedCount: autoRes.processedCount,
+        };
+        const [res, setupRes] = await Promise.all([
+          ipcClient.invoke('dashboard:getSummary'),
+          ipcClient.invoke('setup:getStatus'),
+        ]);
+        setSnapshot(res);
+        setSetupStatus(setupRes);
+      }
+    },
+    onError: (err) => {
+      setLoadError(err instanceof Error ? err.message : 'Live status refresh paused.');
+    },
+  });
 
   const startAutonomousNow = async () => {
     setTogglingAuto(true);
@@ -143,6 +184,18 @@ export function DashboardView({
     }
   };
 
+  const handleSkipAllPending = async () => {
+    if (needsReviewItems.length === 0) return;
+    await Promise.all(
+      needsReviewItems.map((item) =>
+        ipcClient.invoke('apply:cancel', { queueItemId: item.id }).catch(() => null)
+      )
+    );
+    await loadSnapshot();
+    await onRefreshWorkspace?.();
+    onToast?.('Cleared pending items — Auto-Apply queue is clean.', 'info');
+  };
+
   const todayStats = snapshot?.todayStats ?? {
     jobsDiscoveredToday: 0,
     tailoredToday: 0,
@@ -151,10 +204,7 @@ export function DashboardView({
     interviewsTotal: 0,
   };
 
-  const needsReviewCount = Math.max(
-    needsReviewItems.length,
-    autoStatus?.needsAttentionCount ?? 0
-  );
+  const needsReviewCount = needsReviewItems.length;
   const eligibleCount = setupStatus?.eligibleJobsCount ?? stats?.eligibleJobsCount ?? 0;
   const isReadyForAutoApply = Boolean(
     setupStatus?.readyForAutoApply || (setupStatus?.resumeUploaded && eligibleCount > 0)
@@ -167,6 +217,18 @@ export function DashboardView({
 
   return (
     <div className="space-y-6">
+      {loadError && (
+        <div
+          role="alert"
+          className="rounded-md border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/30 px-4 py-2.5 text-xs text-amber-800 dark:text-amber-200 flex items-center justify-between gap-3"
+        >
+          <span>Could not refresh latest workspace status: {loadError}</span>
+          <Button variant="outline" size="sm" className="h-7 text-xs" onClick={() => void loadSnapshot()}>
+            Retry
+          </Button>
+        </div>
+      )}
+
       {/* Clean Hero Auto-Apply Card */}
       <motion.div
         initial={{ opacity: 0, y: 8 }}
@@ -274,10 +336,9 @@ export function DashboardView({
                     variant="outline"
                     size="default"
                     onClick={() => setReviewModalOpen(true)}
-                    className="border-amber-500/40 text-amber-700 dark:text-amber-300 hover:bg-amber-500/10"
                   >
                     <AlertTriangle className="h-4 w-4 text-amber-500" />
-                    {needsReviewCount} Needs Review
+                    Quick Answer ({needsReviewCount})
                   </Button>
                 )}
               </div>
@@ -337,18 +398,15 @@ export function DashboardView({
 
         <button
           type="button"
-          onClick={() => setReviewModalOpen(true)}
-          className={cn(
-            'aa-card-lift text-left rounded-lg border bg-[var(--card)] p-4 cursor-pointer',
-            needsReviewCount > 0
-              ? 'border-amber-500/40 hover:border-amber-500'
-              : 'border-[var(--border)] hover:border-[var(--accent)]/50'
-          )}
+          onClick={() => onNavigate('applications')}
+          className="aa-card-lift text-left rounded-lg border border-[var(--border)] bg-[var(--card)] p-4 hover:border-[var(--accent)]/50 cursor-pointer"
         >
-          <div className="text-xs font-medium text-[var(--muted-foreground)]">Needs Review</div>
-          <div className="text-2xl font-bold font-mono tabular-nums mt-1">{needsReviewCount}</div>
-          <div className="text-xs text-amber-600 dark:text-amber-400 mt-1">
-            {needsReviewCount > 0 ? 'Click to open links & apply →' : 'Nothing waiting'}
+          <div className="text-xs font-medium text-[var(--muted-foreground)]">Applications Sent</div>
+          <div className="text-2xl font-bold font-mono tabular-nums mt-1">
+            {stats?.applicationsCount ?? todayStats.appliedToday}
+          </div>
+          <div className="text-xs text-emerald-600 dark:text-emerald-400 mt-1">
+            {todayStats.tailoredToday} tailored resumes today
           </div>
         </button>
 
@@ -461,27 +519,34 @@ export function DashboardView({
         <Card className="lg:col-span-6">
           <CardHeader className="flex flex-row items-center justify-between space-y-0">
             <div>
-              <CardTitle>Items Needing Review ({needsReviewItems.length})</CardTitle>
+              <CardTitle>
+                {needsReviewItems.length > 0
+                  ? `Quick Answers Needed (${needsReviewItems.length})`
+                  : 'Recent Auto-Apply Activity'}
+              </CardTitle>
               <CardDescription>
-                External portals where you can open the link and submit with 1 click
+                {needsReviewItems.length > 0
+                  ? 'One-time screening questions saved automatically once answered'
+                  : 'Autonomous tailoring & direct ATS submission log'}
               </CardDescription>
             </div>
-            {needsReviewItems.length > 0 && (
-              <Button variant="outline" size="sm" onClick={() => setReviewModalOpen(true)}>
-                Open All
+            {needsReviewItems.length > 0 ? (
+              <div className="flex items-center gap-2">
+                <Button variant="ghost" size="sm" onClick={() => void handleSkipAllPending()}>
+                  Skip All
+                </Button>
+                <Button variant="outline" size="sm" onClick={() => setReviewModalOpen(true)}>
+                  Answer
+                </Button>
+              </div>
+            ) : (
+              <Button variant="outline" size="sm" onClick={() => onNavigate('applications')}>
+                Resume Studio
               </Button>
             )}
           </CardHeader>
           <CardContent>
-            {needsReviewItems.length === 0 ? (
-              <div className="py-10 text-center space-y-2">
-                <CheckCircle2 className="h-6 w-6 text-emerald-500 mx-auto" />
-                <div className="text-sm font-medium">Nothing waiting for review</div>
-                <p className="text-xs text-[var(--muted-foreground)]">
-                  Click Start Auto-Apply to tailor 90+ ATS resumes and apply automatically.
-                </p>
-              </div>
-            ) : (
+            {needsReviewItems.length > 0 ? (
               <div className="divide-y divide-[var(--border)]">
                 {needsReviewItems.slice(0, 5).map((item) => (
                   <div
@@ -492,7 +557,11 @@ export function DashboardView({
                       <div className="text-xs font-semibold truncate">{item.jobTitle}</div>
                       <div className="text-xs text-[var(--muted-foreground)] truncate">
                         {item.jobCompany}
-                        {item.atsScore ? ` · ${Math.round(item.atsScore)}/100 ATS` : ''}
+                        {item.pendingQuestion?.question
+                          ? ` · ${item.pendingQuestion.question}`
+                          : item.atsScore
+                            ? ` · ${Math.round(item.atsScore)}/100 ATS`
+                            : ''}
                       </div>
                     </div>
                     <Button
@@ -501,15 +570,65 @@ export function DashboardView({
                       className="shrink-0 h-7 text-xs"
                       onClick={() => setReviewModalOpen(true)}
                     >
-                      Review &amp; Open Link
+                      Answer
                     </Button>
                   </div>
                 ))}
+              </div>
+            ) : (autoStatus?.recentResults?.length ?? 0) > 0 ? (
+              <div className="divide-y divide-[var(--border)]">
+                {(autoStatus?.recentResults ?? []).slice(0, 5).map((res) => (
+                  <div
+                    key={`${res.jobId}-${res.timestamp}`}
+                    className="py-2.5 first:pt-0 last:pb-0 flex items-center justify-between gap-3"
+                  >
+                    <div className="min-w-0">
+                      <div className="text-xs font-semibold truncate">{res.title}</div>
+                      <div className="text-xs text-[var(--muted-foreground)] truncate">
+                        {res.company}
+                        {res.atsScore ? ` · ${res.atsScore}/100 ATS` : ''}
+                      </div>
+                    </div>
+                    <span
+                      className={cn(
+                        'text-xs font-medium shrink-0',
+                        res.outcome === 'applied' || res.outcome === 'dry_run'
+                          ? 'text-emerald-600 dark:text-emerald-400'
+                          : 'text-[var(--muted-foreground)]'
+                      )}
+                    >
+                      {res.outcome === 'applied'
+                        ? 'Applied'
+                        : res.outcome === 'dry_run'
+                          ? 'Previewed'
+                          : res.outcome === 'skipped'
+                            ? 'Auto-skipped'
+                            : res.outcome}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            ) : (
+              <div className="py-10 text-center space-y-2">
+                <CheckCircle2 className="h-6 w-6 text-emerald-500 mx-auto" />
+                <div className="text-sm font-medium">Fully autonomous mode ready</div>
+                <p className="text-xs text-[var(--muted-foreground)]">
+                  Click Start Auto-Apply to tailor 90+ ATS resumes and submit directly to matched ATS roles.
+                </p>
               </div>
             )}
           </CardContent>
         </Card>
       </div>
+
+      {/* Background Autopilot Control */}
+      <AutopilotControlCard
+        onRefreshWorkspace={async () => {
+          await loadSnapshot();
+          await onRefreshWorkspace?.();
+        }}
+        onToast={onToast}
+      />
 
       {/* Direct Platform Logins */}
       <PlatformConnectionsCard

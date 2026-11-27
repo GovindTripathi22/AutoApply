@@ -34,7 +34,7 @@ import {
 } from '../db/schema';
 import type { DiscoveryService } from '../discovery/discoveryService';
 import type { DocumentGeneratorService } from '../documents';
-import { createLlmProvider } from '../llm';
+import { createLlmProvider, resolveReadyLlmProvider } from '../llm';
 import type { StructuredLogger } from '../logger';
 import type { AuditAndRateLimiter } from '../rateLimiter';
 import type { SettingsStore } from '../settings';
@@ -568,6 +568,10 @@ export class ApplyEngineService {
     }
     const approvedFinalSubmit = previousFilled.__approved_final_submit__ === 'true';
 
+    const readyLlm = await resolveReadyLlmProvider(this.settingsStore, {
+      logger: this.logger,
+    });
+
     try {
       const runStrategy = async () =>
         strategy.apply({
@@ -589,6 +593,7 @@ export class ApplyEngineService {
             profileVault: this.profileVault,
             rateLimiter: this.rateLimiter,
             llmProviderFactory: () =>
+              readyLlm ??
               createLlmProvider(this.settingsStore.getSettings().activeProvider, this.settingsStore, {
                 logger: this.logger,
               }),
@@ -716,7 +721,11 @@ export class ApplyEngineService {
     screenshots?: ApplyStepScreenshot[]
   ): { processed: boolean; item: ApplyQueueItemRecord } {
     const now = this.nowFn();
-    const canRetry = attemptCount < maxAttempts && !/rate limit|duplicate/i.test(message);
+    const isNonRetryable =
+      /rate limit|duplicate|chromium not found|executable doesn't exist|not configured|outside workspace/i.test(
+        message
+      );
+    const canRetry = attemptCount < maxAttempts && !isNonRetryable;
     const backoffMs = Math.min(300_000, attemptCount * 30_000);
     const nextRunAt = new Date(now.getTime() + backoffMs).toISOString();
 
@@ -737,6 +746,7 @@ export class ApplyEngineService {
     this.logger?.error('apply', `Apply attempt #${attemptCount} failed: ${message}`, {
       queueItemId,
       canRetry,
+      isNonRetryable,
       nextRunAt,
     });
 
@@ -1372,13 +1382,47 @@ export class ApplyEngineService {
       .all()
       .filter((j) => j.hardFilterPassed === 1 && j.status === 'eligible');
 
-    const candidateJobs = eligibleJobs.filter((j) => {
-      const dup = hasDuplicateCompanyRoleApplication(
-        this.db,
-        normalizeCompanyRoleKey(j.company, j.title)
-      );
-      return !dup.duplicate;
-    });
+    const DIRECT_ATS_KEYS = new Set<ApplySourceKey>([
+      'greenhouse',
+      'lever',
+      'ashby',
+      'workable',
+      'email',
+    ]);
+    const BOARD_EASY_KEYS = new Set<ApplySourceKey>([
+      'linkedin',
+      'naukri',
+      'foundit',
+      'instahyre',
+      'wellfound',
+    ]);
+    const getAutoTier = (jobRow: typeof jobsTable.$inferSelect): number => {
+      const src = classifyJobSourceKey({
+        source: jobRow.source,
+        applyUrl: jobRow.applyUrl || jobRow.canonicalUrl,
+        applyMethod: jobRow.applyMethod as ApplyMethod,
+        applyEmail: jobRow.applyEmail ?? '',
+      });
+      if (DIRECT_ATS_KEYS.has(src)) return 0;
+      if (BOARD_EASY_KEYS.has(src)) return 1;
+      return 2;
+    };
+
+    const candidateJobs = eligibleJobs
+      .filter((j) => {
+        const dup = hasDuplicateCompanyRoleApplication(
+          this.db,
+          normalizeCompanyRoleKey(j.company, j.title)
+        );
+        return !dup.duplicate;
+      })
+      .sort((a, b) => {
+        const tierDiff = getAutoTier(a) - getAutoTier(b);
+        if (tierDiff !== 0) return tierDiff;
+        const scoreDiff = (b.matchScore ?? 0) - (a.matchScore ?? 0);
+        if (scoreDiff !== 0) return scoreDiff;
+        return b.id - a.id;
+      });
 
     const maxJobs = options?.maxJobs ?? candidateJobs.length;
     const targetJobs = candidateJobs.slice(0, maxJobs);
@@ -1540,12 +1584,40 @@ export class ApplyEngineService {
             .set({ status: 'applied' })
             .where(eq(jobsTable.id, job.id))
             .run();
-        } else if (item.status === 'needs_human') {
-          outcome = 'needs_human';
-          this.autonomousState.needsAttentionCount += 1;
-          msg =
-            item.humanPrompt ||
-            'Your 90+ ATS resume is ready — click Review to open the application link.';
+        } else if (item.status === 'review_pending' || item.status === 'needs_human') {
+          const isRealUnansweredQuestion =
+            item.status === 'needs_human' &&
+            Boolean(item.pendingQuestion) &&
+            item.pendingQuestion?.fieldType !== 'confirm_submit';
+
+          if (isRealUnansweredQuestion) {
+            outcome = 'needs_human';
+            this.autonomousState.needsAttentionCount += 1;
+            msg =
+              item.pendingQuestion?.question
+                ? `Needs one-time answer: ${item.pendingQuestion.question}`
+                : item.humanPrompt || 'One quick answer needed to continue.';
+          } else {
+            // Auto-skip unautomatable external portals / CAPTCHA walls in autonomous mode so
+            // Auto-Apply keeps progressing without piling up confusing "Needs Review" blockers.
+            const skipReason = item.lastError
+              ? `External verification wall (${item.lastError}) — auto-skipped; tailored resume saved.`
+              : 'External portal requires direct browser sign-in — auto-skipped; tailored resume saved.';
+            this.db
+              .update(applyQueueTable)
+              .set({
+                status: 'cancelled',
+                humanPrompt: null,
+                pendingQuestionJson: null,
+                lastError: skipReason,
+                updatedAt: this.nowFn().toISOString(),
+                completedAt: this.nowFn().toISOString(),
+              })
+              .where(eq(applyQueueTable.id, item.id))
+              .run();
+            outcome = 'skipped';
+            msg = skipReason;
+          }
         } else if (item.status === 'cancelled') {
           outcome = 'skipped';
           msg = item.lastError || processed.blockedReason || 'Skipped by safety rail.';
@@ -1680,8 +1752,8 @@ export class ApplyEngineService {
         ? `Custom application submitted (ATS ${Math.round(doc.atsScore)}/100).`
         : finalItem.status === 'dry_run'
           ? `Custom application verified in preview mode (ATS ${Math.round(doc.atsScore)}/100).`
-          : finalItem.status === 'needs_human'
-            ? finalItem.humanPrompt || 'Form prepared; needs quick confirmation in Apply Queue.'
+          : finalItem.status === 'needs_human' || finalItem.status === 'review_pending'
+            ? finalItem.humanPrompt || 'Tailored resume ready; external portal requires direct submission.'
             : finalItem.lastError || processed.blockedReason || 'Application queued.';
 
     return {

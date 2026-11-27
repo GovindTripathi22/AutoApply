@@ -1,4 +1,4 @@
-import { and, eq } from 'drizzle-orm';
+import { and, count, eq } from 'drizzle-orm';
 import type { SemanticSearchResult } from '@autoapply/shared';
 import type { AutoApplyDb } from '../db/client';
 import { embeddingsTable, projectsTable, skillsTable } from '../db/schema';
@@ -14,12 +14,19 @@ export function cosineSimilarity(a: number[], b: number[]): number {
   let normA = 0;
   let normB = 0;
   for (let i = 0; i < a.length; i++) {
-    dot += a[i] * b[i];
-    normA += a[i] * a[i];
-    normB += b[i] * b[i];
+    const ai = a[i];
+    const bi = b[i];
+    if (!Number.isFinite(ai) || !Number.isFinite(bi)) {
+      return 0;
+    }
+    dot += ai * bi;
+    normA += ai * ai;
+    normB += bi * bi;
   }
   const denom = Math.sqrt(normA) * Math.sqrt(normB);
-  return denom === 0 ? 0 : dot / denom;
+  if (!Number.isFinite(denom) || denom === 0) return 0;
+  const sim = dot / denom;
+  return Number.isFinite(sim) ? sim : 0;
 }
 
 /**
@@ -259,17 +266,20 @@ export class EmbeddingService {
         .map((s) => [s.id, s])
     );
 
+    let mismatchedCount = 0;
     const scored: SemanticSearchResult[] = [];
     for (const row of rows) {
       let vec: number[] = [];
       try {
-        vec = JSON.parse(row.vectorJson) as number[];
+        const parsed = JSON.parse(row.vectorJson);
+        if (!Array.isArray(parsed)) continue;
+        vec = parsed as number[];
       } catch {
         continue;
       }
 
       let score = 0;
-      if (row.model === 'local-bow-128') {
+      if (row.model === 'local-bow-128' && vec.length === queryLocalVec.length) {
         score = cosineSimilarity(queryLocalVec, vec);
       } else if (
         queryProviderVec &&
@@ -278,7 +288,8 @@ export class EmbeddingService {
       ) {
         score = cosineSimilarity(queryProviderVec.vector, vec);
       } else {
-        // Fallback comparison against stored sourceText if provider switched
+        mismatchedCount += 1;
+        // Safe deterministic fallback when provider/model/dimensions changed
         score = cosineSimilarity(
           queryLocalVec,
           computeLocalDeterministicEmbedding(row.sourceText, 128)
@@ -310,10 +321,55 @@ export class EmbeddingService {
       }
     }
 
+    if (mismatchedCount > 0) {
+      this.logger?.info(
+        'embeddings',
+        `Detected ${mismatchedCount} stored vector(s) from a different embedding model/dimension; used deterministic fallback. Re-index recommended.`
+      );
+    }
+
     return scored.sort((a, b) => b.score - a.score).slice(0, limit);
   }
 
+  getReindexStatus(): {
+    needsReindex: boolean;
+    totalCount: number;
+    mismatchedCount: number;
+    activeProvider: string;
+    expectedModel: string;
+    distinctModels: string[];
+  } {
+    const settings = this.settingsStore.getSettings();
+    const expectedModel =
+      settings.activeProvider === 'gemini' && this.settingsStore.getSecret('gemini_api_key')
+        ? settings.geminiEmbedModel
+        : settings.activeProvider === 'ollama'
+          ? settings.ollamaEmbedModel
+          : 'local-bow-128';
+
+    const rows = this.db
+      .select({
+        model: embeddingsTable.model,
+        dimensions: embeddingsTable.dimensions,
+      })
+      .from(embeddingsTable)
+      .all();
+
+    const distinctModels = Array.from(new Set(rows.map((r) => `${r.model} (${r.dimensions}d)`)));
+    const mismatchedCount = rows.filter((r) => r.model !== expectedModel).length;
+
+    return {
+      needsReindex: mismatchedCount > 0,
+      totalCount: rows.length,
+      mismatchedCount,
+      activeProvider: settings.activeProvider,
+      expectedModel,
+      distinctModels,
+    };
+  }
+
   countEmbeddings(): number {
-    return this.db.select({ id: embeddingsTable.id }).from(embeddingsTable).all().length;
+    const row = this.db.select({ value: count() }).from(embeddingsTable).get();
+    return Number(row?.value ?? 0);
   }
 }

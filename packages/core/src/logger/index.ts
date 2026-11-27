@@ -27,13 +27,43 @@ export function redactSensitive(value: unknown): unknown {
 export class StructuredLogger {
   private readonly logFilePath: string;
   private readonly maxBufferSize: number;
+  private readonly maxFileBytes: number;
+  private readonly maxBackupFiles: number;
   private buffer: LogEntry[] = [];
 
-  constructor(logFilePath: string, maxBufferSize = 500) {
+  constructor(
+    logFilePath: string,
+    maxBufferSize = 500,
+    options?: { maxFileBytes?: number; maxBackupFiles?: number }
+  ) {
     this.logFilePath = logFilePath;
     this.maxBufferSize = maxBufferSize;
+    this.maxFileBytes = options?.maxFileBytes ?? 5 * 1024 * 1024;
+    this.maxBackupFiles = options?.maxBackupFiles ?? 3;
     fs.mkdirSync(path.dirname(logFilePath), { recursive: true });
     this.hydrateFromFile();
+  }
+
+  private rotateIfNeeded(incomingBytes: number): void {
+    if (this.maxFileBytes <= 0) return;
+    try {
+      if (!fs.existsSync(this.logFilePath)) return;
+      const stat = fs.statSync(this.logFilePath);
+      if (stat.size + incomingBytes < this.maxFileBytes) return;
+
+      for (let idx = this.maxBackupFiles; idx >= 1; idx -= 1) {
+        const src = idx === 1 ? this.logFilePath : `${this.logFilePath}.${idx - 1}`;
+        const dst = `${this.logFilePath}.${idx}`;
+        if (fs.existsSync(src)) {
+          if (idx === this.maxBackupFiles && fs.existsSync(dst)) {
+            fs.unlinkSync(dst);
+          }
+          fs.renameSync(src, dst);
+        }
+      }
+    } catch {
+      // Never crash application logging due to rotation filesystem contention
+    }
   }
 
   getFilePath(): string {
@@ -79,7 +109,9 @@ export class StructuredLogger {
     }
 
     try {
-      fs.appendFileSync(this.logFilePath, `${JSON.stringify(entry)}\n`, 'utf8');
+      const line = `${JSON.stringify(entry)}\n`;
+      this.rotateIfNeeded(Buffer.byteLength(line, 'utf8'));
+      fs.appendFileSync(this.logFilePath, line, 'utf8');
     } catch {
       // Keep buffer operational even if disk append fails
     }

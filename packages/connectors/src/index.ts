@@ -1,6 +1,7 @@
 export * from './types';
 export * from './http';
 export * from './normalize';
+export * from './browserLauncher';
 export * from './atsConnectors';
 export * from './aggregatorConnectors';
 export * from './browserConnectors';

@@ -67,6 +67,31 @@ export class LocalAesSecretEncryptor implements SecretEncryptor {
   }
 }
 
+const PLACEHOLDER_VALUE_RE = /^(MY_|YOUR_|CHANGE|REPLACE|<|EXAMPLE_|PLACEHOLDER|TODO_|INSERT_)/i;
+
+/**
+ * Returns true if a secret or configuration string looks like an unedited template placeholder
+ * (e.g. "MY_GEMINI_API_KEY", "YOUR_API_KEY", "MY_APP_URL", "<token>", "CHANGE_ME").
+ */
+export function isPlaceholderValue(value: string | null | undefined): boolean {
+  if (typeof value !== 'string') return false;
+  const trimmed = value.trim();
+  if (!trimmed) return false;
+  return PLACEHOLDER_VALUE_RE.test(trimmed);
+}
+
+/**
+ * Normalizes a secret/config value, returning null when empty or a template placeholder.
+ */
+export function normalizeConfiguredValue(value: string | null | undefined): string | null {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  if (!trimmed || isPlaceholderValue(trimmed)) {
+    return null;
+  }
+  return trimmed;
+}
+
 export type SecretKeyName =
   | 'gemini_api_key'
   | 'groq_api_key'
@@ -109,12 +134,34 @@ export class SettingsStore {
       return parsed.data;
     }
 
-    this.logger?.warn('settings', 'Invalid persisted settings detected; falling back to defaults');
-    return { ...DEFAULT_APP_SETTINGS };
+    // Per-key repair: keep every valid persisted key and reset only malformed keys
+    const repaired: Record<string, unknown> = { ...DEFAULT_APP_SETTINGS };
+    const repairedKeys: string[] = [];
+    const shape = AppSettingsSchema.shape as Record<string, { safeParse: (v: unknown) => { success: boolean; data?: unknown } }>;
+
+    for (const key of Object.keys(shape)) {
+      const candidate = raw[key];
+      const fieldResult = shape[key].safeParse(candidate);
+      if (fieldResult.success) {
+        repaired[key] = fieldResult.data;
+      } else {
+        repairedKeys.push(key);
+      }
+    }
+
+    this.logger?.warn('settings', 'Repaired invalid persisted settings keys while preserving valid keys', {
+      repairedKeys,
+    });
+
+    const finalParsed = AppSettingsSchema.safeParse(repaired);
+    return finalParsed.success ? finalParsed.data : { ...DEFAULT_APP_SETTINGS };
   }
 
   updateSettings(patch: unknown): AppSettings {
     const validatedPatch = PartialAppSettingsSchema.parse(patch);
+    const existingRows = this.db.select().from(settingsTable).all();
+    const existingSerialized = new Map(existingRows.map((row) => [row.key, row.value]));
+
     const current = this.getSettings();
     const next = AppSettingsSchema.parse({
       ...current,
@@ -130,26 +177,37 @@ export class SettingsStore {
     });
     const now = new Date().toISOString();
 
+    const changedEntries: Array<[string, string]> = [];
     for (const [key, value] of Object.entries(next)) {
-      this.db
-        .insert(settingsTable)
-        .values({
-          key,
-          value: JSON.stringify(value),
-          updatedAt: now,
-        })
-        .onConflictDoUpdate({
-          target: settingsTable.key,
-          set: {
-            value: JSON.stringify(value),
-            updatedAt: now,
-          },
-        })
-        .run();
+      const serialized = JSON.stringify(value);
+      if (existingSerialized.get(key) !== serialized) {
+        changedEntries.push([key, serialized]);
+      }
+    }
+
+    if (changedEntries.length > 0) {
+      this.db.transaction((tx) => {
+        for (const [key, serialized] of changedEntries) {
+          tx.insert(settingsTable)
+            .values({
+              key,
+              value: serialized,
+              updatedAt: now,
+            })
+            .onConflictDoUpdate({
+              target: settingsTable.key,
+              set: {
+                value: serialized,
+                updatedAt: now,
+              },
+            })
+            .run();
+        }
+      });
     }
 
     this.logger?.info('settings', 'Updated workspace settings', {
-      updatedKeys: Object.keys(validatedPatch),
+      updatedKeys: changedEntries.map(([k]) => k),
       activeProvider: next.activeProvider,
     });
 
@@ -160,6 +218,9 @@ export class SettingsStore {
     const trimmed = plaintext.trim();
     if (!trimmed) {
       throw new Error(`Secret "${key}" cannot be empty`);
+    }
+    if (isPlaceholderValue(trimmed)) {
+      throw new Error(`Secret "${key}" looks like an unedited placeholder value. Please paste a real credential.`);
     }
     const ciphertext = this.encryptor.encryptString(trimmed);
     const now = new Date().toISOString();
@@ -198,7 +259,7 @@ export class SettingsStore {
       gmail_access_token: process.env.GMAIL_ACCESS_TOKEN,
       imap_password: process.env.IMAP_PASSWORD,
     };
-    const envFallback = envMap[key];
+    const envFallback = normalizeConfiguredValue(envMap[key]);
 
     const row = this.db
       .select()
@@ -208,7 +269,10 @@ export class SettingsStore {
 
     if (row) {
       try {
-        return this.encryptor.decryptString(row.ciphertext);
+        const decrypted = normalizeConfiguredValue(this.encryptor.decryptString(row.ciphertext));
+        if (decrypted) {
+          return decrypted;
+        }
       } catch (err) {
         this.logger?.error('settings', `Failed to decrypt secret ${key}`, {
           error: err instanceof Error ? err.message : String(err),
@@ -216,7 +280,7 @@ export class SettingsStore {
       }
     }
 
-    return envFallback?.trim() ? envFallback.trim() : null;
+    return envFallback;
   }
 
   deleteSecret(key: SecretKeyName): void {

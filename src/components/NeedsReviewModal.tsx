@@ -183,6 +183,24 @@ export function NeedsReviewModal({ open, onClose, onUpdated }: NeedsReviewModalP
     }
   };
 
+  const handleSkipAll = async () => {
+    if (items.length === 0) return;
+    setBusyId(-1);
+    setStatusMessage(null);
+    try {
+      await Promise.all(
+        items.map((item) =>
+          ipcClient.invoke('apply:cancel', { queueItemId: item.id }).catch(() => null)
+        )
+      );
+      setStatusMessage('Skipped all remaining items.');
+      await loadItems();
+      await onUpdated?.();
+    } finally {
+      setBusyId(null);
+    }
+  };
+
   return (
     <div
       role="dialog"
@@ -196,20 +214,32 @@ export function NeedsReviewModal({ open, onClose, onUpdated }: NeedsReviewModalP
           <div>
             <h2 id="needs-review-title" className="text-base font-semibold flex items-center gap-2">
               <AlertTriangle className="h-4 w-4 text-amber-500" />
-              Needs Quick Review ({items.length})
+              Quick One-Time Answers ({items.length})
             </h2>
             <p className="text-xs text-[var(--muted-foreground)] mt-0.5">
-              Open the external link with your 90+ ATS resume, submit, and mark as applied.
+              Answer any one-time screening question once — it is saved automatically and never asked again.
             </p>
           </div>
-          <button
-            type="button"
-            onClick={onClose}
-            aria-label="Close review modal"
-            className="rounded-md p-1.5 text-[var(--muted-foreground)] hover:bg-[var(--secondary)] hover:text-[var(--foreground)] cursor-pointer"
-          >
-            <X className="h-4 w-4" />
-          </button>
+          <div className="flex items-center gap-2">
+            {items.length > 0 && (
+              <Button
+                variant="ghost"
+                size="sm"
+                disabled={busyId !== null}
+                onClick={() => void handleSkipAll()}
+              >
+                Skip All
+              </Button>
+            )}
+            <button
+              type="button"
+              onClick={onClose}
+              aria-label="Close review modal"
+              className="rounded-md p-1.5 text-[var(--muted-foreground)] hover:bg-[var(--secondary)] hover:text-[var(--foreground)] cursor-pointer"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
         </div>
 
         <div className="flex-1 overflow-y-auto p-6 space-y-4">

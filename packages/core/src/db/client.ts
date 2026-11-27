@@ -25,8 +25,8 @@ export function resolveMigrationsFolder(customFolder?: string): string {
       ? __dirname
       : path.dirname(fileURLToPath(import.meta.url));
   const candidates = [
-    path.resolve(process.cwd(), 'packages/core/src/db/migrations'),
     path.resolve(moduleDir, 'migrations'),
+    path.resolve(process.cwd(), 'packages/core/src/db/migrations'),
   ];
   for (const candidate of candidates) {
     if (fs.existsSync(candidate)) {

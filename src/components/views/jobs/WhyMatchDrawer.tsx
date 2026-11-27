@@ -1,5 +1,12 @@
-import { AlertTriangle, CheckCircle2, Clock, Loader2, RefreshCw, Star, X } from 'lucide-react';
-import { formatRelativePostedTime, type JobStatus, type NormalizedJobRecord } from '@autoapply/shared';
+import { useEffect, useState } from 'react';
+import { AlertTriangle, CheckCircle2, Clock, Globe, Loader2, RefreshCw, Star, X } from 'lucide-react';
+import {
+  formatRelativePostedTime,
+  type JobMatchResult,
+  type JobStatus,
+  type NormalizedJobRecord,
+} from '@autoapply/shared';
+import { ipcClient } from '@/lib/ipcClient';
 import { Button } from '@/components/ui/button';
 
 interface WhyMatchDrawerProps {
@@ -31,10 +38,60 @@ export function WhyMatchDrawer({
   onChangeStatus,
   onCustomApply,
 }: WhyMatchDrawerProps) {
+  const [loadedMatch, setLoadedMatch] = useState<JobMatchResult | null>(null);
+  const [checkingFreshness, setCheckingFreshness] = useState(false);
+  const [freshnessResult, setFreshnessResult] = useState<{
+    isLive: boolean;
+    reason?: string;
+    statusCode?: number;
+  } | null>(null);
+
+  useEffect(() => {
+    setFreshnessResult(null);
+    if (!job) {
+      setLoadedMatch(null);
+      return;
+    }
+    setLoadedMatch(job.matchResult ?? null);
+    let active = true;
+    void ipcClient
+      .invoke('matching:getMatch', { jobId: job.id })
+      .then((res) => {
+        if (active && res.match) {
+          setLoadedMatch(res.match);
+        }
+      })
+      .catch((err) => {
+        console.warn('Could not fetch detailed match record:', err);
+      });
+    return () => {
+      active = false;
+    };
+  }, [job]);
+
   if (!job) return null;
 
-  const match = job.matchResult;
+  const match = loadedMatch ?? job.matchResult;
   const postedLabel = formatRelativePostedTime(job.postedAt, job.discoveredAt);
+
+  const handleCheckFreshness = async () => {
+    setCheckingFreshness(true);
+    try {
+      const res = await ipcClient.invoke('jobs:checkFreshness', { jobId: job.id });
+      setFreshnessResult({
+        isLive: !res.closed,
+        reason: res.message,
+        statusCode: res.httpStatus ?? undefined,
+      });
+    } catch (err) {
+      setFreshnessResult({
+        isLive: false,
+        reason: err instanceof Error ? err.message : 'Freshness check failed.',
+      });
+    } finally {
+      setCheckingFreshness(false);
+    }
+  };
 
   return (
     <div
@@ -69,6 +126,35 @@ export function WhyMatchDrawer({
                   <span aria-hidden="true">·</span>
                   <span className="font-mono">{job.salary}</span>
                 </>
+              )}
+            </div>
+            <div className="mt-2 flex flex-wrap items-center gap-2">
+              <Button
+                variant="outline"
+                size="sm"
+                className="h-7 text-xs"
+                disabled={checkingFreshness}
+                onClick={() => void handleCheckFreshness()}
+              >
+                {checkingFreshness ? (
+                  <Loader2 className="h-3 w-3 animate-spin" />
+                ) : (
+                  <Globe className="h-3 w-3" />
+                )}
+                Check Posting Live
+              </Button>
+              {freshnessResult && (
+                <span
+                  className={
+                    freshnessResult.isLive
+                      ? 'text-xs font-medium text-emerald-600 dark:text-emerald-400'
+                      : 'text-xs font-medium text-amber-600 dark:text-amber-400'
+                  }
+                >
+                  {freshnessResult.isLive
+                    ? `Live${freshnessResult.statusCode ? ` (HTTP ${freshnessResult.statusCode})` : ''}`
+                    : `Closed / Unreachable${freshnessResult.reason ? `: ${freshnessResult.reason}` : ''}`}
+                </span>
               )}
             </div>
           </div>

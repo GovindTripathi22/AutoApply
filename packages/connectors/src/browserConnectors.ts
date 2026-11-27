@@ -1,6 +1,5 @@
-import fs from 'fs';
-import path from 'path';
 import type { Connector, ConnectorQuery, RawJob } from './types';
+import { launchPersistentBrowserContext } from './browserLauncher';
 
 export interface BrowserConnectorSpec {
   id: string;
@@ -33,61 +32,21 @@ export type BrowserScrapeFn = (params: {
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
-function resolveBrowserExecutablePath(defaultPath: string | undefined): string | undefined {
-  if (defaultPath && fs.existsSync(defaultPath)) {
-    return defaultPath;
-  }
-  const candidates = [
-    '/ms-playwright/chrome-headless-shell-linux64/chrome-headless-shell',
-    '/usr/bin/chromium',
-    '/usr/bin/chromium-browser',
-    '/usr/bin/google-chrome',
-    '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
-  ];
-  for (const candidate of candidates) {
-    if (fs.existsSync(candidate)) {
-      return candidate;
-    }
-  }
-  if (fs.existsSync('/ms-playwright')) {
-    try {
-      const entries = fs.readdirSync('/ms-playwright');
-      for (const entry of entries) {
-        const shellPath = path.join(
-          '/ms-playwright',
-          entry,
-          'chrome-headless-shell-linux64',
-          'chrome-headless-shell'
-        );
-        if (fs.existsSync(shellPath)) return shellPath;
-        const fullPath = path.join('/ms-playwright', entry, 'chrome-linux64', 'chrome');
-        if (fs.existsSync(fullPath)) return fullPath;
-      }
-    } catch {
-      // Ignore directory scan errors
-    }
-  }
-  return undefined;
-}
-
 export async function runPlaywrightSearchWithHumanScroll(params: {
   profileDir: string;
   searchUrl: string;
   cardSelector: string;
   loginWallPattern: RegExp;
 }): Promise<BrowserScrapeResult> {
-  const { chromium } = await import('playwright');
-  const resolvedProfile = path.resolve(params.profileDir || './data/playwright-profile');
-  fs.mkdirSync(resolvedProfile, { recursive: true });
-  const executablePath = resolveBrowserExecutablePath(chromium.executablePath());
-
-  const context = await chromium.launchPersistentContext(resolvedProfile, {
-    headless: true,
-    ...(executablePath ? { executablePath } : {}),
-    viewport: { width: 1366, height: 840 },
-    userAgent:
-      'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
-  });
+  const context = await launchPersistentBrowserContext(
+    params.profileDir || './data/playwright-profile',
+    {
+      headless: true,
+      viewport: { width: 1366, height: 840 },
+      userAgent:
+        'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+    }
+  );
 
   try {
     const page = context.pages()[0] ?? (await context.newPage());

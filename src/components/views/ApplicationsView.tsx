@@ -43,9 +43,9 @@ type StudioTab = 'resume' | 'cover_letter' | 'diff' | 'edit';
 type ViewSectionTab = 'studio' | 'queue' | 'tracker';
 
 const TEMPLATE_OPTIONS: Array<{ id: ResumeTemplateId; shortLabel: string; label: string; desc: string }> = [
-  { id: 'classic-ats', shortLabel: 'Classic LaTeX', label: 'Classic LaTeX (Serif)', desc: 'Executive Georgia serif, bolded metrics' },
-  { id: 'modern-ats', shortLabel: 'Modern Executive', label: 'Modern Executive (Sans)', desc: 'Crisp Helvetica/Inter with subtle navy accent' },
-  { id: 'compact-ats', shortLabel: 'Compact Tech', label: 'Compact Tech (Dense)', desc: 'High-density strict 1-page engineering layout' },
+  { id: 'classic-ats', shortLabel: "Jake's LaTeX", label: "Jake's LaTeX (Classic ATS)", desc: 'Overleaf LaTeX serif, small-caps rules, bold metrics' },
+  { id: 'modern-ats', shortLabel: 'Executive Modern', label: 'Executive Modern (Sans)', desc: 'Jobright/Teal style sans with navy left accent' },
+  { id: 'compact-ats', shortLabel: 'Compact 1-Page', label: 'Compact 1-Page Tech', desc: 'High-density strict 1-page engineering layout' },
 ];
 
 export function ApplicationsView({
@@ -63,6 +63,9 @@ export function ApplicationsView({
 
   const [templateId, setTemplateId] = useState<ResumeTemplateId>('classic-ats');
   const [customInstructions, setCustomInstructions] = useState('');
+  const [previewHtml, setPreviewHtml] = useState<string | null>(null);
+  const [previewTemplateId, setPreviewTemplateId] = useState<ResumeTemplateId | null>(null);
+  const [previewLoading, setPreviewLoading] = useState(false);
   const [loading, setLoading] = useState(true);
   const [generating, setGenerating] = useState(false);
   const [savingEdit, setSavingEdit] = useState(false);
@@ -143,6 +146,8 @@ export function ApplicationsView({
   );
 
   useEffect(() => {
+    setPreviewHtml(null);
+    setPreviewTemplateId(null);
     if (!activeVersion) {
       setEditResumeDraft(null);
       setEditSummary('');
@@ -150,11 +155,35 @@ export function ApplicationsView({
       setEditCoverLetter('');
       return;
     }
+    setTemplateId(activeVersion.templateId);
     setEditResumeDraft(activeVersion.resumeContent);
     setEditSummary(activeVersion.resumeContent.summary);
     setEditSkillsCsv(activeVersion.resumeContent.skills.join(', '));
     setEditCoverLetter(activeVersion.coverLetterText);
   }, [activeVersion]);
+
+  const handlePreviewTemplate = async (nextTemplate: ResumeTemplateId) => {
+    setTemplateId(nextTemplate);
+    if (!activeVersion) return;
+    if (nextTemplate === activeVersion.templateId) {
+      setPreviewHtml(null);
+      setPreviewTemplateId(null);
+      return;
+    }
+    setPreviewLoading(true);
+    try {
+      const rendered = await ipcClient.invoke('documents:renderPreviewHtml', {
+        versionId: activeVersion.id,
+        templateId: nextTemplate,
+      });
+      setPreviewHtml(rendered.resumeHtml);
+      setPreviewTemplateId(nextTemplate);
+    } catch (err) {
+      setNotice(err instanceof Error ? err.message : String(err));
+    } finally {
+      setPreviewLoading(false);
+    }
+  };
 
   const handleGenerate = async (overrideTemplate?: ResumeTemplateId) => {
     if (!selectedJobId) return;
@@ -257,17 +286,35 @@ export function ApplicationsView({
     setQueuingApply(true);
     setNotice(null);
     try {
+      if (!activeVersion.approved) {
+        await ipcClient.invoke('documents:approveVersion', { versionId: activeVersion.id });
+      }
       const item = await ipcClient.invoke('apply:enqueue', {
         jobId: selectedJobId,
         documentVersionId: activeVersion.id,
+        mode: 'auto',
         dryRun,
-        priority: 60,
+        priority: 80,
+      });
+      const processed = await ipcClient.invoke('apply:processNext', {
+        queueItemId: item.id,
+        bypassWorkingHours: true,
+        ignoreDelay: true,
       });
       await Promise.all([loadSummaries(), onRefreshStats()]);
-      setSectionTab('queue');
-      setNotice(
-        `Enqueued #${item.id} (${item.sourceKey} · mode: ${item.mode}${item.dryRun ? ' · DRY RUN' : ''}) for ${item.jobCompany}.`
-      );
+      const finalItem = processed.item ?? item;
+      if (finalItem.status === 'succeeded') {
+        setNotice(`Automatically applied to ${finalItem.jobCompany} with your ${activeVersion.atsScore}/100 ATS resume.`);
+      } else if (finalItem.status === 'dry_run') {
+        setNotice(`Dry-run verified for ${finalItem.jobCompany} (${Object.keys(finalItem.filledFields ?? {}).length} fields mapped).`);
+      } else {
+        setSectionTab('queue');
+        setNotice(
+          finalItem.humanPrompt ||
+            finalItem.lastError ||
+            `Queued #${finalItem.id} for ${finalItem.jobCompany}.`
+        );
+      }
     } catch (err) {
       setNotice(err instanceof Error ? err.message : String(err));
     } finally {
@@ -488,7 +535,7 @@ export function ApplicationsView({
                             ) : (
                               <Send className="h-3.5 w-3.5" />
                             )}
-                            Queue Apply
+                            Auto-Apply Now
                           </Button>
                         </>
                       )}
@@ -504,7 +551,7 @@ export function ApplicationsView({
                       </span>
                       <Select
                         value={templateId}
-                        onChange={(e) => setTemplateId(e.target.value as ResumeTemplateId)}
+                        onChange={(e) => void handlePreviewTemplate(e.target.value as ResumeTemplateId)}
                         aria-label="ATS Resume Template"
                       >
                         {TEMPLATE_OPTIONS.map((t) => (
@@ -644,14 +691,43 @@ export function ApplicationsView({
                     <div className="grid grid-cols-1 xl:grid-cols-12 gap-5 items-start">
                       {/* WYSIWYG Executive ATS-Safe Resume Sheet Preview */}
                       <div className="xl:col-span-7">
-                        {activeVersion.resumeHtml ? (
-                          <div className="bg-white border border-[var(--border)] rounded-md shadow-xs overflow-hidden">
-                            <iframe
-                              title="Tailored ATS Resume Preview"
-                              srcDoc={activeVersion.resumeHtml}
-                              sandbox="allow-same-origin"
-                              className="w-full h-[880px] bg-white border-0 block"
-                            />
+                        {(previewHtml || activeVersion.resumeHtml) ? (
+                          <div className="rounded-lg border border-[var(--border)] bg-slate-100/90 dark:bg-slate-900/70 p-3 sm:p-4 space-y-2.5">
+                            {previewTemplateId && previewTemplateId !== activeVersion.templateId && (
+                              <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-[var(--accent)]/40 bg-[var(--card)] px-3 py-2 text-xs">
+                                <span className="text-[var(--foreground)]">
+                                  Live HTML preview in{' '}
+                                  <strong className="font-mono">{previewTemplateId}</strong> (PDF still{' '}
+                                  <span className="font-mono">{activeVersion.templateId}</span>).
+                                </span>
+                                <Button
+                                  variant="accent"
+                                  size="sm"
+                                  disabled={generating}
+                                  onClick={() => void handleGenerate(previewTemplateId)}
+                                >
+                                  {generating ? (
+                                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                                  ) : (
+                                    <RefreshCw className="h-3.5 w-3.5" />
+                                  )}
+                                  Save PDF in This Layout
+                                </Button>
+                              </div>
+                            )}
+                            <div className="bg-white rounded shadow-md ring-1 ring-black/5 overflow-hidden relative">
+                              {previewLoading && (
+                                <div className="absolute inset-0 z-10 flex items-center justify-center bg-white/70">
+                                  <Loader2 className="h-5 w-5 animate-spin text-[var(--accent)]" />
+                                </div>
+                              )}
+                              <iframe
+                                title="Tailored ATS Resume Preview"
+                                srcDoc={previewHtml ?? activeVersion.resumeHtml ?? ''}
+                                sandbox="allow-same-origin"
+                                className="w-full h-[940px] bg-white border-0 block"
+                              />
+                            </div>
                           </div>
                         ) : (
                           <div className="bg-white text-neutral-900 border border-[var(--border)] rounded-md p-6 shadow-xs space-y-4 text-xs leading-relaxed">
@@ -762,18 +838,21 @@ export function ApplicationsView({
                             {/* 1-Click Template Switcher */}
                             <div className="pt-2 border-t border-[var(--border)] space-y-1.5">
                               <div className="flex items-center justify-between text-[11px] text-[var(--muted-foreground)]">
-                                <span>1-Click Executive Layout</span>
-                                <span className="font-mono">{activeVersion.templateId}</span>
+                                <span>1-Click Layout Preview</span>
+                                <span className="font-mono">
+                                  {previewTemplateId ?? activeVersion.templateId}
+                                </span>
                               </div>
                               <div className="grid grid-cols-3 gap-1.5">
                                 {TEMPLATE_OPTIONS.map((t) => {
-                                  const isCurrent = activeVersion.templateId === t.id;
+                                  const isCurrent =
+                                    (previewTemplateId ?? activeVersion.templateId) === t.id;
                                   return (
                                     <button
                                       key={t.id}
                                       type="button"
-                                      disabled={generating}
-                                      onClick={() => void handleGenerate(t.id)}
+                                      disabled={generating || previewLoading}
+                                      onClick={() => void handlePreviewTemplate(t.id)}
                                       className={`px-2 py-1.5 rounded text-[11px] font-medium border transition-colors cursor-pointer ${
                                         isCurrent
                                           ? 'border-[var(--accent)] bg-[var(--accent)] text-[var(--accent-foreground)]'

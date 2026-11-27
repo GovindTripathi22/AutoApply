@@ -32,11 +32,13 @@ export function AuthScreen({ onAuthenticated }: AuthScreenProps) {
   const [mode, setMode] = useState<AuthMode>('login');
   const [initializing, setInitializing] = useState(true);
   const [hasUsers, setHasUsers] = useState(false);
+  const [setupCodeRequired, setSetupCodeRequired] = useState(false);
 
   const [fullName, setFullName] = useState('');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
+  const [setupCode, setSetupCode] = useState('');
   const [recoveryKeyInput, setRecoveryKeyInput] = useState('');
   const [showPassword, setShowPassword] = useState(false);
 
@@ -58,6 +60,7 @@ export function AuthScreen({ onAuthenticated }: AuthScreenProps) {
       .then((status) => {
         if (!active) return;
         setHasUsers(status.hasUsers);
+        setSetupCodeRequired(Boolean(status.setupCodeRequired));
         if (!status.hasUsers) {
           setMode('register');
           if (status.suggestedName) setFullName(status.suggestedName);
@@ -66,8 +69,9 @@ export function AuthScreen({ onAuthenticated }: AuthScreenProps) {
           setMode('login');
         }
       })
-      .catch(() => {
+      .catch((err) => {
         if (!active) return;
+        console.warn('Could not load auth status:', err);
         setMode('login');
       })
       .finally(() => {
@@ -135,10 +139,16 @@ export function AuthScreen({ onAuthenticated }: AuthScreenProps) {
     setSubmitting(true);
     try {
       if (mode === 'register') {
+        if (setupCodeRequired && !setupCode.trim()) {
+          setError('Please enter the owner setup code configured on the server.');
+          setSubmitting(false);
+          return;
+        }
         const res = await ipcClient.invoke('auth:register', {
           fullName: fullName.trim(),
           email: trimmedEmail,
           password,
+          ...(setupCode.trim() ? { setupCode: setupCode.trim() } : {}),
         });
         setAuthToken(res.token);
         if (res.recoveryKey) {
@@ -347,9 +357,24 @@ export function AuthScreen({ onAuthenticated }: AuthScreenProps) {
                           id="auth-full-name"
                           type="text"
                           autoComplete="name"
-                          placeholder="Govind Tiwari"
+                          placeholder="Your full name"
                           value={fullName}
                           onChange={(e) => setFullName(e.target.value)}
+                          required
+                        />
+                      </div>
+                    )}
+
+                    {mode === 'register' && setupCodeRequired && (
+                      <div className="space-y-1.5">
+                        <Label htmlFor="auth-setup-code">Owner Setup Code</Label>
+                        <Input
+                          id="auth-setup-code"
+                          type="password"
+                          autoComplete="off"
+                          placeholder="Enter server OWNER_SETUP_CODE"
+                          value={setupCode}
+                          onChange={(e) => setSetupCode(e.target.value)}
                           required
                         />
                       </div>

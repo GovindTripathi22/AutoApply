@@ -29,6 +29,7 @@ import {
   type InboxWeeklyAnalytics,
 } from '@autoapply/shared';
 import { ipcClient } from '@/lib/ipcClient';
+import { usePolling } from '@/lib/usePolling';
 import {
   getWorkspaceAccessToken,
   initWorkspaceAuth,
@@ -267,14 +268,14 @@ export function InboxView({ settings, onRefreshStats, onExportCsv }: InboxViewPr
   );
 
   // Foreground periodic polling matching user's configured interval (default 5 min)
-  useEffect(() => {
-    if (!settings.inboxPollEnabled) return;
-    const ms = Math.max(60_000, settings.inboxPollMinutes * 60_000);
-    const id = window.setInterval(() => {
-      void handleSyncNow(true);
-    }, ms);
-    return () => window.clearInterval(id);
-  }, [settings.inboxPollEnabled, settings.inboxPollMinutes, handleSyncNow]);
+  usePolling({
+    enabled: Boolean(settings.inboxPollEnabled),
+    intervalMs: Math.max(60_000, settings.inboxPollMinutes * 60_000),
+    onPoll: () => handleSyncNow(true),
+    onError: (err) => {
+      console.warn('Background inbox sync failed:', err);
+    },
+  });
 
   // Escape key closes open modals
   useEffect(() => {

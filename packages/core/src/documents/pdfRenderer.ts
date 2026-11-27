@@ -1,7 +1,14 @@
 import fs from 'fs';
 import path from 'path';
 import { PDFParse } from 'pdf-parse';
+import {
+  ChromiumNotFoundError,
+  launchBrowser,
+  resolveChromiumExecutablePath,
+} from '@autoapply/connectors';
 import type { StructuredLogger } from '../logger';
+
+export { resolveChromiumExecutablePath };
 
 export interface RenderedPdfVerification {
   pdfPath: string;
@@ -16,44 +23,6 @@ export type HtmlToPdfRenderFn = (params: {
   format?: 'Letter' | 'A4';
 }) => Promise<Buffer>;
 
-export function resolveChromiumExecutablePath(
-  defaultPath: string | undefined
-): string | undefined {
-  if (defaultPath && fs.existsSync(defaultPath)) {
-    return defaultPath;
-  }
-  const candidates = [
-    '/ms-playwright/chrome-headless-shell-linux64/chrome-headless-shell',
-    '/usr/bin/chromium',
-    '/usr/bin/chromium-browser',
-    '/usr/bin/google-chrome',
-  ];
-  for (const candidate of candidates) {
-    if (fs.existsSync(candidate)) {
-      return candidate;
-    }
-  }
-  if (fs.existsSync('/ms-playwright')) {
-    try {
-      const entries = fs.readdirSync('/ms-playwright');
-      for (const entry of entries) {
-        const shellPath = path.join(
-          '/ms-playwright',
-          entry,
-          'chrome-headless-shell-linux64',
-          'chrome-headless-shell'
-        );
-        if (fs.existsSync(shellPath)) return shellPath;
-        const fullPath = path.join('/ms-playwright', entry, 'chrome-linux64', 'chrome');
-        if (fs.existsSync(fullPath)) return fullPath;
-      }
-    } catch {
-      // Ignore directory scan errors
-    }
-  }
-  return undefined;
-}
-
 /**
  * Renders an HTML document to PDF using Playwright headless Chromium and
  * verifies reading-order text extraction + page count using `pdf-parse`.
@@ -63,22 +32,15 @@ export async function renderHtmlToPdfWithPlaywright(params: {
   outputPath: string;
   format?: 'Letter' | 'A4';
 }): Promise<Buffer> {
-  const { chromium } = await import('playwright');
-  const executablePath = resolveChromiumExecutablePath(chromium.executablePath());
   let browser;
   try {
-    browser = await chromium.launch({
-      headless: true,
-      ...(executablePath ? { executablePath } : {}),
-    });
+    browser = await launchBrowser({ headless: true });
   } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    if (/executable doesn't exist|browserType\.launch|ENOENT|cannot find|failed to launch/i.test(msg)) {
-      throw new Error(
-        'PDF rendering requires headless Chromium. Run "npx playwright install chromium" on the host and try again.'
-      );
+    if (err instanceof ChromiumNotFoundError) {
+      throw err;
     }
-    throw new Error('Unable to launch headless browser for PDF generation. Check server logs for details.');
+    const msg = err instanceof Error ? err.message : String(err);
+    throw new Error(`Unable to launch headless browser for PDF generation: ${msg}`);
   }
   try {
     const page = await browser.newPage();

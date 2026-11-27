@@ -1,6 +1,8 @@
 import fs from 'fs';
 import path from 'path';
+import type { BrowserContext } from 'playwright';
 import { eq } from 'drizzle-orm';
+import { launchPersistentBrowserContext } from '@autoapply/connectors';
 import type {
   PlatformConnectionKey,
   PlatformConnectionRecord,
@@ -74,6 +76,7 @@ export class PlatformAuthService {
   private readonly discoveryService: DiscoveryService;
   private readonly rateLimiter: AuditAndRateLimiter;
   private readonly logger?: StructuredLogger;
+  private activeLoginContext: BrowserContext | null = null;
 
   constructor(options: {
     db: AutoApplyDb;
@@ -88,6 +91,20 @@ export class PlatformAuthService {
     this.rateLimiter = options.rateLimiter;
     this.logger = options.logger;
     this.ensureDefaults();
+  }
+
+  async closeActiveLoginBrowser(): Promise<void> {
+    const ctx = this.activeLoginContext;
+    this.activeLoginContext = null;
+    if (ctx) {
+      try {
+        await ctx.close();
+      } catch (err) {
+        this.logger?.warn('platforms', 'Failed closing previous platform login browser', {
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
   }
 
   private ensureDefaults(): void {
@@ -153,18 +170,37 @@ export class PlatformAuthService {
 
     // If running locally on a desktop with a graphical display (Electron / local dev), launch persistent Playwright browser so cookies are captured automatically.
     if (this.hasGraphicalDisplay()) {
+      await this.closeActiveLoginBrowser();
       try {
-        const { chromium } = await import('playwright');
-        const ctx = await chromium.launchPersistentContext(profileDir, {
+        const ctx = await launchPersistentBrowserContext(profileDir, {
           headless: false,
           viewport: { width: 1200, height: 820 },
         });
+        this.activeLoginContext = ctx;
+        ctx.on('close', () => {
+          if (this.activeLoginContext === ctx) {
+            this.activeLoginContext = null;
+          }
+        });
         const page = ctx.pages()[0] ?? (await ctx.newPage());
-        await page.goto(spec.loginUrl, { waitUntil: 'domcontentloaded', timeout: 15_000 }).catch(() => {});
+        try {
+          await page.goto(spec.loginUrl, { waitUntil: 'domcontentloaded', timeout: 15_000 });
+        } catch (navErr) {
+          this.logger?.warn('platforms', `Initial navigation to ${spec.loginUrl} timed out or aborted`, {
+            platform,
+            error: navErr instanceof Error ? navErr.message : String(navErr),
+          });
+        }
         launchedNativeBrowser = true;
         message = `Launched persistent browser window for ${spec.label}. Sign in there and click "I'm Signed In" to verify.`;
-      } catch {
+      } catch (err) {
         launchedNativeBrowser = false;
+        const reason = err instanceof Error ? err.message : String(err);
+        this.logger?.warn('platforms', `Could not launch native login browser for ${spec.label}`, {
+          platform,
+          error: reason,
+        });
+        message = `Could not launch local browser (${reason}). Open ${spec.loginUrl} in your browser or run "npx playwright install chromium", then click "I'm Signed In".`;
       }
     }
 
@@ -209,6 +245,9 @@ export class PlatformAuthService {
       throw new Error(`Unsupported platform: ${platform}`);
     }
 
+    // Close login window cleanly so headless apply/discovery does not hit Chromium SingletonLock
+    void this.closeActiveLoginBrowser();
+
     const nowIso = new Date().toISOString();
     const hint = (accountHint ?? '').trim() || `${spec.label} session active`;
 
@@ -227,8 +266,10 @@ export class PlatformAuthService {
     // Auto-enable matching browser discovery connector so newly connected sites start working
     try {
       this.discoveryService.toggleConnector(platform, true);
-    } catch {
-      // Connector id might differ or not exist in minimal tests
+    } catch (err) {
+      this.logger?.debug('platforms', `Skipping auto-toggle for connector ${platform}`, {
+        error: err instanceof Error ? err.message : String(err),
+      });
     }
 
     this.rateLimiter.recordAudit({
@@ -253,6 +294,7 @@ export class PlatformAuthService {
 
   disconnect(platform: PlatformConnectionKey): PlatformConnectionRecord {
     this.ensureDefaults();
+    void this.closeActiveLoginBrowser();
     const nowIso = new Date().toISOString();
 
     this.db
@@ -268,8 +310,10 @@ export class PlatformAuthService {
 
     try {
       this.discoveryService.toggleConnector(platform, false);
-    } catch {
-      // Ignore if connector unavailable
+    } catch (err) {
+      this.logger?.debug('platforms', `Skipping auto-disable for connector ${platform}`, {
+        error: err instanceof Error ? err.message : String(err),
+      });
     }
 
     this.rateLimiter.recordAudit({
