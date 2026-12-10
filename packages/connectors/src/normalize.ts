@@ -81,6 +81,124 @@ export function computeJobHash(canonicalUrl: string, title: string, company: str
   return crypto.createHash('sha256').update(key).digest('hex').slice(0, 32);
 }
 
+export function sanitizeHttpUrl(raw: string): string | null {
+  const cleaned = raw
+    .trim()
+    .replace(/^[\s<("'`[]+/, '')
+    .replace(/[\s>)"'`.,;:\]]+$/, '');
+  if (!cleaned || !/^https?:\/\//i.test(cleaned)) return null;
+  if (/[\s'<>]/.test(cleaned)) return null;
+  try {
+    const parsed = new URL(cleaned);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+    const host = parsed.hostname.toLowerCase();
+    if (!host || !host.includes('.') || !/^[a-z0-9.-]+$/.test(host)) return null;
+    // Reject obvious TLD-glued typos like "planting.spacewe're" or trailing non-TLD words
+    const tld = host.split('.').pop() ?? '';
+    if (tld.length < 2 || tld.length > 24 || !/^[a-z]+$/.test(tld)) return null;
+    return canonicalizeUrl(parsed.toString());
+  } catch {
+    return null;
+  }
+}
+
+export function extractHttpUrlsFromHtml(input: string): string[] {
+  if (!input) return [];
+  const found: string[] = [];
+  const pushValid = (candidate: string | undefined) => {
+    if (!candidate) return;
+    const valid = sanitizeHttpUrl(candidate);
+    if (valid && !found.includes(valid)) {
+      found.push(valid);
+    }
+  };
+
+  if (/<[a-z][\s\S]*>/i.test(input)) {
+    const $ = cheerio.load(input);
+    $('a[href]').each((_, el) => {
+      pushValid($(el).attr('href'));
+    });
+  }
+
+  const plainText = cleanHtmlToText(input);
+  const matches = plainText.match(/https?:\/\/[^\s<>)"'`]+/gi) ?? [];
+  for (const m of matches) {
+    pushValid(m);
+  }
+  return found;
+}
+
+const LOCATION_ALIAS_GROUPS: string[][] = [
+  ['bengaluru', 'bangalore', 'blr'],
+  ['san francisco', 'sf', 'bay area'],
+  ['new york', 'nyc', 'manhattan', 'brooklyn'],
+  ['united states', 'usa', 'us', 'u.s.', 'u.s.a.'],
+  ['united kingdom', 'uk', 'u.k.', 'britain'],
+  ['london', 'uk', 'united kingdom'],
+  ['india', 'bengaluru', 'bangalore', 'mumbai', 'delhi', 'hyderabad', 'pune', 'chennai', 'noida', 'gurgaon', 'gurugram'],
+  ['europe', 'eu', 'emea'],
+];
+
+export function matchesLocationQuery(
+  jobLocation: string,
+  remoteFlag: boolean,
+  queryLocation?: string,
+  remoteOnly?: boolean
+): boolean {
+  const locLower = (jobLocation || '').toLowerCase().trim();
+  const isRemote =
+    remoteFlag || /\b(remote|anywhere|worldwide|distributed|global|work from home|wfh)\b/i.test(locLower);
+
+  if (remoteOnly && !isRemote) {
+    return false;
+  }
+
+  const rawQuery = (queryLocation ?? '').trim().toLowerCase();
+  if (!rawQuery || /^(any|anywhere|all|worldwide|global)$/i.test(rawQuery)) {
+    return true;
+  }
+
+  if (/^remote$/i.test(rawQuery)) {
+    return isRemote;
+  }
+
+  // A worldwide / anywhere / unspecified-remote job is open to candidates from any location
+  if (
+    /\b(worldwide|anywhere|global|all\s+countries|international)\b/i.test(locLower) ||
+    locLower === 'remote' ||
+    locLower === 'remote (worldwide)' ||
+    locLower === 'remote - global'
+  ) {
+    return true;
+  }
+
+  const tokens = rawQuery
+    .split(/[,;/|]+/)
+    .map((t) => t.trim())
+    .filter((t) => t.length >= 2);
+  if (tokens.length === 0) return true;
+
+  const expanded = new Set<string>(tokens);
+  for (const token of tokens) {
+    for (const group of LOCATION_ALIAS_GROUPS) {
+      if (group.includes(token)) {
+        for (const alias of group) expanded.add(alias);
+      }
+    }
+  }
+
+  for (const candidate of expanded) {
+    if (candidate.length <= 2) {
+      const re = new RegExp(`\\b${candidate.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`, 'i');
+      if (re.test(locLower)) return true;
+    } else if (locLower.includes(candidate)) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
 export function cleanHtmlToText(input: string): string {
   if (!input) return '';
   const hasHtml = /<[a-z][\s\S]*>/i.test(input);
@@ -94,18 +212,25 @@ export function cleanHtmlToText(input: string): string {
 
   const $ = cheerio.load(input);
   $('script, style, noscript').remove();
+  $('br').replaceWith('\n');
+  $('a').each((_, el) => {
+    $(el).before(' ');
+    $(el).after(' ');
+  });
   $('li').each((_, el) => {
     const text = $(el).text().trim();
     if (text) $(el).replaceWith(`\n- ${text}\n`);
   });
-  $('p, br, div, h1, h2, h3, h4, tr').each((_, el) => {
-    $(el).append('\n');
+  $('p, div, h1, h2, h3, h4, tr, section, article').each((_, el) => {
+    $(el).before('\n');
+    $(el).after('\n');
   });
 
   return $.text()
     .replace(/\r\n/g, '\n')
     .replace(/[ \t]+/g, ' ')
     .replace(/\n[ \t]+/g, '\n')
+    .replace(/[ \t]+\n/g, '\n')
     .replace(/\n{3,}/g, '\n\n')
     .trim();
 }

@@ -123,6 +123,13 @@ export class InboxTrackerService {
   private readonly fetchFn?: typeof fetch;
   private readonly sendEmailFn?: EmailSendFn;
   private readonly onNativeNotification?: (alert: InboxNotificationAlert) => void;
+  private onEmailIngested?: (email: {
+    fromEmail: string;
+    fromDomain: string;
+    subject: string;
+    bodyText: string;
+    inReplyTo?: string | null;
+  }) => void;
   private pollTimer: NodeJS.Timeout | null = null;
   private pollingActive = false;
 
@@ -148,6 +155,18 @@ export class InboxTrackerService {
     this.fetchFn = options.fetchFn;
     this.sendEmailFn = options.sendEmailFn;
     this.onNativeNotification = options.onNativeNotification;
+  }
+
+  setOnEmailIngested(
+    handler: (email: {
+      fromEmail: string;
+      fromDomain: string;
+      subject: string;
+      bodyText: string;
+      inReplyTo?: string | null;
+    }) => void
+  ): void {
+    this.onEmailIngested = handler;
   }
 
   startPolling(): void {
@@ -450,6 +469,22 @@ export class InboxTrackerService {
       })
       .returning()
       .get();
+
+    if (this.onEmailIngested) {
+      try {
+        this.onEmailIngested({
+          fromEmail: input.fromEmail,
+          fromDomain,
+          subject: input.subject,
+          bodyText: input.bodyText,
+          inReplyTo: input.threadId ?? null,
+        });
+      } catch (err) {
+        this.logger?.warn('inbox', 'Outreach sequence inbound signal handler failed', {
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
 
     // Update linked application status + timeline
     if (linked.applicationId && linked.jobId) {
@@ -1452,15 +1487,18 @@ export class InboxTrackerService {
       let applied = 0;
       let responses = 0;
       let interviews = 0;
+      let offers = 0;
       for (const app of submittedApps) {
         const ts = Date.parse(app.submittedAt ?? app.updatedAt);
-        if (!Number.isNaN(ts) && ts >= startMs && ts < endMs) {
+        const inBucket = i === 0 ? ts >= startMs && ts <= endMs : ts >= startMs && ts < endMs;
+        if (!Number.isNaN(ts) && inBucket) {
           applied++;
           if (isResponseStatus(app.status) || app.emailsCount > 0) responses++;
           if (isInterviewStatus(app.status)) interviews++;
+          if (app.status === 'offer') offers++;
         }
       }
-      weeklySeries.push({ weekLabel, applied, responses, interviews });
+      weeklySeries.push({ weekLabel, applied, responses, interviews, offers });
     }
 
     return {

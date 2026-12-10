@@ -5,6 +5,10 @@ import path from 'path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { createServerApp } from '../../../../server';
 import { isReadOnlyIpcChannel } from '../../../../src/lib/ipcClient';
+import {
+  buildClearSessionCookieHeader,
+  buildSessionCookieHeader,
+} from '../security/httpSecurity';
 
 async function startTestServer(options?: { trustProxy?: number }) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'autoapply-http-test-'));
@@ -245,5 +249,25 @@ describe('Phase 2: Sessions, Cookies, Status Codes & Server Hardening', () => {
     expect(isReadOnlyIpcChannel('documents:generate')).toBe(false);
     expect(isReadOnlyIpcChannel('auth:register')).toBe(false);
     expect(isReadOnlyIpcChannel('settings:update')).toBe(false);
+  });
+
+  it('emits HttpOnly SameSite=None Secure Partitioned cookies over HTTPS and SameSite=Strict over HTTP', () => {
+    const httpsCookie = buildSessionCookieHeader('tok_test_1234567890', true);
+    expect(httpsCookie).toContain('HttpOnly');
+    expect(httpsCookie).toContain('SameSite=None');
+    expect(httpsCookie).toContain('Secure');
+    expect(httpsCookie).toContain('Partitioned');
+
+    const httpCookie = buildSessionCookieHeader('tok_test_1234567890', false);
+    expect(httpCookie).toContain('HttpOnly');
+    expect(httpCookie).toContain('SameSite=Strict');
+    expect(httpCookie).not.toContain('Secure');
+    expect(httpCookie).not.toContain('Partitioned');
+
+    const clearHttps = buildClearSessionCookieHeader(true);
+    expect(clearHttps).toContain('Max-Age=0');
+    expect(clearHttps).toContain('SameSite=None');
+    expect(clearHttps).toContain('Secure');
+    expect(clearHttps).toContain('Partitioned');
   });
 });

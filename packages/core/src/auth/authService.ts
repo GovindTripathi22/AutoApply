@@ -1,6 +1,8 @@
 import crypto from 'crypto';
+import type Database from 'better-sqlite3';
 import { desc, eq, lt } from 'drizzle-orm';
 import type {
+  AdminLoginEventType,
   AppNotificationRecord,
   AuthSessionResult,
   AuthStatus,
@@ -21,8 +23,14 @@ import {
 import type { StructuredLogger } from '../logger';
 import { NotFoundError } from '../security/httpSecurity';
 import type { ProfileVaultService } from '../vault/profileService';
+import {
+  formatUserLoginId,
+  generateSessionLoginId,
+  getAuthorizedAdminEmail,
+  isAuthorizedAdminEmail,
+} from './adminGuard';
 
-const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
+const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
 const RATE_LIMIT_WINDOW_MS = 15 * 60 * 1000; // 15 minutes
 const MAX_AUTH_ATTEMPTS = 10;
 
@@ -76,16 +84,20 @@ function sanitizeCsvCell(value: string | number | null | undefined): string {
 
 export class AuthService {
   private readonly db: AutoApplyDb;
+  private readonly sqlite?: Database.Database;
   private readonly profileVault: ProfileVaultService;
   private readonly logger?: StructuredLogger;
   private readonly failedAttempts = new Map<string, number[]>();
+  private readonly lastTouchByUser = new Map<number, number>();
 
   constructor(options: {
     db: AutoApplyDb;
+    sqlite?: Database.Database;
     profileVault: ProfileVaultService;
     logger?: StructuredLogger;
   }) {
     this.db = options.db;
+    this.sqlite = options.sqlite;
     this.profileVault = options.profileVault;
     this.logger = options.logger;
   }
@@ -117,18 +129,75 @@ export class AuthService {
     this.failedAttempts.delete(key);
   }
 
+  private readUserMeta(userId: number): { loginId: string; isSuspended: boolean } {
+    if (!this.sqlite) {
+      return { loginId: formatUserLoginId(userId), isSuspended: false };
+    }
+    try {
+      const meta = this.sqlite
+        .prepare('SELECT login_id, COALESCE(is_suspended, 0) AS is_suspended FROM users WHERE id = ?')
+        .get(userId) as { login_id: string | null; is_suspended: number } | undefined;
+      return {
+        loginId: meta?.login_id?.trim() || formatUserLoginId(userId),
+        isSuspended: Boolean(meta?.is_suspended),
+      };
+    } catch {
+      return { loginId: formatUserLoginId(userId), isSuspended: false };
+    }
+  }
+
+  recordLoginEvent(params: {
+    userId: number | null;
+    loginId: string;
+    email: string;
+    fullName?: string;
+    eventType: AdminLoginEventType;
+    ipAddress?: string;
+    userAgent?: string;
+  }): void {
+    if (!this.sqlite) return;
+    try {
+      this.sqlite
+        .prepare(
+          `INSERT INTO user_login_events
+            (user_id, login_id, email, full_name, event_type, ip_address, user_agent, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+        )
+        .run(
+          params.userId,
+          params.loginId,
+          params.email,
+          params.fullName ?? '',
+          params.eventType,
+          (params.ipAddress ?? '').slice(0, 120),
+          (params.userAgent ?? '').slice(0, 260),
+          new Date().toISOString()
+        );
+    } catch {
+      // Never block authentication if audit telemetry table is unavailable
+    }
+  }
+
   private toPublicUser(row: typeof usersTable.$inferSelect): AuthUser {
+    const meta = this.readUserMeta(row.id);
+    const isAdmin = isAuthorizedAdminEmail(row.email);
     return {
       id: row.id,
       email: row.email,
       fullName: row.fullName,
-      role: row.role === 'owner' ? 'owner' : 'member',
+      role: row.role === 'owner' || isAdmin ? 'owner' : 'member',
+      isAdmin,
+      loginId: meta.loginId,
+      isSuspended: meta.isSuspended,
       lastLoginAt: row.lastLoginAt ?? null,
       createdAt: row.createdAt,
     };
   }
 
-  private createSession(userId: number): { token: string; expiresAt: string } {
+  private createSession(
+    userId: number,
+    meta?: { ipAddress?: string; userAgent?: string }
+  ): { token: string; expiresAt: string; sessionLoginId: string } {
     const nowIso = new Date().toISOString();
     // Clean expired sessions opportunistically
     this.db.delete(authSessionsTable).where(lt(authSessionsTable.expiresAt, nowIso)).run();
@@ -136,6 +205,7 @@ export class AuthService {
     const token = crypto.randomBytes(32).toString('hex');
     const tokenHash = hashSessionToken(token);
     const expiresAt = new Date(Date.now() + SESSION_TTL_MS).toISOString();
+    const sessionLoginId = generateSessionLoginId();
 
     this.db
       .insert(authSessionsTable)
@@ -147,7 +217,27 @@ export class AuthService {
       })
       .run();
 
-    return { token, expiresAt };
+    if (this.sqlite) {
+      try {
+        this.sqlite
+          .prepare(
+            'UPDATE auth_sessions SET last_seen_at = ?, ip_address = ?, user_agent = ? WHERE token_hash = ?'
+          )
+          .run(
+            nowIso,
+            (meta?.ipAddress ?? '').slice(0, 120),
+            (meta?.userAgent ?? '').slice(0, 260),
+            tokenHash
+          );
+        this.sqlite
+          .prepare('UPDATE users SET last_active_at = ? WHERE id = ?')
+          .run(nowIso, userId);
+      } catch {
+        // Ignore if optional telemetry columns are unavailable
+      }
+    }
+
+    return { token, expiresAt, sessionLoginId };
   }
 
   private getConfiguredSetupCode(): string | null {
@@ -164,7 +254,7 @@ export class AuthService {
     const profile = this.profileVault.getProfile();
     return {
       hasUsers: false,
-      suggestedEmail: profile.email || undefined,
+      suggestedEmail: profile.email || getAuthorizedAdminEmail() || undefined,
       suggestedName: profile.fullName || undefined,
       setupCodeRequired: Boolean(this.getConfiguredSetupCode()),
     };
@@ -175,32 +265,13 @@ export class AuthService {
     email: string;
     password: string;
     setupCode?: string;
+    ipAddress?: string;
+    userAgent?: string;
   }): AuthSessionResult {
     const email = params.email.trim().toLowerCase();
     const fullName = params.fullName.trim();
     if (params.password.length < 8) {
       throw new AuthError('Password must be at least 8 characters long.', 400);
-    }
-
-    const allUsers = this.db.select({ id: usersTable.id }).from(usersTable).limit(1).all();
-    if (allUsers.length > 0) {
-      throw new AuthError(
-        'Registration is closed for this private workspace. Please sign in with the owner account.',
-        403
-      );
-    }
-
-    const expectedSetupCode = this.getConfiguredSetupCode();
-    if (expectedSetupCode) {
-      const provided = (params.setupCode ?? '').trim();
-      const expectedDigest = crypto.createHash('sha256').update(expectedSetupCode).digest();
-      const providedDigest = crypto.createHash('sha256').update(provided).digest();
-      if (!provided || !crypto.timingSafeEqual(expectedDigest, providedDigest)) {
-        throw new AuthError(
-          'A valid owner setup code is required to initialize this workspace.',
-          403
-        );
-      }
     }
 
     const existing = this.db
@@ -212,7 +283,31 @@ export class AuthService {
       throw new AuthError('An account with this email already exists. Please sign in.', 409);
     }
 
-    const role = 'owner' as const;
+    const allUsers = this.db.select({ id: usersTable.id }).from(usersTable).limit(1).all();
+    const isFirstUser = allUsers.length === 0;
+    const isAdminAccount = isAuthorizedAdminEmail(email);
+
+    if (isFirstUser) {
+      const expectedSetupCode = this.getConfiguredSetupCode();
+      if (expectedSetupCode) {
+        const provided = (params.setupCode ?? '').trim();
+        const expectedDigest = crypto.createHash('sha256').update(expectedSetupCode).digest();
+        const providedDigest = crypto.createHash('sha256').update(provided).digest();
+        if (!provided || !crypto.timingSafeEqual(expectedDigest, providedDigest)) {
+          throw new AuthError(
+            'A valid owner setup code is required to initialize this workspace.',
+            403
+          );
+        }
+      }
+    } else if (process.env.ALLOW_USER_REGISTRATION !== 'true' && !isAdminAccount) {
+      throw new AuthError(
+        'Registration is closed for this private workspace. Please sign in with an existing account.',
+        403
+      );
+    }
+
+    const role: 'owner' | 'member' = isFirstUser || isAdminAccount ? 'owner' : 'member';
 
     const pw = hashSecret(params.password);
     const recoveryKey = generateRecoveryKey();
@@ -236,18 +331,49 @@ export class AuthService {
       .returning()
       .get();
 
-    // Sync profile name/email gently if profile is currently blank
-    const profile = this.profileVault.getProfile();
-    if (!profile.fullName.trim() || !profile.email.trim()) {
-      this.profileVault.saveProfile({
-        ...profile,
-        fullName: profile.fullName.trim() || fullName,
-        email: profile.email.trim() || email,
-      });
+    const permanentLoginId = formatUserLoginId(inserted.id);
+    if (this.sqlite) {
+      try {
+        this.sqlite
+          .prepare('UPDATE users SET login_id = ?, last_active_at = ? WHERE id = ?')
+          .run(permanentLoginId, nowIso, inserted.id);
+      } catch {
+        // Ignore if optional columns are absent
+      }
     }
 
-    const session = this.createSession(inserted.id);
-    this.logger?.info('auth', 'Local account registered', { userId: inserted.id, role });
+    // Sync profile name/email gently if profile is currently blank
+    if (isFirstUser) {
+      const profile = this.profileVault.getProfile();
+      if (!profile.fullName.trim() || !profile.email.trim()) {
+        this.profileVault.saveProfile({
+          ...profile,
+          fullName: profile.fullName.trim() || fullName,
+          email: profile.email.trim() || email,
+        });
+      }
+    }
+
+    const session = this.createSession(inserted.id, {
+      ipAddress: params.ipAddress,
+      userAgent: params.userAgent,
+    });
+
+    this.recordLoginEvent({
+      userId: inserted.id,
+      loginId: `${permanentLoginId} / ${session.sessionLoginId}`,
+      email,
+      fullName,
+      eventType: 'register',
+      ipAddress: params.ipAddress,
+      userAgent: params.userAgent,
+    });
+
+    this.logger?.info('auth', 'Local account registered', {
+      userId: inserted.id,
+      role,
+      isAdmin: isAdminAccount,
+    });
 
     return {
       token: session.token,
@@ -257,7 +383,12 @@ export class AuthService {
     };
   }
 
-  login(params: { email: string; password: string }): AuthSessionResult {
+  login(params: {
+    email: string;
+    password: string;
+    ipAddress?: string;
+    userAgent?: string;
+  }): AuthSessionResult {
     const email = params.email.trim().toLowerCase();
     const rateKey = `login:${email}`;
     this.assertNotRateLimited(rateKey);
@@ -268,7 +399,24 @@ export class AuthService {
       : (verifySecret(params.password, DUMMY_HASH, DUMMY_SALT), false);
     if (!user || !validPassword) {
       this.recordFailure(rateKey);
+      this.recordLoginEvent({
+        userId: user?.id ?? null,
+        loginId: user ? this.readUserMeta(user.id).loginId : 'UNKNOWN',
+        email,
+        fullName: user?.fullName ?? '',
+        eventType: 'failed_login',
+        ipAddress: params.ipAddress,
+        userAgent: params.userAgent,
+      });
       throw new AuthError('Invalid email or password.', 401);
+    }
+
+    const meta = this.readUserMeta(user.id);
+    if (meta.isSuspended && !isAuthorizedAdminEmail(user.email)) {
+      throw new AuthError(
+        'This account has been deactivated by the administrator. Please contact support.',
+        403
+      );
     }
 
     this.clearFailures(rateKey);
@@ -280,7 +428,21 @@ export class AuthService {
       .returning()
       .get();
 
-    const session = this.createSession(user.id);
+    const session = this.createSession(user.id, {
+      ipAddress: params.ipAddress,
+      userAgent: params.userAgent,
+    });
+
+    this.recordLoginEvent({
+      userId: user.id,
+      loginId: `${meta.loginId} / ${session.sessionLoginId}`,
+      email: user.email,
+      fullName: user.fullName,
+      eventType: 'login',
+      ipAddress: params.ipAddress,
+      userAgent: params.userAgent,
+    });
+
     this.logger?.info('auth', 'User signed in', { userId: user.id });
 
     return {
@@ -368,13 +530,69 @@ export class AuthService {
       .where(eq(usersTable.id, session.userId))
       .get();
 
-    return user ? this.toPublicUser(user) : null;
+    if (!user) return null;
+    const publicUser = this.toPublicUser(user);
+    if (publicUser.isSuspended && !publicUser.isAdmin) {
+      return null;
+    }
+    return publicUser;
   }
 
-  logout(rawToken?: string | null): { ok: boolean } {
+  touchSessionActivity(
+    rawToken?: string | null,
+    meta?: { ipAddress?: string; userAgent?: string }
+  ): void {
+    if (!this.sqlite || !rawToken || rawToken.trim().length < 16) return;
+    const user = this.verifySession(rawToken);
+    if (!user) return;
+    const nowMs = Date.now();
+    const lastTouched = this.lastTouchByUser.get(user.id) ?? 0;
+    if (nowMs - lastTouched < 30_000) return;
+    this.lastTouchByUser.set(user.id, nowMs);
+    const nowIso = new Date(nowMs).toISOString();
+    const tokenHash = hashSessionToken(rawToken.trim());
+    try {
+      this.sqlite.prepare('UPDATE users SET last_active_at = ? WHERE id = ?').run(nowIso, user.id);
+      this.sqlite
+        .prepare(
+          `UPDATE auth_sessions
+           SET last_seen_at = ?,
+               ip_address = CASE WHEN ? != '' THEN ? ELSE ip_address END,
+               user_agent = CASE WHEN ? != '' THEN ? ELSE user_agent END
+           WHERE token_hash = ?`
+        )
+        .run(
+          nowIso,
+          (meta?.ipAddress ?? '').slice(0, 120),
+          (meta?.ipAddress ?? '').slice(0, 120),
+          (meta?.userAgent ?? '').slice(0, 260),
+          (meta?.userAgent ?? '').slice(0, 260),
+          tokenHash
+        );
+    } catch {
+      // Ignore optional telemetry update errors
+    }
+  }
+
+  logout(
+    rawToken?: string | null,
+    meta?: { ipAddress?: string; userAgent?: string }
+  ): { ok: boolean } {
     if (rawToken && rawToken.trim().length >= 16) {
+      const user = this.verifySession(rawToken);
       const tokenHash = hashSessionToken(rawToken.trim());
       this.db.delete(authSessionsTable).where(eq(authSessionsTable.tokenHash, tokenHash)).run();
+      if (user) {
+        this.recordLoginEvent({
+          userId: user.id,
+          loginId: user.loginId || formatUserLoginId(user.id),
+          email: user.email,
+          fullName: user.fullName,
+          eventType: 'logout',
+          ipAddress: meta?.ipAddress,
+          userAgent: meta?.userAgent,
+        });
+      }
     }
     return { ok: true };
   }

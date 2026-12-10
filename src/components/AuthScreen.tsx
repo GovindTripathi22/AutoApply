@@ -28,14 +28,47 @@ interface AuthScreenProps {
   onAuthenticated: (user: AuthUser) => void;
 }
 
+const REMEMBERED_ACCOUNT_KEY = 'aa_remembered_account';
+
+function readRememberedAccount(): { email: string; fullName: string } {
+  if (typeof window === 'undefined') return { email: '', fullName: '' };
+  try {
+    const raw = window.localStorage.getItem(REMEMBERED_ACCOUNT_KEY);
+    if (!raw) return { email: '', fullName: '' };
+    const parsed = JSON.parse(raw) as { email?: unknown; fullName?: unknown };
+    return {
+      email: typeof parsed.email === 'string' ? parsed.email.trim() : '',
+      fullName: typeof parsed.fullName === 'string' ? parsed.fullName.trim() : '',
+    };
+  } catch {
+    return { email: '', fullName: '' };
+  }
+}
+
+function saveRememberedAccount(email: string, fullName?: string): void {
+  if (typeof window === 'undefined') return;
+  try {
+    const prev = readRememberedAccount();
+    window.localStorage.setItem(
+      REMEMBERED_ACCOUNT_KEY,
+      JSON.stringify({
+        email: email.trim(),
+        fullName: (fullName ?? prev.fullName).trim(),
+      })
+    );
+  } catch {
+    // Ignore storage quota or private-mode restrictions
+  }
+}
+
 export function AuthScreen({ onAuthenticated }: AuthScreenProps) {
   const [mode, setMode] = useState<AuthMode>('login');
   const [initializing, setInitializing] = useState(true);
   const [hasUsers, setHasUsers] = useState(false);
   const [setupCodeRequired, setSetupCodeRequired] = useState(false);
 
-  const [fullName, setFullName] = useState('');
-  const [email, setEmail] = useState('');
+  const [fullName, setFullName] = useState(() => readRememberedAccount().fullName);
+  const [email, setEmail] = useState(() => readRememberedAccount().email);
   const [password, setPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
   const [setupCode, setSetupCode] = useState('');
@@ -61,12 +94,14 @@ export function AuthScreen({ onAuthenticated }: AuthScreenProps) {
         if (!active) return;
         setHasUsers(status.hasUsers);
         setSetupCodeRequired(Boolean(status.setupCodeRequired));
+        const remembered = readRememberedAccount();
         if (!status.hasUsers) {
           setMode('register');
-          if (status.suggestedName) setFullName(status.suggestedName);
-          if (status.suggestedEmail) setEmail(status.suggestedEmail);
+          if (!remembered.fullName && status.suggestedName) setFullName(status.suggestedName);
+          if (!remembered.email && status.suggestedEmail) setEmail(status.suggestedEmail);
         } else {
           setMode('login');
+          if (!remembered.email && status.suggestedEmail) setEmail(status.suggestedEmail);
         }
       })
       .catch((err) => {
@@ -150,6 +185,7 @@ export function AuthScreen({ onAuthenticated }: AuthScreenProps) {
           password,
           ...(setupCode.trim() ? { setupCode: setupCode.trim() } : {}),
         });
+        saveRememberedAccount(res.user.email, res.user.fullName);
         setAuthToken(res.token);
         if (res.recoveryKey) {
           setPendingSession(res);
@@ -161,6 +197,7 @@ export function AuthScreen({ onAuthenticated }: AuthScreenProps) {
           email: trimmedEmail,
           password,
         });
+        saveRememberedAccount(res.user.email, res.user.fullName);
         setAuthToken(res.token);
         onAuthenticated(res.user);
       } else {
@@ -169,6 +206,7 @@ export function AuthScreen({ onAuthenticated }: AuthScreenProps) {
           recoveryKey: recoveryKeyInput.trim(),
           newPassword: password,
         });
+        saveRememberedAccount(res.user.email, res.user.fullName);
         setAuthToken(res.token);
         if (res.recoveryKey) {
           setPendingSession(res);
@@ -300,7 +338,7 @@ export function AuthScreen({ onAuthenticated }: AuthScreenProps) {
                   </p>
                 </div>
 
-                {mode !== 'reset' && !hasUsers && (
+                {mode !== 'reset' && (
                   <div
                     className="grid grid-cols-2 gap-1 p-1 rounded-lg bg-[var(--secondary)]"
                     role="tablist"
@@ -334,13 +372,6 @@ export function AuthScreen({ onAuthenticated }: AuthScreenProps) {
                     >
                       Create Account
                     </button>
-                  </div>
-                )}
-
-                {mode === 'login' && hasUsers && (
-                  <div className="flex items-center gap-2 rounded-lg border border-[var(--border)] bg-[var(--secondary)]/50 px-3 py-2 text-xs text-[var(--muted-foreground)]">
-                    <ShieldCheck className="h-3.5 w-3.5 shrink-0 text-emerald-600 dark:text-emerald-400" />
-                    <span>Private workspace — owner sign-in only (new signups locked).</span>
                   </div>
                 )}
 

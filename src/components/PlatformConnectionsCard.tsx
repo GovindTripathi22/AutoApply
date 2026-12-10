@@ -97,7 +97,7 @@ export function PlatformConnectionsCard({ compact = false, onUpdated }: Platform
           <CardDescription>
             {connectedCount > 0
               ? `${connectedCount} of ${connections.length} platforms connected`
-              : 'Click Login to sign into LinkedIn, Naukri, Foundit, Instahyre, or Wellfound and link them directly'}
+              : 'Click Login to sign into Work at a Startup (YC), LinkedIn, Naukri, Foundit, Instahyre, or Wellfound'}
           </CardDescription>
         </div>
       </CardHeader>

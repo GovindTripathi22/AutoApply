@@ -19,19 +19,23 @@ function resolveClean(val: string | undefined): string {
 }
 
 const resolvedConfig = {
-  ...firebaseConfig,
   apiKey: resolveClean(import.meta.env.VITE_FIREBASE_API_KEY) || resolveClean(firebaseConfig.apiKey),
   authDomain:
     resolveClean(import.meta.env.VITE_FIREBASE_AUTH_DOMAIN) || resolveClean(firebaseConfig.authDomain),
   projectId:
     resolveClean(import.meta.env.VITE_FIREBASE_PROJECT_ID) || resolveClean(firebaseConfig.projectId),
   appId: resolveClean(import.meta.env.VITE_FIREBASE_APP_ID) || resolveClean(firebaseConfig.appId),
-  oAuthClientId:
-    resolveClean(import.meta.env.VITE_GOOGLE_CLIENT_ID) || resolveClean(firebaseConfig.oAuthClientId),
+  // Never fall back to the original author's OAuth client ID; users must configure their own VITE_GOOGLE_CLIENT_ID.
+  oAuthClientId: resolveClean(import.meta.env.VITE_GOOGLE_CLIENT_ID),
 };
 
 export function isGoogleWorkspaceConfigured(): boolean {
-  return Boolean(resolvedConfig.apiKey && resolvedConfig.authDomain && resolvedConfig.projectId);
+  return Boolean(
+    resolvedConfig.oAuthClientId &&
+      resolvedConfig.apiKey &&
+      resolvedConfig.authDomain &&
+      resolvedConfig.projectId
+  );
 }
 
 let cachedAuth: Auth | null = null;
@@ -92,7 +96,7 @@ export async function signInWithGoogleWorkspace(): Promise<{
   const auth = getWorkspaceAuth();
   if (!auth) {
     throw new Error(
-      'Google Workspace OAuth is not configured. Configure firebase-applet-config.json or set VITE_GOOGLE_CLIENT_ID in .env, or use IMAP/SMTP in Settings.'
+      'Google Workspace OAuth is not configured. Set VITE_GOOGLE_CLIENT_ID (and your Firebase web config) in .env, or configure IMAP/SMTP in Settings.'
     );
   }
   isSigningIn = true;

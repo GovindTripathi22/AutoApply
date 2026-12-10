@@ -319,6 +319,7 @@ Campus Placement Tracker
     const listBefore = await dispatchIpc(runtime, 'platforms:listConnections');
     expect(listBefore.connections.map((c) => c.platform)).toEqual([
       'linkedin',
+      'workatastartup',
       'naukri',
       'foundit',
       'instahyre',

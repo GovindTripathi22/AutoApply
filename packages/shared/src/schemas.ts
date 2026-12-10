@@ -121,6 +121,20 @@ export const AppSettingsSchema = z.object({
   notifyOnAttentionNeeded: z.boolean(),
   notifyOnApplyFailure: z.boolean(),
   dailyApplicationGoal: z.number().int().min(1).max(100).default(5),
+  // Phase 13: Founder Outreach Sequence Settings
+  outreachMode: z.enum(['assisted', 'autonomous']).default('assisted'),
+  outreachWaasDailyCap: z.number().int().min(1).max(50).default(8),
+  outreachLinkedinDailyCap: z.number().int().min(1).max(40).default(8),
+  outreachLinkedinWeeklyCap: z.number().int().min(1).max(100).default(30),
+  outreachEmailDailyCap: z.number().int().min(1).max(100).default(15),
+  linkedinPremium: z.boolean().default(false),
+  linkedinAutoSend: z.boolean().default(false),
+  linkedinSendWithoutNote: z.boolean().default(false),
+  followUpDelayDaysMin: z.number().int().min(1).max(14).default(4),
+  followUpDelayDaysMax: z.number().int().min(1).max(21).default(5),
+  outreachBrowserDelayMinSec: z.number().int().min(0).max(600).default(90),
+  outreachBrowserDelayMaxSec: z.number().int().min(0).max(900).default(240),
+  autopilotCreateOutreachSequence: z.boolean().default(false),
 });
 
 export const PartialAppSettingsSchema = AppSettingsSchema.partial();
@@ -208,6 +222,19 @@ export const DEFAULT_APP_SETTINGS: z.infer<typeof AppSettingsSchema> = {
   notifyOnAttentionNeeded: true,
   notifyOnApplyFailure: false,
   dailyApplicationGoal: 5,
+  outreachMode: 'assisted',
+  outreachWaasDailyCap: 8,
+  outreachLinkedinDailyCap: 8,
+  outreachLinkedinWeeklyCap: 30,
+  outreachEmailDailyCap: 15,
+  linkedinPremium: false,
+  linkedinAutoSend: false,
+  linkedinSendWithoutNote: false,
+  followUpDelayDaysMin: 4,
+  followUpDelayDaysMax: 5,
+  outreachBrowserDelayMinSec: 90,
+  outreachBrowserDelayMaxSec: 240,
+  autopilotCreateOutreachSequence: false,
 };
 
 export const SecretStatusSchema = z.object({
@@ -1203,6 +1230,7 @@ export const InboxWeeklyAnalyticsSchema = z.object({
       applied: z.number().int().nonnegative(),
       responses: z.number().int().nonnegative(),
       interviews: z.number().int().nonnegative(),
+      offers: z.number().int().nonnegative().default(0),
     })
   ),
 });
@@ -1403,6 +1431,7 @@ export const BackupExportResultSchema = z.object({
 
 export const PlatformConnectionKeySchema = z.enum([
   'linkedin',
+  'workatastartup',
   'naukri',
   'foundit',
   'instahyre',
@@ -1475,6 +1504,7 @@ export const AutonomousApplyStepSchema = z.enum([
   'idle',
   'tailoring',
   'applying',
+  'cooling_down',
   'pacing',
   'completed',
   'stopped',
@@ -1508,6 +1538,7 @@ export const AutonomousApplyStatusSchema = z.object({
   totalEligible: z.number().int().nonnegative(),
   processedCount: z.number().int().nonnegative(),
   appliedCount: z.number().int().nonnegative(),
+  skippedCount: z.number().int().nonnegative().optional(),
   needsAttentionCount: z.number().int().nonnegative(),
   failedCount: z.number().int().nonnegative(),
   currentJobId: z.number().int().nullable(),
@@ -1515,6 +1546,7 @@ export const AutonomousApplyStatusSchema = z.object({
   currentCompany: z.string().nullable(),
   currentAtsScore: z.number().nullable().optional(),
   remainingCount: z.number().int().nonnegative().optional(),
+  cooldownSecondsRemaining: z.number().int().nonnegative().nullable().optional(),
   lastMessage: z.string(),
   startedAt: z.string().nullable(),
   updatedAt: z.string().nullable(),
@@ -1550,6 +1582,8 @@ export const DiscoveryProgressSnapshotSchema = z.object({
   currentSource: z.string().nullable(),
   currentSourceLabel: z.string().nullable(),
   keywordsUsed: z.string(),
+  locationUsed: z.string().optional(),
+  remoteOnlyUsed: z.boolean().optional(),
   totalFetched: z.number().int().nonnegative(),
   totalInserted: z.number().int().nonnegative(),
   totalEligible: z.number().int().nonnegative(),
@@ -1651,6 +1685,9 @@ export const AuthUserSchema = z.object({
   email: z.string().email(),
   fullName: z.string(),
   role: z.enum(['owner', 'member']),
+  isAdmin: z.boolean().default(false),
+  loginId: z.string().default(''),
+  isSuspended: z.boolean().default(false),
   lastLoginAt: z.string().nullable(),
   createdAt: z.string(),
 });
@@ -1680,6 +1717,7 @@ export const NavSectionSchema = z.enum([
   'inbox',
   'settings',
   'logs',
+  'admin',
 ]);
 
 export const AppNotificationKindSchema = z.enum(['info', 'success', 'warning', 'interview']);
@@ -1694,6 +1732,266 @@ export const AppNotificationRecordSchema = z.object({
   createdAt: z.string(),
 });
 
+// Phase 12: Admin Console & Browser Preview Schemas
 
+export const AdminUserActivityStateSchema = z.enum(['active', 'idle', 'offline', 'suspended']);
 
+export const AdminLoginEventTypeSchema = z.enum([
+  'login',
+  'register',
+  'logout',
+  'password_reset',
+  'session_revoked',
+  'failed_login',
+  'access_denied',
+]);
+
+export const AdminUserApplicationSummarySchema = z.object({
+  id: z.number().int(),
+  jobId: z.number().int(),
+  userId: z.number().int().nullable(),
+  userEmail: z.string(),
+  userName: z.string(),
+  company: z.string(),
+  roleTitle: z.string(),
+  source: z.string(),
+  status: z.string(),
+  applyUrl: z.string(),
+  atsScore: z.number().nullable(),
+  submittedAt: z.string().nullable(),
+  updatedAt: z.string(),
+});
+
+export const AdminLoginEventRecordSchema = z.object({
+  id: z.number().int(),
+  userId: z.number().int().nullable(),
+  loginId: z.string(),
+  email: z.string(),
+  fullName: z.string(),
+  eventType: AdminLoginEventTypeSchema,
+  ipAddress: z.string(),
+  userAgent: z.string(),
+  createdAt: z.string(),
+});
+
+export const AdminUserRecordSchema = z.object({
+  id: z.number().int(),
+  loginId: z.string(),
+  email: z.string(),
+  fullName: z.string(),
+  role: z.enum(['owner', 'member']),
+  isAdmin: z.boolean(),
+  isSuspended: z.boolean(),
+  activityState: AdminUserActivityStateSchema,
+  activeSessionsCount: z.number().int().nonnegative(),
+  lastLoginAt: z.string().nullable(),
+  lastActiveAt: z.string().nullable(),
+  createdAt: z.string(),
+  totalApplications: z.number().int().nonnegative(),
+  interviewsCount: z.number().int().nonnegative(),
+  offersCount: z.number().int().nonnegative(),
+  activeTargetCompanies: z.array(z.string()),
+  recentApplications: z.array(AdminUserApplicationSummarySchema),
+  recentLogins: z.array(AdminLoginEventRecordSchema),
+});
+
+export const AdminOverviewSnapshotSchema = z.object({
+  generatedAt: z.string(),
+  authorizedAdminEmail: z.string(),
+  totals: z.object({
+    totalUsers: z.number().int().nonnegative(),
+    activeUsersNow: z.number().int().nonnegative(),
+    idleUsers: z.number().int().nonnegative(),
+    offlineUsers: z.number().int().nonnegative(),
+    suspendedUsers: z.number().int().nonnegative(),
+    activeSessions: z.number().int().nonnegative(),
+    totalApplications: z.number().int().nonnegative(),
+    totalInterviews: z.number().int().nonnegative(),
+    totalOffers: z.number().int().nonnegative(),
+    activeApplyQueueCount: z.number().int().nonnegative(),
+  }),
+  users: z.array(AdminUserRecordSchema),
+  recentLogins: z.array(AdminLoginEventRecordSchema),
+  recentApplications: z.array(AdminUserApplicationSummarySchema),
+});
+
+export const AdminBrowserFrameRecordSchema = z.object({
+  id: z.string(),
+  queueItemId: z.number().int().nullable(),
+  jobId: z.number().int().nullable(),
+  jobTitle: z.string(),
+  company: z.string(),
+  step: z.number().int().nonnegative(),
+  label: z.string(),
+  url: z.string(),
+  timestamp: z.string(),
+  imageDataUrl: z.string(),
+  source: z.enum(['live_agent', 'apply_step', 'manual_capture']),
+});
+
+export const AdminBrowserPreviewSnapshotSchema = z.object({
+  agentRunning: z.boolean(),
+  agentStep: z.string(),
+  currentJobTitle: z.string().nullable(),
+  currentCompany: z.string().nullable(),
+  currentUrl: z.string().nullable(),
+  currentUserEmail: z.string().nullable(),
+  lastMessage: z.string(),
+  updatedAt: z.string(),
+  browserAvailable: z.boolean(),
+  latestFrame: AdminBrowserFrameRecordSchema.nullable(),
+  recentFrames: z.array(AdminBrowserFrameRecordSchema),
+});
+
+// Phase 13: Founder Outreach Sequence Schemas
+
+export const OutreachSequenceModeSchema = z.enum(['assisted', 'autonomous']);
+
+export const OutreachSequenceStatusSchema = z.enum([
+  'active',
+  'paused',
+  'completed',
+  'stopped',
+  'replied',
+  'needs_human',
+]);
+
+export const OutreachTouchChannelSchema = z.enum(['waas', 'linkedin', 'email']);
+
+export const OutreachTouchStatusSchema = z.enum([
+  'planned',
+  'awaiting_approval',
+  'sending',
+  'sent',
+  'skipped',
+  'needs_human',
+  'failed',
+  'replied',
+  'bounced',
+  'cancelled',
+]);
+
+export const OutreachContactRecordSchema = z.object({
+  id: z.number().int(),
+  company: z.string(),
+  companyUrl: z.string(),
+  waasCompanyUrl: z.string(),
+  founderName: z.string(),
+  founderTitle: z.string(),
+  linkedinUrl: z.string(),
+  email: z.string(),
+  emailSourceUrl: z.string(),
+  emailConfidence: z.number().min(0).max(1),
+  discoveredAt: z.string(),
+  updatedAt: z.string(),
+});
+
+export const OutreachTouchRecordSchema = z.object({
+  id: z.number().int(),
+  sequenceId: z.number().int(),
+  stepOrder: z.number().int().min(1).max(10),
+  channel: OutreachTouchChannelSchema,
+  isFollowup: z.boolean(),
+  status: OutreachTouchStatusSchema,
+  subject: z.string(),
+  body: z.string(),
+  maxChars: z.number().int().nullable(),
+  scheduledAt: z.string(),
+  sentAt: z.string().nullable(),
+  idempotencyKey: z.string(),
+  externalMessageId: z.string().nullable(),
+  screenshotPath: z.string().nullable(),
+  skipReason: z.string().nullable(),
+  errorMessage: z.string().nullable(),
+  metadata: z.record(z.string(), z.unknown()),
+  createdAt: z.string(),
+  updatedAt: z.string(),
+});
+
+export const OutreachSequenceRecordSchema = z.object({
+  id: z.number().int(),
+  jobId: z.number().int().nullable(),
+  contactId: z.number().int().nullable(),
+  company: z.string(),
+  companyNormalized: z.string(),
+  roleTitle: z.string(),
+  companyRoleKey: z.string(),
+  jobUrl: z.string(),
+  mode: OutreachSequenceModeSchema,
+  status: OutreachSequenceStatusSchema,
+  stopReason: z.string().nullable(),
+  repliedAt: z.string().nullable(),
+  followupChannel: z.enum(['email', 'linkedin']).nullable(),
+  followupScheduledAt: z.string().nullable(),
+  createdAt: z.string(),
+  updatedAt: z.string(),
+  contact: OutreachContactRecordSchema.nullable(),
+  touches: z.array(OutreachTouchRecordSchema),
+});
+
+export const OutreachSequencePreviewSchema = z.object({
+  jobId: z.number().int(),
+  company: z.string(),
+  roleTitle: z.string(),
+  jobUrl: z.string(),
+  duplicateWarning: z.string().nullable(),
+  contact: z.object({
+    companyUrl: z.string(),
+    waasCompanyUrl: z.string(),
+    founderName: z.string(),
+    founderTitle: z.string(),
+    linkedinUrl: z.string(),
+    email: z.string(),
+    emailSourceUrl: z.string(),
+    emailConfidence: z.number().min(0).max(1),
+  }),
+  drafts: z.object({
+    waasNote: z.string(),
+    waasMaxChars: z.number().int().positive(),
+    linkedinNote: z.string(),
+    linkedinMaxChars: z.number().int().positive(),
+    emailSubject: z.string(),
+    emailBody: z.string(),
+    followupSubject: z.string(),
+    followupBody: z.string(),
+    followupChannelHint: z.enum(['email', 'linkedin']).nullable(),
+  }),
+  warnings: z.array(z.string()),
+});
+
+export const OutreachLimitsSnapshotSchema = z.object({
+  waasToday: z.number().int().nonnegative(),
+  waasDailyCap: z.number().int().positive(),
+  linkedinToday: z.number().int().nonnegative(),
+  linkedinDailyCap: z.number().int().positive(),
+  linkedinWeek: z.number().int().nonnegative(),
+  linkedinWeeklyCap: z.number().int().positive(),
+  emailToday: z.number().int().nonnegative(),
+  emailDailyCap: z.number().int().positive(),
+  linkedinPausedUntil: z.string().nullable(),
+  killSwitchActive: z.boolean(),
+});
+
+export const OutreachSequenceStatusSummarySchema = z.object({
+  engineState: z.enum(['idle', 'running', 'paused', 'stopped']),
+  mode: OutreachSequenceModeSchema,
+  linkedinAutoSend: z.boolean(),
+  linkedinPremium: z.boolean(),
+  activeCount: z.number().int().nonnegative(),
+  pausedCount: z.number().int().nonnegative(),
+  awaitingApprovalCount: z.number().int().nonnegative(),
+  needsHumanCount: z.number().int().nonnegative(),
+  repliedCount: z.number().int().nonnegative(),
+  completedCount: z.number().int().nonnegative(),
+  limits: OutreachLimitsSnapshotSchema,
+  lastTickAt: z.string().nullable(),
+  readiness: z.object({
+    chromiumAvailable: z.boolean(),
+    chromiumDetail: z.string(),
+    waasConnected: z.boolean(),
+    linkedinConnected: z.boolean(),
+    emailConfigured: z.boolean(),
+    emailDetail: z.string(),
+  }),
+});
 

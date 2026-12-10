@@ -50,6 +50,7 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/com
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Textarea } from '@/components/ui/textarea';
+import { OutreachSequencesPanel } from '@/components/OutreachSequencesPanel';
 import { cn } from '@/lib/utils';
 
 type OutreachFilter = 'all' | 'yc' | 'email_available' | 'sent';
@@ -68,6 +69,9 @@ export function FounderOutreachView({
   initialOutreachId?: number | null;
   onRefreshStats: () => Promise<void>;
 }) {
+  const [activeTab, setActiveTab] = useState<'sequences' | 'drafts'>(
+    initialOutreachId ? 'drafts' : 'sequences'
+  );
   const [items, setItems] = useState<FounderOutreachRecord[]>([]);
   const [selectedId, setSelectedId] = useState<number | null>(initialOutreachId ?? null);
   const [filter, setFilter] = useState<OutreachFilter>('all');
@@ -152,6 +156,7 @@ export function FounderOutreachView({
   useEffect(() => {
     if (initialOutreachId) {
       setSelectedId(initialOutreachId);
+      setActiveTab('drafts');
     }
   }, [initialOutreachId]);
 
@@ -530,30 +535,66 @@ export function FounderOutreachView({
         </div>
 
         <div className="flex flex-wrap items-center gap-2 shrink-0">
-          <Button
-            variant="outline"
-            size="sm"
-            onClick={() => setAddModalOpen(true)}
-          >
-            <Plus className="h-3.5 w-3.5" />
-            Add Startup
-          </Button>
-          <Button
-            variant="accent"
-            size="sm"
-            onClick={() => void handleDiscoverFounders(true)}
-            disabled={discovering}
-          >
-            {discovering ? (
-              <Loader2 className="h-3.5 w-3.5 animate-spin" />
-            ) : (
-              <RefreshCw className="h-3.5 w-3.5" />
-            )}
-            Find Hiring Startup Founders
-          </Button>
+          <div className="flex items-center gap-1 p-1 bg-[var(--secondary)] rounded-md">
+            <button
+              type="button"
+              onClick={() => setActiveTab('sequences')}
+              data-testid="outreach-tab-sequences"
+              className={cn(
+                'px-3 py-1.5 rounded text-xs font-medium transition-colors cursor-pointer whitespace-nowrap',
+                activeTab === 'sequences'
+                  ? 'bg-[var(--card)] text-[var(--foreground)] shadow-sm'
+                  : 'text-[var(--muted-foreground)] hover:text-[var(--foreground)]'
+              )}
+            >
+              Outreach Sequences
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveTab('drafts')}
+              data-testid="outreach-tab-drafts"
+              className={cn(
+                'px-3 py-1.5 rounded text-xs font-medium transition-colors cursor-pointer whitespace-nowrap',
+                activeTab === 'drafts'
+                  ? 'bg-[var(--card)] text-[var(--foreground)] shadow-sm'
+                  : 'text-[var(--muted-foreground)] hover:text-[var(--foreground)]'
+              )}
+            >
+              Founder Drafts
+            </button>
+          </div>
+          {activeTab === 'drafts' && (
+            <>
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() => setAddModalOpen(true)}
+              >
+                <Plus className="h-3.5 w-3.5" />
+                Add Startup
+              </Button>
+              <Button
+                variant="accent"
+                size="sm"
+                onClick={() => void handleDiscoverFounders(true)}
+                disabled={discovering}
+              >
+                {discovering ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <RefreshCw className="h-3.5 w-3.5" />
+                )}
+                Find Hiring Startup Founders
+              </Button>
+            </>
+          )}
         </div>
       </div>
 
+      {activeTab === 'sequences' ? (
+        <OutreachSequencesPanel onRefreshStats={onRefreshStats} />
+      ) : (
+      <>
       {notice && (
         <div className="rounded-md border border-[var(--border)] bg-[var(--card)] px-4 py-2.5 text-xs text-[var(--foreground)] flex items-center justify-between gap-3">
           <span>{notice}</span>
@@ -1416,6 +1457,8 @@ export function FounderOutreachView({
             </div>
           </div>
         </div>
+      )}
+      </>
       )}
     </div>
   );

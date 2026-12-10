@@ -149,6 +149,9 @@ export const EXPENSIVE_IPC_CHANNELS = new Set<string>([
   'apply:processNext',
   'outreach:sendEmail',
   'outreach:discoverFounders',
+  'sequences:start',
+  'sequences:approveTouch',
+  'sequences:resume',
   'backup:exportZip',
   'resume:parse',
   'slm:draftEmail',
@@ -161,13 +164,19 @@ export const POLLING_IPC_CHANNELS = new Set<string>([
   'discovery:getProgress',
   'autopilot:getStatus',
   'autopilot:listTasks',
+  'sequences:getStatus',
+  'sequences:list',
+  'sequences:get',
+  'sequences:getLimits',
   'notifications:list',
   'dashboard:getSummary',
   'setup:getStatus',
+  'admin:getBrowserPreview',
+  'admin:getOverview',
 ]);
 
 export const SESSION_COOKIE_NAME = 'aa_session';
-export const SESSION_COOKIE_MAX_AGE_SECONDS = 7 * 24 * 60 * 60; // 7 days
+export const SESSION_COOKIE_MAX_AGE_SECONDS = 30 * 24 * 60 * 60; // 30 days
 
 /**
  * Extracts client IP strictly from Express's trust-proxy-validated `req.ip`
@@ -209,12 +218,12 @@ export function buildSessionCookieHeader(token: string, secure: boolean): string
   const parts = [
     `${SESSION_COOKIE_NAME}=${encodeURIComponent(token)}`,
     'HttpOnly',
-    'SameSite=Strict',
+    secure ? 'SameSite=None' : 'SameSite=Strict',
     'Path=/',
     `Max-Age=${SESSION_COOKIE_MAX_AGE_SECONDS}`,
   ];
   if (secure) {
-    parts.push('Secure');
+    parts.push('Secure', 'Partitioned');
   }
   return parts.join('; ');
 }
@@ -223,12 +232,12 @@ export function buildClearSessionCookieHeader(secure: boolean): string {
   const parts = [
     `${SESSION_COOKIE_NAME}=`,
     'HttpOnly',
-    'SameSite=Strict',
+    secure ? 'SameSite=None' : 'SameSite=Strict',
     'Path=/',
     'Max-Age=0',
   ];
   if (secure) {
-    parts.push('Secure');
+    parts.push('Secure', 'Partitioned');
   }
   return parts.join('; ');
 }

@@ -54,6 +54,9 @@ const InboxView = lazy(() =>
 const FounderOutreachView = lazy(() =>
   import('@/components/views/FounderOutreachView').then((m) => ({ default: m.FounderOutreachView }))
 );
+const AdminView = lazy(() =>
+  import('@/components/views/AdminView').then((m) => ({ default: m.AdminView }))
+);
 
 export default function App() {
   const [authUser, setAuthUser] = useState<AuthUser | null>(null);
@@ -363,7 +366,13 @@ export default function App() {
     );
   }
 
-  const activeLabel = NAV_ITEMS.find((i) => i.id === activeSection)?.label ?? 'Home';
+  const isAdminUser = authUser.isAdmin === true;
+  const effectiveSection: NavSection =
+    activeSection === 'admin' && !isAdminUser ? 'dashboard' : activeSection;
+  const activeLabel =
+    effectiveSection === 'admin'
+      ? 'Admin Console'
+      : (NAV_ITEMS.find((i) => i.id === effectiveSection)?.label ?? 'Home');
   const userInitials = authUser.fullName
     .split(/\s+/)
     .map((p) => p[0])
@@ -374,14 +383,16 @@ export default function App() {
   return (
     <div className="min-h-screen flex bg-[var(--background)] text-[var(--foreground)]">
       <Sidebar
-        activeSection={activeSection}
+        activeSection={effectiveSection}
         onSelect={(section) => {
+          if (section === 'admin' && !isAdminUser) return;
           if (section === 'profile') setProfileInitialTab('details');
           setActiveSection(section);
         }}
         activeProvider={settings.activeProvider}
         eligibleJobsCount={stats?.eligibleJobsCount ?? 0}
         reviewQueueCount={stats?.reviewQueueCount ?? 0}
+        isAdmin={isAdminUser}
         mobileOpen={mobileMenuOpen}
         onCloseMobile={() => setMobileMenuOpen(false)}
       />
@@ -486,7 +497,7 @@ export default function App() {
           ) : (
             <AnimatePresence mode="wait">
               <motion.div
-                key={activeSection}
+                key={effectiveSection}
                 initial={{ opacity: 0, y: 6 }}
                 animate={{ opacity: 1, y: 0 }}
                 exit={{ opacity: 0, y: -4 }}
@@ -500,8 +511,9 @@ export default function App() {
                     </div>
                   }
                 >
-                  {activeSection === 'dashboard' ? (
+                  {effectiveSection === 'dashboard' ? (
                     <DashboardView
+                      authUser={authUser}
                       settings={settings}
                       secrets={secrets}
                       stats={stats}
@@ -514,7 +526,9 @@ export default function App() {
                       onUpdateSettings={handleUpdateSettings}
                       onToast={pushToast}
                     />
-                  ) : activeSection === 'jobs' ? (
+                  ) : effectiveSection === 'admin' && isAdminUser ? (
+                    <AdminView onToast={pushToast} />
+                  ) : effectiveSection === 'jobs' ? (
                     <JobsView
                       onRefreshStats={refreshStatsAndAudit}
                       onTailorJob={handleOpenTailorStudio}
@@ -525,33 +539,33 @@ export default function App() {
                       }}
                       onToast={pushToast}
                     />
-                  ) : activeSection === 'outreach' ? (
+                  ) : effectiveSection === 'outreach' ? (
                     <FounderOutreachView
                       initialOutreachId={outreachTargetId}
                       onRefreshStats={refreshStatsAndAudit}
                     />
-                  ) : activeSection === 'applications' ? (
+                  ) : effectiveSection === 'applications' ? (
                     <ApplicationsView
                       initialJobId={tailorJobId}
                       onRefreshStats={refreshStatsAndAudit}
                       onNavigateToJobs={() => setActiveSection('jobs')}
                     />
-                  ) : activeSection === 'review-queue' ? (
+                  ) : effectiveSection === 'review-queue' ? (
                     <ReviewQueueView
                       settings={settings}
                       onRefreshStats={refreshStatsAndAudit}
                       onNavigateToJobs={() => setActiveSection('jobs')}
                       onTailorJob={handleOpenTailorStudio}
                     />
-                  ) : activeSection === 'profile' ? (
+                  ) : effectiveSection === 'profile' ? (
                     <ProfileView
                       initialTab={profileInitialTab}
                       onRefreshStats={refreshStatsAndAudit}
                       onGoToDashboard={() => setActiveSection('dashboard')}
                     />
-                  ) : activeSection === 'projects' ? (
+                  ) : effectiveSection === 'projects' ? (
                     <ProjectsView onRefreshStats={refreshStatsAndAudit} />
-                  ) : activeSection === 'settings' ? (
+                  ) : effectiveSection === 'settings' ? (
                     <SettingsView
                       settings={settings}
                       secrets={secrets}
@@ -561,7 +575,7 @@ export default function App() {
                         await loadAll();
                       }}
                     />
-                  ) : activeSection === 'logs' ? (
+                  ) : effectiveSection === 'logs' ? (
                     <LogsView />
                   ) : (
                     <InboxView
@@ -594,16 +608,22 @@ export default function App() {
         onUserUpdated={setAuthUser}
         onSignedOut={() => {
           setAuthUser(null);
+          setActiveSection('dashboard');
           pushToast('Signed out safely.', 'info');
         }}
         onExportCsv={handleExportCsv}
+        onOpenAdmin={isAdminUser ? () => setActiveSection('admin') : undefined}
         onToast={pushToast}
       />
 
       <CommandPalette
         open={commandPaletteOpen}
+        isAdmin={isAdminUser}
         onClose={() => setCommandPaletteOpen(false)}
-        onNavigate={setActiveSection}
+        onNavigate={(section) => {
+          if (section === 'admin' && !isAdminUser) return;
+          setActiveSection(section);
+        }}
         onOpenResumeUpload={() => setWizardOpen(true)}
         onOpenNeedsReview={() => setGlobalReviewOpen(true)}
         onExportCsv={handleExportCsv}

@@ -1,6 +1,7 @@
 import path from 'path';
 import { closeAllManagedBrowsers, type BrowserScrapeFn } from '@autoapply/connectors';
 import type { InboxNotificationAlert, PlatformInfo } from '@autoapply/shared';
+import { AdminService } from './admin/adminService';
 import { ApplyEngineService, PlatformAuthService, type EmailSendFn } from './apply';
 import { AuthService } from './auth/authService';
 import { AutopilotService } from './autopilot';
@@ -14,7 +15,8 @@ import { InboxTrackerService } from './inbox';
 import { LocalSlmService } from './llm';
 import { StructuredLogger } from './logger';
 import { MatchingEngineService } from './matching/matchingService';
-import { FounderOutreachService } from './outreach';
+import { FounderOutreachService, OutreachSequenceEngine } from './outreach';
+import { createLlmProvider } from './llm';
 import { AuditAndRateLimiter } from './rateLimiter';
 import { LocalAesSecretEncryptor, SettingsStore, type SecretEncryptor } from './settings';
 import { ProfileVaultService } from './vault/profileService';
@@ -35,11 +37,13 @@ export interface CoreRuntime {
   applyEngine: ApplyEngineService;
   platformAuth: PlatformAuthService;
   founderOutreach: FounderOutreachService;
+  outreachSequenceEngine: OutreachSequenceEngine;
   inboxTracker: InboxTrackerService;
   autopilot: AutopilotService;
   backup: BackupService;
   slm: LocalSlmService;
   auth: AuthService;
+  admin: AdminService;
   getPlatformInfo: () => PlatformInfo;
   onTrayBackgroundChange?: (enabled: boolean) => void;
   onLaunchAtLoginChange?: (enabled: boolean) => void;
@@ -168,6 +172,35 @@ export function createCoreRuntime(options: {
     onNativeNotification: options.onNativeNotification,
   });
 
+  const outreachSequenceEngine = new OutreachSequenceEngine({
+    db: dbCtx,
+    settingsStore,
+    profileVault,
+    projectVault,
+    rateLimiter,
+    platformAuth,
+    llmProviderFactory: () =>
+      createLlmProvider(settingsStore.getSettings().activeProvider, settingsStore, { logger }),
+    logger,
+    screenshotsDir: resolvedScreenshotsDir,
+    fetchFn: options.fetchFn,
+    sendEmailFn: options.sendEmailFn
+      ? async (payload) =>
+          options.sendEmailFn!({
+            to: payload.to,
+            from: settingsStore.getSettings().smtpFromEmail || settingsStore.getSettings().smtpUser || profileVault.getProfile().email,
+            subject: payload.subject,
+            bodyText: payload.body,
+            attachments: [],
+            transport: payload.accessToken ? 'gmail_api' : settingsStore.getSettings().emailTransport,
+          })
+      : undefined,
+  });
+
+  inboxTracker.setOnEmailIngested((email) => {
+    outreachSequenceEngine.handleInboundEmailSignal(email);
+  });
+
   const autopilot = new AutopilotService({
     db: dbCtx.db,
     settingsStore,
@@ -199,7 +232,16 @@ export function createCoreRuntime(options: {
 
   const auth = new AuthService({
     db: dbCtx.db,
+    sqlite: dbCtx.sqlite,
     profileVault,
+    logger,
+  });
+
+  const admin = new AdminService({
+    sqlite: dbCtx.sqlite,
+    auth,
+    applyEngine,
+    screenshotsDir: resolvedScreenshotsDir,
     logger,
   });
 
@@ -210,6 +252,7 @@ export function createCoreRuntime(options: {
     scheduler.start();
     inboxTracker.startPolling();
     autopilot.recoverAndStartIfActive();
+    outreachSequenceEngine.startScheduler();
   }
 
   let closed = false;
@@ -244,6 +287,13 @@ export function createCoreRuntime(options: {
         error: err instanceof Error ? err.message : String(err),
       });
     }
+    try {
+      await outreachSequenceEngine.shutdown();
+    } catch (err) {
+      logger.warn('runtime', 'Error stopping outreach sequence engine during shutdown', {
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
     await platformAuth.closeActiveLoginBrowser();
     await closeAllManagedBrowsers();
     try {
@@ -270,11 +320,13 @@ export function createCoreRuntime(options: {
     applyEngine,
     platformAuth,
     founderOutreach,
+    outreachSequenceEngine,
     inboxTracker,
     autopilot,
     backup,
     slm,
     auth,
+    admin,
     getPlatformInfo: options.getPlatformInfo,
     onTrayBackgroundChange: options.onTrayBackgroundChange,
     onLaunchAtLoginChange: options.onLaunchAtLoginChange,

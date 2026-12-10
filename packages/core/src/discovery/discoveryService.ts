@@ -723,10 +723,23 @@ export class DiscoveryService {
     connectorId?: string;
     tier?: ConnectorFrequencyTier;
     keywords?: string;
+    location?: string;
+    remoteOnly?: boolean;
+    forceFresh?: boolean;
   }): Promise<DiscoverySyncSummary> {
     const settings = this.settingsStore.getSettings();
     const profile = this.profileVault.getProfile();
     const keywords = this.buildSmartSearchKeywords(options?.keywords, settings.discoveryKeywords);
+    const effectiveLocation =
+      options?.location !== undefined
+        ? options.location.trim()
+        : options?.forceFresh
+          ? ''
+          : (profile.preferences.preferredLocations[0] ?? profile.location ?? '').trim();
+    const effectiveRemoteOnly =
+      options?.remoteOnly !== undefined
+        ? Boolean(options.remoteOnly)
+        : profile.preferences.remotePreference === 'remote';
 
     // Ensure open public ATS boards (Vercel, Stripe, Cloudflare, Linear, Notion, etc.) are seeded automatically
     if (this.listCompanies().length === 0) {
@@ -736,14 +749,33 @@ export class DiscoveryService {
     const connectorStates = this.db.select().from(connectorStatesTable).all();
     const stateMap = new Map(connectorStates.map((s) => [s.id, s]));
 
-    const connectorsToRun = Array.from(this.registry.values()).filter((conn) => {
-      if (options?.connectorId) return conn.id === options.connectorId;
-      const st = stateMap.get(conn.id);
-      const isEnabled = st ? Boolean(st.enabled) : conn.kind !== 'browser';
-      if (!isEnabled) return false;
-      if (options?.tier) return conn.tier === options.tier;
-      return conn.id !== 'alert_ingest';
-    });
+    const CONNECTOR_PRIORITY: Record<string, number> = {
+      greenhouse: 1,
+      lever: 2,
+      ashby: 3,
+      workable: 4,
+      smartrecruiters: 5,
+      recruitee: 6,
+      remotive: 10,
+      remoteok: 11,
+      weworkremotely: 12,
+      hn_who_is_hiring: 13,
+      arbeitnow: 14,
+      career_watcher: 20,
+      adzuna: 30,
+      jooble: 31,
+    };
+
+    const connectorsToRun = Array.from(this.registry.values())
+      .filter((conn) => {
+        if (options?.connectorId) return conn.id === options.connectorId;
+        const st = stateMap.get(conn.id);
+        const isEnabled = st ? Boolean(st.enabled) : conn.kind !== 'browser';
+        if (!isEnabled) return false;
+        if (options?.tier) return conn.tier === options.tier;
+        return conn.id !== 'alert_ingest';
+      })
+      .sort((a, b) => (CONNECTOR_PRIORITY[a.id] ?? 50) - (CONNECTOR_PRIORITY[b.id] ?? 50));
 
     const companyTargets = this.listCompanies().filter((c) => c.enabled);
     const watcherTargets = this.db
@@ -753,7 +785,7 @@ export class DiscoveryService {
       .filter((w) => w.enabled);
 
     const existingEligibleBefore = this.countEligibleJobs();
-    const freshFullFetch = existingEligibleBefore < 12;
+    const freshFullFetch = Boolean(options?.forceFresh) || existingEligibleBefore < 12;
 
     const summary: DiscoverySyncSummary = {
       connectorsRun: [],
@@ -769,7 +801,10 @@ export class DiscoveryService {
     const sourceRows: DiscoverySourceProgress[] = connectorsToRun.map((conn) => ({
       id: conn.id,
       label: conn.name
-        .replace(/\s+(Public\s+Boards|Postings\s+API|Public\s+Job\s+Board|Public\s+JSON|Jobs\s+API|RSS|\(Algolia\)|Job\s+Board\s+API|Free\s+API)$/i, '')
+        .replace(
+          /\s+(Public\s+Boards|Public\s+Jobs|Postings\s+API|Offers\s+API|Public\s+Job\s+Board|Public\s+JSON|Jobs\s+API|RSS|\(Algolia\)|Job\s+Board\s+API|Free\s+API)$/i,
+          ''
+        )
         .trim() || conn.name,
       kind: conn.kind,
       status: 'pending',
@@ -790,6 +825,8 @@ export class DiscoveryService {
       currentSource: connectorsToRun[0]?.id ?? null,
       currentSourceLabel: sourceRows[0]?.label ?? null,
       keywordsUsed: keywords,
+      locationUsed: effectiveLocation,
+      remoteOnlyUsed: effectiveRemoteOnly,
       totalFetched: 0,
       totalInserted: 0,
       totalEligible: existingEligibleBefore,
@@ -822,8 +859,8 @@ export class DiscoveryService {
             conn.fetchNew(since, {
               keywords,
               targetRoles: profile.preferences.targetRoles,
-              location: profile.preferences.preferredLocations[0] ?? profile.location,
-              remoteOnly: profile.preferences.remotePreference === 'remote',
+              location: effectiveLocation,
+              remoteOnly: effectiveRemoteOnly,
               companyTargets: companyTargets.map((c) => ({
                 companyName: c.companyName,
                 atsType: c.atsType,

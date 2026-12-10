@@ -11,6 +11,7 @@ import {
   Search,
   Send,
   Settings,
+  ShieldCheck,
   User,
 } from 'lucide-react';
 import type { NavSection, NormalizedJobRecord } from '@autoapply/shared';
@@ -28,6 +29,7 @@ interface CommandItem {
 
 interface CommandPaletteProps {
   open: boolean;
+  isAdmin?: boolean;
   onClose: () => void;
   onNavigate: (section: NavSection) => void;
   onOpenResumeUpload: () => void;
@@ -40,6 +42,7 @@ interface CommandPaletteProps {
 
 export function CommandPalette({
   open,
+  isAdmin = false,
   onClose,
   onNavigate,
   onOpenResumeUpload,
@@ -210,6 +213,21 @@ export function CommandPalette({
           onNavigate('settings');
         },
       },
+      ...(isAdmin
+        ? [
+            {
+              id: 'nav-admin',
+              group: 'Navigate' as const,
+              label: 'Admin Console',
+              subtitle: 'Monitor users, Login IDs, applications & live browser preview',
+              icon: ShieldCheck,
+              onSelect: () => {
+                onClose();
+                onNavigate('admin');
+              },
+            },
+          ]
+        : []),
     ];
 
     const jobItems: CommandItem[] = jobs.map((job) => ({
@@ -233,6 +251,7 @@ export function CommandPalette({
       )
       .slice(0, 16);
   }, [
+    isAdmin,
     jobs,
     query,
     onClose,

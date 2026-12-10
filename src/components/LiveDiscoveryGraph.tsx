@@ -43,8 +43,11 @@ export function LiveDiscoveryGraph({
           </div>
           <p className="text-xs text-[var(--muted-foreground)]">
             {progress.running
-              ? `Scanning ${progress.completedSources} of ${progress.totalSources} real-time public boards & ATS APIs for live openings.`
-              : `Scanned ${progress.totalSources} live boards — found ${progress.totalFetched} live postings (${progress.totalEligible} eligible for you).`}
+              ? `Scanning ${progress.completedSources} of ${progress.totalSources} live Direct ATS & startup boards`
+              : `Scanned ${progress.totalSources} live boards — found ${progress.totalFetched} live postings (${progress.totalEligible} eligible for you)`}
+            {progress.keywordsUsed ? ` · "${progress.keywordsUsed}"` : ''}
+            {progress.locationUsed ? ` · ${progress.locationUsed}` : ''}
+            {progress.remoteOnlyUsed ? ' · Remote only' : ''}
           </p>
         </div>
 

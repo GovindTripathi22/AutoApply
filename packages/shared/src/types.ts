@@ -8,7 +8,8 @@ export type NavSection =
   | 'projects'
   | 'inbox'
   | 'settings'
-  | 'logs';
+  | 'logs'
+  | 'admin';
 
 export type LlmProviderId = 'ollama' | 'gemini' | 'groq';
 
@@ -34,7 +35,8 @@ export type AuditActionType =
   | 'document_generate'
   | 'company_about_scrape'
   | 'autopilot_cycle'
-  | 'backup_export';
+  | 'backup_export'
+  | 'outreach_sequence';
 
 export type ApplySourceKey =
   | 'linkedin'
@@ -154,6 +156,20 @@ export interface AppSettings {
   notifyOnAttentionNeeded: boolean;
   notifyOnApplyFailure: boolean;
   dailyApplicationGoal: number;
+  // Phase 13: Founder Outreach Sequence Settings
+  outreachMode: OutreachSequenceMode;
+  outreachWaasDailyCap: number;
+  outreachLinkedinDailyCap: number;
+  outreachLinkedinWeeklyCap: number;
+  outreachEmailDailyCap: number;
+  linkedinPremium: boolean;
+  linkedinAutoSend: boolean;
+  linkedinSendWithoutNote: boolean;
+  followUpDelayDaysMin: number;
+  followUpDelayDaysMax: number;
+  outreachBrowserDelayMinSec: number;
+  outreachBrowserDelayMaxSec: number;
+  autopilotCreateOutreachSequence: boolean;
 }
 
 export interface SecretStatus {
@@ -943,6 +959,7 @@ export interface InboxWeeklyAnalytics {
     applied: number;
     responses: number;
     interviews: number;
+    offers: number;
   }>;
 }
 
@@ -1081,7 +1098,13 @@ export interface BackupExportResult {
 
 // Phase 8: Guided Setup Gate, Direct Platform Connections & Startup Founder Outreach
 
-export type PlatformConnectionKey = 'linkedin' | 'naukri' | 'foundit' | 'instahyre' | 'wellfound';
+export type PlatformConnectionKey =
+  | 'linkedin'
+  | 'workatastartup'
+  | 'naukri'
+  | 'foundit'
+  | 'instahyre'
+  | 'wellfound';
 
 export type PlatformConnectionStatus = 'connected' | 'needs_login' | 'opening';
 
@@ -1143,6 +1166,7 @@ export type AutonomousApplyStep =
   | 'idle'
   | 'tailoring'
   | 'applying'
+  | 'cooling_down'
   | 'pacing'
   | 'completed'
   | 'stopped'
@@ -1174,6 +1198,7 @@ export interface AutonomousApplyStatus {
   totalEligible: number;
   processedCount: number;
   appliedCount: number;
+  skippedCount?: number;
   needsAttentionCount: number;
   failedCount: number;
   currentJobId: number | null;
@@ -1181,6 +1206,7 @@ export interface AutonomousApplyStatus {
   currentCompany: string | null;
   currentAtsScore?: number | null;
   remainingCount?: number;
+  cooldownSecondsRemaining?: number | null;
   lastMessage: string;
   startedAt: string | null;
   updatedAt: string | null;
@@ -1210,6 +1236,8 @@ export interface DiscoveryProgressSnapshot {
   currentSource: string | null;
   currentSourceLabel: string | null;
   keywordsUsed: string;
+  locationUsed?: string;
+  remoteOnlyUsed?: boolean;
   totalFetched: number;
   totalInserted: number;
   totalEligible: number;
@@ -1305,6 +1333,9 @@ export interface AuthUser {
   email: string;
   fullName: string;
   role: 'owner' | 'member';
+  isAdmin?: boolean;
+  loginId?: string;
+  isSuspended?: boolean;
   lastLoginAt: string | null;
   createdAt: string;
 }
@@ -1334,6 +1365,267 @@ export interface AppNotificationRecord {
   read: boolean;
   createdAt: string;
 }
+
+// Phase 12: Strictly-Authorized Admin Console & Live Agent Browser Preview
+
+export type AdminUserActivityState = 'active' | 'idle' | 'offline' | 'suspended';
+
+export type AdminLoginEventType =
+  | 'login'
+  | 'register'
+  | 'logout'
+  | 'password_reset'
+  | 'session_revoked'
+  | 'failed_login'
+  | 'access_denied';
+
+export interface AdminUserApplicationSummary {
+  id: number;
+  jobId: number;
+  userId: number | null;
+  userEmail: string;
+  userName: string;
+  company: string;
+  roleTitle: string;
+  source: string;
+  status: string;
+  applyUrl: string;
+  atsScore: number | null;
+  submittedAt: string | null;
+  updatedAt: string;
+}
+
+export interface AdminLoginEventRecord {
+  id: number;
+  userId: number | null;
+  loginId: string;
+  email: string;
+  fullName: string;
+  eventType: AdminLoginEventType;
+  ipAddress: string;
+  userAgent: string;
+  createdAt: string;
+}
+
+export interface AdminUserRecord {
+  id: number;
+  loginId: string;
+  email: string;
+  fullName: string;
+  role: 'owner' | 'member';
+  isAdmin: boolean;
+  isSuspended: boolean;
+  activityState: AdminUserActivityState;
+  activeSessionsCount: number;
+  lastLoginAt: string | null;
+  lastActiveAt: string | null;
+  createdAt: string;
+  totalApplications: number;
+  interviewsCount: number;
+  offersCount: number;
+  activeTargetCompanies: string[];
+  recentApplications: AdminUserApplicationSummary[];
+  recentLogins: AdminLoginEventRecord[];
+}
+
+export interface AdminOverviewSnapshot {
+  generatedAt: string;
+  authorizedAdminEmail: string;
+  totals: {
+    totalUsers: number;
+    activeUsersNow: number;
+    idleUsers: number;
+    offlineUsers: number;
+    suspendedUsers: number;
+    activeSessions: number;
+    totalApplications: number;
+    totalInterviews: number;
+    totalOffers: number;
+    activeApplyQueueCount: number;
+  };
+  users: AdminUserRecord[];
+  recentLogins: AdminLoginEventRecord[];
+  recentApplications: AdminUserApplicationSummary[];
+}
+
+export interface AdminBrowserFrameRecord {
+  id: string;
+  queueItemId: number | null;
+  jobId: number | null;
+  jobTitle: string;
+  company: string;
+  step: number;
+  label: string;
+  url: string;
+  timestamp: string;
+  imageDataUrl: string;
+  source: 'live_agent' | 'apply_step' | 'manual_capture';
+}
+
+export interface AdminBrowserPreviewSnapshot {
+  agentRunning: boolean;
+  agentStep: string;
+  currentJobTitle: string | null;
+  currentCompany: string | null;
+  currentUrl: string | null;
+  currentUserEmail: string | null;
+  lastMessage: string;
+  updatedAt: string;
+  browserAvailable: boolean;
+  latestFrame: AdminBrowserFrameRecord | null;
+  recentFrames: AdminBrowserFrameRecord[];
+}
+
+// Phase 13: Founder Outreach Sequences
+
+export type OutreachSequenceMode = 'assisted' | 'autonomous';
+
+export type OutreachSequenceStatus =
+  | 'active'
+  | 'paused'
+  | 'completed'
+  | 'stopped'
+  | 'replied'
+  | 'needs_human';
+
+export type OutreachTouchChannel = 'waas' | 'linkedin' | 'email';
+
+export type OutreachTouchStatus =
+  | 'planned'
+  | 'awaiting_approval'
+  | 'sending'
+  | 'sent'
+  | 'skipped'
+  | 'needs_human'
+  | 'failed'
+  | 'replied'
+  | 'bounced'
+  | 'cancelled';
+
+export interface OutreachContactRecord {
+  id: number;
+  company: string;
+  companyUrl: string;
+  waasCompanyUrl: string;
+  founderName: string;
+  founderTitle: string;
+  linkedinUrl: string;
+  email: string;
+  emailSourceUrl: string;
+  emailConfidence: number;
+  discoveredAt: string;
+  updatedAt: string;
+}
+
+export interface OutreachTouchRecord {
+  id: number;
+  sequenceId: number;
+  stepOrder: number;
+  channel: OutreachTouchChannel;
+  isFollowup: boolean;
+  status: OutreachTouchStatus;
+  subject: string;
+  body: string;
+  maxChars: number | null;
+  scheduledAt: string;
+  sentAt: string | null;
+  idempotencyKey: string;
+  externalMessageId: string | null;
+  screenshotPath: string | null;
+  skipReason: string | null;
+  errorMessage: string | null;
+  metadata: Record<string, unknown>;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface OutreachSequenceRecord {
+  id: number;
+  jobId: number | null;
+  contactId: number | null;
+  company: string;
+  companyNormalized: string;
+  roleTitle: string;
+  companyRoleKey: string;
+  jobUrl: string;
+  mode: OutreachSequenceMode;
+  status: OutreachSequenceStatus;
+  stopReason: string | null;
+  repliedAt: string | null;
+  followupChannel: 'email' | 'linkedin' | null;
+  followupScheduledAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+  contact: OutreachContactRecord | null;
+  touches: OutreachTouchRecord[];
+}
+
+export interface OutreachSequencePreview {
+  jobId: number;
+  company: string;
+  roleTitle: string;
+  jobUrl: string;
+  duplicateWarning: string | null;
+  contact: {
+    companyUrl: string;
+    waasCompanyUrl: string;
+    founderName: string;
+    founderTitle: string;
+    linkedinUrl: string;
+    email: string;
+    emailSourceUrl: string;
+    emailConfidence: number;
+  };
+  drafts: {
+    waasNote: string;
+    waasMaxChars: number;
+    linkedinNote: string;
+    linkedinMaxChars: number;
+    emailSubject: string;
+    emailBody: string;
+    followupSubject: string;
+    followupBody: string;
+    followupChannelHint: 'email' | 'linkedin' | null;
+  };
+  warnings: string[];
+}
+
+export interface OutreachLimitsSnapshot {
+  waasToday: number;
+  waasDailyCap: number;
+  linkedinToday: number;
+  linkedinDailyCap: number;
+  linkedinWeek: number;
+  linkedinWeeklyCap: number;
+  emailToday: number;
+  emailDailyCap: number;
+  linkedinPausedUntil: string | null;
+  killSwitchActive: boolean;
+}
+
+export interface OutreachSequenceStatusSummary {
+  engineState: 'idle' | 'running' | 'paused' | 'stopped';
+  mode: OutreachSequenceMode;
+  linkedinAutoSend: boolean;
+  linkedinPremium: boolean;
+  activeCount: number;
+  pausedCount: number;
+  awaitingApprovalCount: number;
+  needsHumanCount: number;
+  repliedCount: number;
+  completedCount: number;
+  limits: OutreachLimitsSnapshot;
+  lastTickAt: string | null;
+  readiness: {
+    chromiumAvailable: boolean;
+    chromiumDetail: string;
+    waasConnected: boolean;
+    linkedinConnected: boolean;
+    emailConfigured: boolean;
+    emailDetail: string;
+  };
+}
+
 
 
 

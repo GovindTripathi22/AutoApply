@@ -103,7 +103,7 @@ async function postIpcOnce<C extends IpcChannel>(
 }> {
   const res = await fetch('/api/ipc', {
     method: 'POST',
-    credentials: 'same-origin',
+    credentials: 'include',
     headers,
     body: JSON.stringify({ channel, input }),
   });

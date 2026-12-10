@@ -64,6 +64,13 @@
       "when": 1763313000000,
       "tag": "0008_auth_and_essentials",
       "breakpoints": true
+    },
+    {
+      "idx": 9,
+      "version": "6",
+      "when": 1795930949319,
+      "tag": "0009_outreach_sequences",
+      "breakpoints": true
     }
   ]
 }

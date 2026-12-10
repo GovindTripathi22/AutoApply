@@ -11,6 +11,7 @@ import {
 } from '@autoapply/shared';
 import { createLlmProvider } from './llm';
 import type { CoreRuntime } from './runtime';
+import { NotFoundError } from './security/httpSecurity';
 import { draftProjectFromGitHub, fetchGitHubRepos } from './vault/githubImporter';
 import { parseResumeWithLlm } from './vault/resumeParser';
 
@@ -1225,13 +1226,23 @@ export async function dispatchIpc<C extends IpcChannel>(
 
     case 'auth:register': {
       const payload = input as IpcInput<'auth:register'>;
-      result = runtime.auth.register(payload);
+      const rawMeta = (rawInput ?? {}) as { _ipAddress?: string; _userAgent?: string };
+      result = runtime.auth.register({
+        ...payload,
+        ipAddress: rawMeta._ipAddress,
+        userAgent: rawMeta._userAgent,
+      });
       break;
     }
 
     case 'auth:login': {
       const payload = input as IpcInput<'auth:login'>;
-      result = runtime.auth.login(payload);
+      const rawMeta = (rawInput ?? {}) as { _ipAddress?: string; _userAgent?: string };
+      result = runtime.auth.login({
+        ...payload,
+        ipAddress: rawMeta._ipAddress,
+        userAgent: rawMeta._userAgent,
+      });
       break;
     }
 
@@ -1249,7 +1260,11 @@ export async function dispatchIpc<C extends IpcChannel>(
 
     case 'auth:logout': {
       const payload = (input ?? {}) as { token?: string };
-      result = runtime.auth.logout(payload.token);
+      const rawMeta = (rawInput ?? {}) as { _ipAddress?: string; _userAgent?: string };
+      result = runtime.auth.logout(payload.token, {
+        ipAddress: rawMeta._ipAddress,
+        userAgent: rawMeta._userAgent,
+      });
       break;
     }
 
@@ -1293,6 +1308,188 @@ export async function dispatchIpc<C extends IpcChannel>(
 
     case 'applications:exportCsv': {
       result = runtime.auth.exportApplicationsCsv();
+      break;
+    }
+
+    // Phase 12: Strictly-Authorized Admin Console & Live Agent Browser Preview
+    case 'admin:getOverview': {
+      const payload = (input ?? {}) as { token?: string; search?: string };
+      const rawMeta = (rawInput ?? {}) as { _ipAddress?: string; _userAgent?: string };
+      result = runtime.admin.getOverview({
+        token: payload.token,
+        search: payload.search,
+        ipAddress: rawMeta._ipAddress,
+        userAgent: rawMeta._userAgent,
+      });
+      break;
+    }
+
+    case 'admin:getBrowserPreview': {
+      const payload = (input ?? {}) as { token?: string; limit?: number };
+      const rawMeta = (rawInput ?? {}) as { _ipAddress?: string; _userAgent?: string };
+      result = await runtime.admin.getBrowserPreview({
+        token: payload.token,
+        limit: payload.limit,
+        ipAddress: rawMeta._ipAddress,
+        userAgent: rawMeta._userAgent,
+      });
+      break;
+    }
+
+    case 'admin:captureBrowserFrame': {
+      const payload = (input ?? {}) as { token?: string; targetUrl?: string };
+      const rawMeta = (rawInput ?? {}) as {
+        _ipAddress?: string;
+        _userAgent?: string;
+        _localFallbackUrl?: string;
+      };
+      result = await runtime.admin.captureBrowserFrame({
+        token: payload.token,
+        targetUrl: payload.targetUrl,
+        localFallbackUrl: rawMeta._localFallbackUrl,
+        ipAddress: rawMeta._ipAddress,
+        userAgent: rawMeta._userAgent,
+      });
+      break;
+    }
+
+    case 'admin:revokeUserSessions': {
+      const payload = input as { token?: string; userId: number };
+      const rawMeta = (rawInput ?? {}) as { _ipAddress?: string; _userAgent?: string };
+      result = runtime.admin.revokeUserSessions({
+        token: payload.token,
+        userId: payload.userId,
+        ipAddress: rawMeta._ipAddress,
+        userAgent: rawMeta._userAgent,
+      });
+      break;
+    }
+
+    case 'admin:toggleUserActive': {
+      const payload = input as { token?: string; userId: number; suspended: boolean };
+      const rawMeta = (rawInput ?? {}) as { _ipAddress?: string; _userAgent?: string };
+      result = runtime.admin.toggleUserActive({
+        token: payload.token,
+        userId: payload.userId,
+        suspended: payload.suspended,
+        ipAddress: rawMeta._ipAddress,
+        userAgent: rawMeta._userAgent,
+      });
+      break;
+    }
+
+    // Phase 13: Founder Outreach Sequences
+    case 'sequences:preview': {
+      const payload = input as IpcInput<'sequences:preview'>;
+      try {
+        result = await runtime.outreachSequenceEngine.previewSequence(payload);
+      } catch (err) {
+        if (err instanceof Error && /not found/i.test(err.message)) {
+          throw new NotFoundError(err.message);
+        }
+        throw err;
+      }
+      break;
+    }
+
+    case 'sequences:start': {
+      const payload = contract.input.parse(input) as {
+        jobIds: number[];
+        mode: 'assisted' | 'autonomous';
+        consentAccepted: boolean;
+        skipNetworkFetch?: boolean;
+      };
+      result = await runtime.outreachSequenceEngine.startSequences(payload);
+      break;
+    }
+
+    case 'sequences:getStatus': {
+      result = await runtime.outreachSequenceEngine.getStatus();
+      break;
+    }
+
+    case 'sequences:pause': {
+      const payload = (input as IpcInput<'sequences:pause'>) ?? {};
+      result = await runtime.outreachSequenceEngine.pause(payload);
+      break;
+    }
+
+    case 'sequences:resume': {
+      const payload = (contract.input.parse(input) ?? {}) as {
+        sequenceId?: number;
+        runTickImmediately?: boolean;
+      };
+      result = await runtime.outreachSequenceEngine.resume(payload);
+      break;
+    }
+
+    case 'sequences:stop': {
+      const payload = (input as IpcInput<'sequences:stop'>) ?? {};
+      result = await runtime.outreachSequenceEngine.stop(payload);
+      break;
+    }
+
+    case 'sequences:list': {
+      const payload = (contract.input.parse(input) ?? {}) as {
+        status?: 'active' | 'paused' | 'completed' | 'stopped' | 'replied' | 'needs_human';
+        search?: string;
+        limit?: number;
+      };
+      result = { sequences: runtime.outreachSequenceEngine.listSequences(payload) };
+      break;
+    }
+
+    case 'sequences:get': {
+      const payload = input as IpcInput<'sequences:get'>;
+      const found = runtime.outreachSequenceEngine.getSequence(payload.sequenceId);
+      if (!found) {
+        throw new NotFoundError(`Outreach sequence #${payload.sequenceId} not found.`);
+      }
+      result = found;
+      break;
+    }
+
+    case 'sequences:approveTouch': {
+      const payload = input as IpcInput<'sequences:approveTouch'>;
+      try {
+        result = await runtime.outreachSequenceEngine.approveTouch(payload);
+      } catch (err) {
+        if (err instanceof Error && /not found/i.test(err.message)) {
+          throw new NotFoundError(err.message);
+        }
+        throw err;
+      }
+      break;
+    }
+
+    case 'sequences:skipTouch': {
+      const payload = contract.input.parse(input) as { touchId: number; reason: string };
+      try {
+        result = await runtime.outreachSequenceEngine.skipTouch(payload);
+      } catch (err) {
+        if (err instanceof Error && /not found/i.test(err.message)) {
+          throw new NotFoundError(err.message);
+        }
+        throw err;
+      }
+      break;
+    }
+
+    case 'sequences:markReplied': {
+      const payload = input as IpcInput<'sequences:markReplied'>;
+      try {
+        result = await runtime.outreachSequenceEngine.markReplied(payload);
+      } catch (err) {
+        if (err instanceof Error && /not found/i.test(err.message)) {
+          throw new NotFoundError(err.message);
+        }
+        throw err;
+      }
+      break;
+    }
+
+    case 'sequences:getLimits': {
+      result = runtime.outreachSequenceEngine.getLimits();
       break;
     }
   }

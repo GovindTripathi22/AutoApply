@@ -1,5 +1,6 @@
 import type { AtsProviderType } from '@autoapply/shared';
 import { conditionalFetchJson } from './http';
+import { matchesLocationQuery } from './normalize';
 import type { CompanyBoardTarget, Connector, ConnectorQuery, RawJob } from './types';
 
 function matchesKeywords(job: { title: string; description: string }, keywords: string): boolean {
@@ -65,13 +66,17 @@ export class GreenhouseConnector implements Connector {
         let addedForCompany = 0;
         for (const job of res.data.jobs) {
           const description = job.content ?? '';
+          const loc = job.location?.name ?? '';
+          const isRemote = /\bremote\b/i.test(`${loc} ${job.title}`);
           if (!matchesKeywords({ title: job.title, description }, query.keywords)) continue;
+          if (!matchesLocationQuery(loc, isRemote, query.location, query.remoteOnly)) continue;
           if (!isAfterSince(job.updated_at, since)) continue;
           results.push({
             externalId: String(job.id),
             title: job.title,
             company: target.companyName,
-            location: job.location?.name ?? '',
+            location: loc,
+            remoteFlag: isRemote,
             description,
             postedAt: job.updated_at,
             source: this.id,
@@ -83,8 +88,8 @@ export class GreenhouseConnector implements Connector {
           addedForCompany++;
           if (addedForCompany >= 25) break;
         }
-      } catch {
-        // Ignore single company board error so other live boards still succeed
+      } catch (err) {
+        console.debug(`[greenhouse:${target.slug}] board fetch skipped:`, err instanceof Error ? err.message : String(err));
       }
     }
 
@@ -140,14 +145,17 @@ export class LeverConnector implements Connector {
             .join('\n');
           const description = `${job.descriptionPlain || job.description || ''}\n${listHtml}`;
           const postedAt = job.createdAt ? new Date(job.createdAt).toISOString() : undefined;
+          const loc = job.categories?.location ?? '';
+          const isRemote = job.workplaceType === 'remote' || /\bremote\b/i.test(loc);
           if (!matchesKeywords({ title: job.text, description }, query.keywords)) continue;
+          if (!matchesLocationQuery(loc, isRemote, query.location, query.remoteOnly)) continue;
           if (!isAfterSince(postedAt, since)) continue;
 
           results.push({
             externalId: job.id,
             title: job.text,
             company: target.companyName,
-            location: job.categories?.location ?? '',
+            location: loc,
             remoteType:
               job.workplaceType === 'remote'
                 ? 'remote'
@@ -156,7 +164,7 @@ export class LeverConnector implements Connector {
                   : job.workplaceType === 'onsite'
                     ? 'onsite'
                     : 'unknown',
-            remoteFlag: job.workplaceType === 'remote',
+            remoteFlag: isRemote,
             description,
             postedAt,
             source: this.id,
@@ -168,8 +176,8 @@ export class LeverConnector implements Connector {
           added++;
           if (added >= 25) break;
         }
-      } catch {
-        // Ignore single company board error so other live boards still succeed
+      } catch (err) {
+        console.debug(`[lever:${target.slug}] board fetch skipped:`, err instanceof Error ? err.message : String(err));
       }
     }
 
@@ -220,15 +228,18 @@ export class AshbyConnector implements Connector {
         let added = 0;
         for (const job of res.data.jobs) {
           const description = job.descriptionPlain || job.descriptionHtml || '';
+          const loc = job.location ?? '';
+          const isRemote = Boolean(job.isRemote) || /\bremote\b/i.test(loc);
           if (!matchesKeywords({ title: job.title, description }, query.keywords)) continue;
+          if (!matchesLocationQuery(loc, isRemote, query.location, query.remoteOnly)) continue;
           if (!isAfterSince(job.publishedAt, since)) continue;
 
           results.push({
             externalId: job.id,
             title: job.title,
             company: target.companyName,
-            location: job.location ?? '',
-            remoteFlag: Boolean(job.isRemote),
+            location: loc,
+            remoteFlag: isRemote,
             description,
             postedAt: job.publishedAt,
             source: this.id,
@@ -240,8 +251,8 @@ export class AshbyConnector implements Connector {
           added++;
           if (added >= 25) break;
         }
-      } catch {
-        // Ignore single company board error so other live boards still succeed
+      } catch (err) {
+        console.debug(`[ashby:${target.slug}] board fetch skipped:`, err instanceof Error ? err.message : String(err));
       }
     }
 
@@ -261,51 +272,57 @@ export class WorkableConnector implements Connector {
     const results: RawJob[] = [];
 
     for (const target of targets) {
-      const url = `https://apply.workable.com/api/v3/accounts/${encodeURIComponent(target.slug)}/jobs`;
-      const res = await conditionalFetchJson<{
-        results?: Array<{
-          id: string;
-          shortcode?: string;
-          title: string;
-          remote?: boolean;
-          location?: { city?: string; country?: string; region?: string };
-          published?: string;
-          description?: string;
-          url?: string;
-        }>;
-      }>(url, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ query: query.keywords || '', location: [], department: [] }),
-        fetchFn: query.fetchFn,
-      });
-
-      if (!res.data?.results) continue;
-      for (const job of res.data.results) {
-        const loc = [job.location?.city, job.location?.region, job.location?.country]
-          .filter(Boolean)
-          .join(', ');
-        const description = job.description ?? '';
-        if (!matchesKeywords({ title: job.title, description }, query.keywords)) continue;
-        if (!isAfterSince(job.published, since)) continue;
-        const jobUrl =
-          job.url ||
-          `https://apply.workable.com/${encodeURIComponent(target.slug)}/j/${job.shortcode ?? job.id}/`;
-
-        results.push({
-          externalId: job.shortcode ?? job.id,
-          title: job.title,
-          company: target.companyName,
-          location: loc,
-          remoteFlag: Boolean(job.remote),
-          description,
-          postedAt: job.published,
-          source: this.id,
-          url: jobUrl,
-          applyUrl: jobUrl,
-          applyMethod: 'external_form',
-          raw: job as unknown as Record<string, unknown>,
+      try {
+        const url = `https://apply.workable.com/api/v3/accounts/${encodeURIComponent(target.slug)}/jobs`;
+        const res = await conditionalFetchJson<{
+          results?: Array<{
+            id: string;
+            shortcode?: string;
+            title: string;
+            remote?: boolean;
+            location?: { city?: string; country?: string; region?: string };
+            published?: string;
+            description?: string;
+            url?: string;
+          }>;
+        }>(url, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ query: query.keywords || '', location: [], department: [] }),
+          fetchFn: query.fetchFn,
         });
+
+        if (!res.data?.results) continue;
+        for (const job of res.data.results) {
+          const loc = [job.location?.city, job.location?.region, job.location?.country]
+            .filter(Boolean)
+            .join(', ');
+          const description = job.description ?? '';
+          const isRemote = Boolean(job.remote) || /\bremote\b/i.test(loc);
+          if (!matchesKeywords({ title: job.title, description }, query.keywords)) continue;
+          if (!matchesLocationQuery(loc, isRemote, query.location, query.remoteOnly)) continue;
+          if (!isAfterSince(job.published, since)) continue;
+          const jobUrl =
+            job.url ||
+            `https://apply.workable.com/${encodeURIComponent(target.slug)}/j/${job.shortcode ?? job.id}/`;
+
+          results.push({
+            externalId: job.shortcode ?? job.id,
+            title: job.title,
+            company: target.companyName,
+            location: loc,
+            remoteFlag: isRemote,
+            description,
+            postedAt: job.published,
+            source: this.id,
+            url: jobUrl,
+            applyUrl: jobUrl,
+            applyMethod: 'external_form',
+            raw: job as unknown as Record<string, unknown>,
+          });
+        }
+      } catch (err) {
+        console.debug(`[workable:${target.slug}] board fetch skipped:`, err instanceof Error ? err.message : String(err));
       }
     }
 
@@ -361,10 +378,12 @@ export class SmartRecruitersConnector implements Connector {
         ]
           .filter(Boolean)
           .join('\n\n');
+        const loc = [job.location?.city, job.location?.country].filter(Boolean).join(', ');
+        const isRemote = Boolean(job.location?.remote) || /\bremote\b/i.test(loc);
         if (!matchesKeywords({ title: job.name, description }, query.keywords)) continue;
+        if (!matchesLocationQuery(loc, isRemote, query.location, query.remoteOnly)) continue;
         if (!isAfterSince(job.releasedDate, since)) continue;
 
-        const loc = [job.location?.city, job.location?.country].filter(Boolean).join(', ');
         const jobUrl = `https://jobs.smartrecruiters.com/${encodeURIComponent(target.slug)}/${job.id}`;
 
         results.push({
@@ -372,7 +391,7 @@ export class SmartRecruitersConnector implements Connector {
           title: job.name,
           company: target.companyName,
           location: loc,
-          remoteFlag: Boolean(job.location?.remote),
+          remoteFlag: isRemote,
           description,
           postedAt: job.releasedDate,
           source: this.id,
@@ -431,15 +450,18 @@ export class RecruiteeConnector implements Connector {
         const description = [job.description ?? '', job.requirements ?? '']
           .filter(Boolean)
           .join('\n\n');
+        const loc = job.location ?? '';
+        const isRemote = Boolean(job.remote) || /\bremote\b/i.test(loc);
         if (!matchesKeywords({ title: job.title, description }, query.keywords)) continue;
+        if (!matchesLocationQuery(loc, isRemote, query.location, query.remoteOnly)) continue;
         if (!isAfterSince(job.published_at, since)) continue;
 
         results.push({
           externalId: String(job.id),
           title: job.title,
           company: target.companyName,
-          location: job.location ?? '',
-          remoteFlag: Boolean(job.remote),
+          location: loc,
+          remoteFlag: isRemote,
           description,
           postedAt: job.published_at,
           source: this.id,

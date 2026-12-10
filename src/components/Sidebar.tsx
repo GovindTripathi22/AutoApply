@@ -11,6 +11,7 @@ import {
   ScrollText,
   Send,
   Settings,
+  ShieldCheck,
   User,
   X,
 } from 'lucide-react';
@@ -47,6 +48,7 @@ interface SidebarProps {
   activeProvider: string;
   eligibleJobsCount?: number;
   reviewQueueCount?: number;
+  isAdmin?: boolean;
   mobileOpen: boolean;
   onCloseMobile: () => void;
 }
@@ -57,6 +59,7 @@ export function Sidebar({
   activeProvider,
   eligibleJobsCount = 0,
   reviewQueueCount = 0,
+  isAdmin = false,
   mobileOpen,
   onCloseMobile,
 }: SidebarProps) {
@@ -148,6 +151,38 @@ export function Sidebar({
               </div>
             )}
           </div>
+
+          {isAdmin && (
+            <div className="pt-3 mt-3 border-t border-[var(--border)]">
+              <button
+                type="button"
+                data-testid="sidebar-admin-nav"
+                onClick={() => {
+                  onSelect('admin');
+                  onCloseMobile();
+                }}
+                aria-current={activeSection === 'admin' ? 'page' : undefined}
+                className={cn(
+                  'w-full flex items-center justify-between gap-2 px-3 py-2 rounded-md text-sm font-medium transition-colors whitespace-nowrap text-left cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--ring)]',
+                  activeSection === 'admin'
+                    ? 'bg-[var(--accent)]/12 text-[var(--foreground)] font-semibold'
+                    : 'text-[var(--muted-foreground)] hover:bg-[var(--secondary)]/60 hover:text-[var(--foreground)]'
+                )}
+              >
+                <span className="flex items-center gap-3 min-w-0">
+                  <ShieldCheck
+                    className={cn(
+                      'h-4 w-4 shrink-0',
+                      activeSection === 'admin'
+                        ? 'text-[var(--accent)]'
+                        : 'text-[var(--muted-foreground)]'
+                    )}
+                  />
+                  <span className="truncate">Admin Console</span>
+                </span>
+              </button>
+            </div>
+          )}
         </nav>
       </div>
 

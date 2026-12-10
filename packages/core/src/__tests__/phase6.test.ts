@@ -462,7 +462,7 @@ describe('Phase 6 Inbox Tracker, Kanban, Timeline & Analytics', () => {
     expect(sentEmails.length).toBe(2);
 
     const stats = await dispatchIpc(runtime, 'db:stats');
-    expect(stats.schemaVersion).toBe('0008_auth_and_essentials');
+    expect(stats.schemaVersion).toBe('0009_outreach_sequences');
 
     // Also verify manual status transition works cleanly
     const moved = await dispatchIpc(runtime, 'applications:updateStatus', {
@@ -475,6 +475,10 @@ describe('Phase 6 Inbox Tracker, Kanban, Timeline & Analytics', () => {
       runtime.dbCtx.db.select().from(applicationsTable).where(eq(applicationsTable.id, app1.id)).get()
         ?.status
     ).toBe('offer');
+
+    const analyticsAfterOffer = await dispatchIpc(runtime, 'analytics:getWeekly', { weeks: 8 });
+    expect(analyticsAfterOffer.offerCount).toBe(1);
+    expect(analyticsAfterOffer.weeklySeries.reduce((sum, w) => sum + w.offers, 0)).toBe(1);
 
     runtime.dbCtx.close();
   });

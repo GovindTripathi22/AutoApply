@@ -1,4 +1,5 @@
-import { integer, real, sqliteTable, text } from 'drizzle-orm/sqlite-core';
+import { sql } from 'drizzle-orm';
+import { index, integer, real, sqliteTable, text, uniqueIndex } from 'drizzle-orm/sqlite-core';
 
 export const settingsTable = sqliteTable('settings', {
   key: text('key').primaryKey(),
@@ -404,4 +405,87 @@ export const appNotificationsTable = sqliteTable('app_notifications', {
   read: integer('read').notNull().default(0),
   createdAt: text('created_at').notNull(),
 });
+
+export const outreachContactsTable = sqliteTable(
+  'outreach_contacts',
+  {
+    id: integer('id').primaryKey({ autoIncrement: true }),
+    company: text('company').notNull(),
+    companyUrl: text('company_url').notNull().default(''),
+    waasCompanyUrl: text('waas_company_url').notNull().default(''),
+    founderName: text('founder_name').notNull().default(''),
+    founderTitle: text('founder_title').notNull().default(''),
+    linkedinUrl: text('linkedin_url').notNull().default(''),
+    email: text('email').notNull().default(''),
+    emailSourceUrl: text('email_source_url').notNull().default(''),
+    emailConfidence: real('email_confidence').notNull().default(0),
+    discoveredAt: text('discovered_at').notNull(),
+    updatedAt: text('updated_at').notNull(),
+  },
+  (table) => [index('outreach_contacts_company_idx').on(table.company)]
+);
+
+export const outreachSequencesTable = sqliteTable(
+  'outreach_sequences',
+  {
+    id: integer('id').primaryKey({ autoIncrement: true }),
+    jobId: integer('job_id').references(() => jobsTable.id, { onDelete: 'set null' }),
+    contactId: integer('contact_id').references(() => outreachContactsTable.id, {
+      onDelete: 'set null',
+    }),
+    company: text('company').notNull(),
+    companyNormalized: text('company_normalized').notNull(),
+    roleTitle: text('role_title').notNull(),
+    companyRoleKey: text('company_role_key').notNull(),
+    jobUrl: text('job_url').notNull().default(''),
+    mode: text('mode').notNull().default('assisted'),
+    status: text('status').notNull().default('active'),
+    stopReason: text('stop_reason'),
+    repliedAt: text('replied_at'),
+    followupChannel: text('followup_channel'),
+    followupScheduledAt: text('followup_scheduled_at'),
+    createdAt: text('created_at').notNull(),
+    updatedAt: text('updated_at').notNull(),
+  },
+  (table) => [
+    index('outreach_sequences_status_idx').on(table.status),
+    index('outreach_sequences_company_role_idx').on(table.companyRoleKey),
+    uniqueIndex('outreach_sequences_active_company_uidx')
+      .on(table.companyNormalized)
+      .where(sql`${table.status} IN ('active', 'paused', 'needs_human')`),
+  ]
+);
+
+export const outreachTouchesTable = sqliteTable(
+  'outreach_touches',
+  {
+    id: integer('id').primaryKey({ autoIncrement: true }),
+    sequenceId: integer('sequence_id')
+      .notNull()
+      .references(() => outreachSequencesTable.id, { onDelete: 'cascade' }),
+    stepOrder: integer('step_order').notNull(),
+    channel: text('channel').notNull(),
+    isFollowup: integer('is_followup').notNull().default(0),
+    status: text('status').notNull().default('planned'),
+    subject: text('subject').notNull().default(''),
+    body: text('body').notNull().default(''),
+    maxChars: integer('max_chars'),
+    scheduledAt: text('scheduled_at').notNull(),
+    sentAt: text('sent_at'),
+    idempotencyKey: text('idempotency_key').notNull().unique(),
+    externalMessageId: text('external_message_id'),
+    screenshotPath: text('screenshot_path'),
+    skipReason: text('skip_reason'),
+    errorMessage: text('error_message'),
+    metadataJson: text('metadata_json').notNull().default('{}'),
+    createdAt: text('created_at').notNull(),
+    updatedAt: text('updated_at').notNull(),
+  },
+  (table) => [
+    index('outreach_touches_seq_idx').on(table.sequenceId, table.stepOrder),
+    index('outreach_touches_due_idx').on(table.status, table.scheduledAt),
+    index('outreach_touches_channel_sent_idx').on(table.channel, table.status, table.sentAt),
+  ]
+);
+
 

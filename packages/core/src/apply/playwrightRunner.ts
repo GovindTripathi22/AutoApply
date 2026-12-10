@@ -7,6 +7,7 @@ import type {
   ApplyStepScreenshot,
 } from '@autoapply/shared';
 import { launchPersistentBrowserContext } from '@autoapply/connectors';
+import { browserPreviewRegistry } from '../admin/browserPreviewRegistry';
 import { detectChallengeOrCaptcha } from './safetyRails';
 import { isEeoDemographicQuestion, resolveScreeningQuestion } from './screeningQa';
 import type { ApplyStrategyContext } from './types';
@@ -47,6 +48,7 @@ export async function withPersistentApplyPage<T>(
   );
 
   try {
+    await context.addInitScript('globalThis.__name = globalThis.__name || function(fn) { return fn; };');
     const existing = context.pages();
     const page = existing[0] ?? (await context.newPage());
     page.setDefaultTimeout(12_000);
@@ -82,6 +84,15 @@ export async function captureApplyScreenshot(params: {
     url: params.page.url(),
   };
   params.screenshots.push(entry);
+  browserPreviewRegistry.recordScreenshotFile({
+    imagePath,
+    queueItemId: params.queueItemId,
+    step: params.step,
+    label: params.label,
+    url: entry.url,
+    timestamp: entry.timestamp,
+    source: 'live_agent',
+  });
   return entry;
 }
 
@@ -118,24 +129,37 @@ export async function checkPageForChallenge(page: Page): Promise<string | null> 
         visibleText: clone?.innerText ?? document.body?.innerText ?? '',
       };
     })
-    .catch(() => ({ interactiveCaptcha: false, visibleText: '' }));
+    .catch((err) => {
+      console.warn('[playwrightRunner] detectCaptchaOnPage evaluate failed:', err instanceof Error ? err.message : String(err));
+      return { interactiveCaptcha: false, visibleText: '' };
+    });
 
   if (inspection.interactiveCaptcha) {
     return 'CAPTCHA challenge';
   }
-  const htmlTitle = await page.title().catch(() => '');
+  const htmlTitle = await page.title().catch((err) => {
+    console.warn('[playwrightRunner] page.title failed:', err instanceof Error ? err.message : String(err));
+    return '';
+  });
   return detectChallengeOrCaptcha(`${htmlTitle}\n${inspection.visibleText}`);
 }
 
 export async function waitForSpaFormReady(page: Page): Promise<void> {
-  await page.waitForLoadState('networkidle', { timeout: 3500 }).catch(() => {});
+  try {
+    await page.waitForLoadState('networkidle', { timeout: 3500 });
+  } catch {
+    // SPAs with long-polling/analytics may never settle to networkidle; proceed after short paint pause
+  }
   await new Promise((r) => setTimeout(r, 350));
 }
 
 export async function resolveFormFrame(
   page: Page
 ): Promise<{ target: PlaywrightTarget; fields: DiscoveredFormField[] }> {
-  const mainFields = await extractVisibleFormFields(page.mainFrame()).catch(() => [] as DiscoveredFormField[]);
+  const mainFields = await extractVisibleFormFields(page.mainFrame()).catch((err) => {
+    console.warn('[playwrightRunner] main frame field extraction failed:', err instanceof Error ? err.message : String(err));
+    return [] as DiscoveredFormField[];
+  });
   if (mainFields.length > 0) {
     return { target: page.mainFrame(), fields: mainFields };
   }
@@ -159,7 +183,10 @@ export async function resolveFormFrame(
   let bestFields: DiscoveredFormField[] = mainFields;
 
   for (const frame of childFrames) {
-    const fields = await extractVisibleFormFields(frame).catch(() => [] as DiscoveredFormField[]);
+    const fields = await extractVisibleFormFields(frame).catch((err) => {
+      console.warn('[playwrightRunner] child frame field extraction failed:', err instanceof Error ? err.message : String(err));
+      return [] as DiscoveredFormField[];
+    });
     if (fields.length > bestFields.length) {
       bestTarget = frame;
       bestFields = fields;
@@ -170,26 +197,53 @@ export async function resolveFormFrame(
   return { target: bestTarget, fields: bestFields };
 }
 
+/**
+ * Extracts visible form controls from a Playwright Page or Frame.
+ * Keep the evaluated callback free of nested named functions (`function foo()` / `const foo = () =>`)
+ * because tsx/esbuild injects module-level `__name(...)` helpers that do not exist in browser frames.
+ */
 export async function extractVisibleFormFields(target: PlaywrightTarget): Promise<DiscoveredFormField[]> {
   return target.evaluate(() => {
     const results: DiscoveredFormField[] = [];
     const elements = Array.from(document.querySelectorAll('input, select, textarea'));
 
-    const isElementVisible = (el: Element, allowFileHidden = false): boolean => {
+    for (let idx = 0; idx < elements.length; idx++) {
+      const el = elements[idx];
+      const inputTypeCheck = (el.getAttribute('type') || '').toLowerCase();
+      const allowFileHidden = inputTypeCheck === 'file';
+
+      let visible = true;
       let curr: Element | null = allowFileHidden ? el.parentElement : el;
       while (curr) {
         const s = window.getComputedStyle(curr);
-        if (s.display === 'none' || s.visibility === 'hidden') return false;
+        if (s.display === 'none' || s.visibility === 'hidden') {
+          visible = false;
+          break;
+        }
         curr = curr.parentElement;
       }
-      if (!allowFileHidden) {
+      if (visible && !allowFileHidden) {
         const rect = el.getBoundingClientRect();
-        if (rect.width <= 0 && rect.height <= 0) return false;
+        if (rect.width <= 0 && rect.height <= 0) visible = false;
       }
-      return true;
-    };
+      if (!visible) continue;
 
-    const resolveLabelForElement = (el: Element, id: string, placeholder: string, name: string): string => {
+      const rawTag = el.tagName.toLowerCase() as 'input' | 'select' | 'textarea';
+      const inputType = (el.getAttribute('type') || (rawTag === 'select' ? 'select' : rawTag)).toLowerCase();
+      if (inputType === 'hidden' || inputType === 'submit' || inputType === 'button') continue;
+
+      const role = (el.getAttribute('role') || '').toLowerCase();
+      const ariaAutocomplete = (el.getAttribute('aria-autocomplete') || '').toLowerCase();
+      const ariaHasPopup = (el.getAttribute('aria-haspopup') || '').toLowerCase();
+      const isCombobox =
+        rawTag === 'input' &&
+        (role === 'combobox' || ariaAutocomplete === 'list' || ariaHasPopup === 'listbox');
+
+      const tag: DiscoveredFormField['tagName'] = isCombobox ? 'combobox' : rawTag;
+      const id = el.getAttribute('id') || '';
+      const name = el.getAttribute('name') || '';
+      const placeholder = el.getAttribute('placeholder') || '';
+
       let label = '';
       if (id) {
         const explicit = document.querySelector(`label[for="${CSS.escape(id)}"]`);
@@ -223,29 +277,7 @@ export async function extractVisibleFormFields(target: PlaywrightTarget): Promis
       if (!label) {
         label = (placeholder || name || id || '').trim();
       }
-      return label.replace(/\s+/g, ' ').replace(/\*+$/g, '').trim();
-    };
-
-    elements.forEach((el, idx) => {
-      const inputTypeCheck = (el.getAttribute('type') || '').toLowerCase();
-      if (!isElementVisible(el, inputTypeCheck === 'file')) return;
-
-      const rawTag = el.tagName.toLowerCase() as 'input' | 'select' | 'textarea';
-      const inputType = (el.getAttribute('type') || (rawTag === 'select' ? 'select' : rawTag)).toLowerCase();
-      if (inputType === 'hidden' || inputType === 'submit' || inputType === 'button') return;
-
-      const role = (el.getAttribute('role') || '').toLowerCase();
-      const ariaAutocomplete = (el.getAttribute('aria-autocomplete') || '').toLowerCase();
-      const ariaHasPopup = (el.getAttribute('aria-haspopup') || '').toLowerCase();
-      const isCombobox =
-        rawTag === 'input' &&
-        (role === 'combobox' || ariaAutocomplete === 'list' || ariaHasPopup === 'listbox');
-
-      const tag: DiscoveredFormField['tagName'] = isCombobox ? 'combobox' : rawTag;
-      const id = el.getAttribute('id') || '';
-      const name = el.getAttribute('name') || '';
-      const placeholder = el.getAttribute('placeholder') || '';
-      const label = resolveLabelForElement(el, id, placeholder, name);
+      label = label.replace(/\s+/g, ' ').replace(/\*+$/g, '').trim();
 
       const required =
         el.hasAttribute('required') ||
@@ -304,19 +336,70 @@ export async function extractVisibleFormFields(target: PlaywrightTarget): Promis
         options,
         radioGroupQuestion,
       });
-    });
+    }
 
     // Discover custom button-based comboboxes (e.g. button[role="combobox"] or button[aria-haspopup="listbox"])
     const customCombos = Array.from(
       document.querySelectorAll('button[role="combobox"], button[aria-haspopup="listbox"], div[role="combobox"]')
     );
-    customCombos.forEach((el, cIdx) => {
-      if (!isElementVisible(el, false)) return;
-      if (el.querySelector('input, select')) return; // already captured via inner input
+    for (let cIdx = 0; cIdx < customCombos.length; cIdx++) {
+      const el = customCombos[cIdx];
+      let visible = true;
+      let curr: Element | null = el;
+      while (curr) {
+        const s = window.getComputedStyle(curr);
+        if (s.display === 'none' || s.visibility === 'hidden') {
+          visible = false;
+          break;
+        }
+        curr = curr.parentElement;
+      }
+      if (visible) {
+        const rect = el.getBoundingClientRect();
+        if (rect.width <= 0 && rect.height <= 0) visible = false;
+      }
+      if (!visible) continue;
+      if (el.querySelector('input, select')) continue; // already captured via inner input
+
       const id = el.getAttribute('id') || '';
       const name = el.getAttribute('name') || '';
-      const label = resolveLabelForElement(el, id, '', name);
-      if (!label) return;
+
+      let label = '';
+      if (id) {
+        const explicit = document.querySelector(`label[for="${CSS.escape(id)}"]`);
+        if (explicit?.textContent?.trim()) label = explicit.textContent.trim();
+      }
+      if (!label) {
+        const labelledBy = el.getAttribute('aria-labelledby');
+        if (labelledBy) {
+          const texts = labelledBy
+            .split(/\s+/)
+            .map((refId) => document.getElementById(refId)?.textContent?.trim() || '')
+            .filter(Boolean);
+          if (texts.length > 0) label = texts.join(' ');
+        }
+      }
+      if (!label) {
+        const wrapped = el.closest('label');
+        if (wrapped?.textContent?.trim()) label = wrapped.textContent.trim();
+      }
+      if (!label) {
+        const aria = el.getAttribute('aria-label');
+        if (aria?.trim()) label = aria.trim();
+      }
+      if (!label) {
+        const group = el.closest(
+          '[role="group"], .field, .form-group, .application-question, fieldset, [class*="fieldEntry"], [class*="field-entry"], [class*="formField"], [class*="question"]'
+        );
+        const legendOrLabel = group?.querySelector('label, legend, .label, h3, h4, p, [class*="label"]');
+        if (legendOrLabel?.textContent?.trim()) label = legendOrLabel.textContent.trim();
+      }
+      if (!label) {
+        label = (name || id || '').trim();
+      }
+      label = label.replace(/\s+/g, ' ').replace(/\*+$/g, '').trim();
+      if (!label) continue;
+
       el.setAttribute('data-autoapply-combo', String(cIdx));
       const selector = `[data-autoapply-combo="${cIdx}"]`;
       const currentText = (el.textContent || '').replace(/\s+/g, ' ').trim();
@@ -333,7 +416,7 @@ export async function extractVisibleFormFields(target: PlaywrightTarget): Promis
         required: el.getAttribute('aria-required') === 'true',
         value: isPlaceholder ? '' : currentText,
       });
-    });
+    }
 
     // Discover Ashby / Lever / Modern ATS Yes/No button-group toggles
     const groupContainers = Array.from(
@@ -341,30 +424,62 @@ export async function extractVisibleFormFields(target: PlaywrightTarget): Promis
         '[class*="fieldEntry"], [class*="field-entry"], [class*="yesno"], [class*="boolean"], [role="group"], fieldset, .application-question, .form-group, .field'
       )
     );
-    groupContainers.forEach((container, gIdx) => {
-      if (!isElementVisible(container, false)) return;
-      if (container.querySelector('input:not([type="hidden"]), select, textarea')) return;
+    for (let gIdx = 0; gIdx < groupContainers.length; gIdx++) {
+      const container = groupContainers[gIdx];
+      let containerVisible = true;
+      let curr: Element | null = container;
+      while (curr) {
+        const s = window.getComputedStyle(curr);
+        if (s.display === 'none' || s.visibility === 'hidden') {
+          containerVisible = false;
+          break;
+        }
+        curr = curr.parentElement;
+      }
+      if (containerVisible) {
+        const rect = container.getBoundingClientRect();
+        if (rect.width <= 0 && rect.height <= 0) containerVisible = false;
+      }
+      if (!containerVisible) continue;
+      if (container.querySelector('input:not([type="hidden"]), select, textarea')) continue;
 
-      const btns = Array.from(container.querySelectorAll('button')).filter((b) => {
-        if (!isElementVisible(b, false)) return false;
+      const btns: Element[] = [];
+      const rawBtns = Array.from(container.querySelectorAll('button'));
+      for (let bIdx = 0; bIdx < rawBtns.length; bIdx++) {
+        const b = rawBtns[bIdx];
+        let bVisible = true;
+        let bCurr: Element | null = b;
+        while (bCurr) {
+          const s = window.getComputedStyle(bCurr);
+          if (s.display === 'none' || s.visibility === 'hidden') {
+            bVisible = false;
+            break;
+          }
+          bCurr = bCurr.parentElement;
+        }
+        if (bVisible) {
+          const rect = b.getBoundingClientRect();
+          if (rect.width <= 0 && rect.height <= 0) bVisible = false;
+        }
+        if (!bVisible) continue;
         const t = (b.textContent || '').replace(/\s+/g, ' ').trim();
-        return t.length > 0 && t.length <= 24;
-      });
-      if (btns.length < 2 || btns.length > 4) return;
+        if (t.length > 0 && t.length <= 24) btns.push(b);
+      }
+      if (btns.length < 2 || btns.length > 4) continue;
 
       const btnLabels = btns.map((b) => (b.textContent || '').replace(/\s+/g, ' ').trim());
       const hasYesNo =
         btnLabels.some((t) => /^yes$/i.test(t)) && btnLabels.some((t) => /^no$/i.test(t));
-      if (!hasYesNo) return;
+      if (!hasYesNo) continue;
 
       const headingEl = container.querySelector('label, legend, h3, h4, p, [class*="label"], span');
       const question = (headingEl?.textContent || '').replace(/\s+/g, ' ').replace(/\*+$/g, '').trim();
-      if (!question || question.length < 4 || /^(yes|no)$/i.test(question)) return;
+      if (!question || question.length < 4 || /^(yes|no)$/i.test(question)) continue;
 
       const alreadySelected = btns.some(
         (b) => b.getAttribute('aria-pressed') === 'true' || b.getAttribute('data-selected') === 'true'
       );
-      if (alreadySelected) return;
+      if (alreadySelected) continue;
 
       container.setAttribute('data-autoapply-btngroup', String(gIdx));
       results.push({
@@ -380,28 +495,82 @@ export async function extractVisibleFormFields(target: PlaywrightTarget): Promis
         value: '',
         options: btnLabels,
       });
-    });
+    }
 
     return results;
   });
 }
 
+async function verifyFileInputHasFiles(target: PlaywrightTarget, selector: string): Promise<number> {
+  try {
+    return await target.evaluate((sel) => {
+      const el = document.querySelector(sel) as HTMLInputElement | null;
+      return el?.files?.length ?? 0;
+    }, selector);
+  } catch (err) {
+    console.warn('[playwrightRunner] verifyFileInputHasFiles failed:', err instanceof Error ? err.message : String(err));
+    return 0;
+  }
+}
+
+async function verifyInputValue(target: PlaywrightTarget, selector: string): Promise<string> {
+  try {
+    return await target.evaluate((sel) => {
+      const el = document.querySelector(sel) as HTMLInputElement | HTMLTextAreaElement | null;
+      return (el?.value ?? '').trim();
+    }, selector);
+  } catch (err) {
+    console.warn('[playwrightRunner] verifyInputValue failed:', err instanceof Error ? err.message : String(err));
+    return '';
+  }
+}
+
+async function verifyCheckboxOrRadioChecked(target: PlaywrightTarget, selector: string): Promise<boolean> {
+  try {
+    return await target.evaluate((sel) => {
+      const el = document.querySelector(sel) as HTMLInputElement | null;
+      if (!el) return false;
+      return Boolean(el.checked || el.getAttribute('aria-checked') === 'true');
+    }, selector);
+  } catch (err) {
+    console.warn('[playwrightRunner] verifyCheckboxOrRadioChecked failed:', err instanceof Error ? err.message : String(err));
+    return false;
+  }
+}
+
 async function fillCustomCombobox(
   target: PlaywrightTarget,
   selector: string,
-  answer: string
+  answer: string,
+  logger?: { warn: (scope: string, msg: string, meta?: Record<string, unknown>) => unknown }
 ): Promise<string | null> {
   const locator = target.locator(selector).first();
-  await locator.click({ timeout: 4000 }).catch(() => {});
+  try {
+    await locator.click({ timeout: 4000 });
+  } catch (err) {
+    logger?.warn('playwright-runner', 'Combobox click failed', { selector, error: err instanceof Error ? err.message : String(err) });
+    return null;
+  }
 
-  const tagName = await locator.evaluate((el) => el.tagName.toLowerCase()).catch(() => '');
+  let tagName = '';
+  try {
+    tagName = await locator.evaluate((el) => el.tagName.toLowerCase());
+  } catch (err) {
+    logger?.warn('playwright-runner', 'Combobox tag lookup failed', { selector, error: err instanceof Error ? err.message : String(err) });
+  }
+
   if (tagName === 'input') {
-    await locator.fill(answer, { timeout: 4000 }).catch(() => {});
+    try {
+      await locator.fill(answer, { timeout: 4000 });
+    } catch (err) {
+      logger?.warn('playwright-runner', 'Combobox input fill failed', { selector, error: err instanceof Error ? err.message : String(err) });
+    }
   }
   await new Promise((r) => setTimeout(r, 250));
 
-  const picked = await target
-    .evaluate((wanted) => {
+  let picked: string | null = null;
+  try {
+    picked = await target.evaluate((wanted) => {
       const lower = wanted.trim().toLowerCase();
       const optionEls = Array.from(
         document.querySelectorAll(
@@ -428,14 +597,26 @@ async function fillCustomCombobox(
         return (chosen.textContent || '').replace(/\s+/g, ' ').trim();
       }
       return null;
-    }, answer)
-    .catch(() => null);
+    }, answer);
+  } catch (err) {
+    logger?.warn('playwright-runner', 'Combobox option selection evaluate failed', {
+      selector,
+      error: err instanceof Error ? err.message : String(err),
+    });
+  }
 
   if (picked) return picked;
 
   if (tagName === 'input') {
-    await locator.press('Enter').catch(() => {});
-    return answer;
+    try {
+      await locator.press('Enter');
+      const verifiedValue = await verifyInputValue(target, selector);
+      if (verifiedValue.length > 0) {
+        return verifiedValue;
+      }
+    } catch (err) {
+      logger?.warn('playwright-runner', 'Combobox Enter press failed', { selector, error: err instanceof Error ? err.message : String(err) });
+    }
   }
   return null;
 }
@@ -451,6 +632,7 @@ export async function fillDiscoveredFields(params: {
   const { page, ctx, fields, filledFields, answeredQuestions } = params;
   const settings = ctx.deps.settingsStore.getSettings();
   const llmProvider = ctx.deps.llmProviderFactory?.();
+  const logger = ctx.deps.logger;
   const autoMode = ctx.mode === 'auto';
 
   let resumeUploaded = false;
@@ -459,23 +641,63 @@ export async function fillDiscoveredFields(params: {
   for (const field of fields) {
     const meta = `${field.label} ${field.name} ${field.id} ${field.placeholder}`.toLowerCase();
 
-    // Handle file inputs (resume & cover letter)
+    // Handle file inputs (resume & cover letter) — always verify files.length > 0 after upload
     if (field.inputType === 'file') {
+      const isCoverField = meta.includes('cover') || meta.includes('letter');
       if (
-        (meta.includes('cover') || meta.includes('letter')) &&
+        isCoverField &&
         ctx.docs.coverLetterPdfPath &&
         fs.existsSync(ctx.docs.coverLetterPdfPath)
       ) {
         if (!coverUploaded) {
-          await page.locator(field.selector).first().setInputFiles(ctx.docs.coverLetterPdfPath).catch(() => {});
-          filledFields[field.key] = path.basename(ctx.docs.coverLetterPdfPath);
-          coverUploaded = true;
+          let uploadError: string | null = null;
+          try {
+            await page.locator(field.selector).first().setInputFiles(ctx.docs.coverLetterPdfPath);
+          } catch (err) {
+            uploadError = err instanceof Error ? err.message : String(err);
+            logger?.warn('playwright-runner', 'Cover letter upload failed', { field: field.key, error: uploadError });
+          }
+          const fileCount = uploadError ? 0 : await verifyFileInputHasFiles(page, field.selector);
+          if (fileCount > 0) {
+            filledFields[field.key] = path.basename(ctx.docs.coverLetterPdfPath);
+            coverUploaded = true;
+          } else if (field.required) {
+            return {
+              pendingQuestion: {
+                id: field.id || field.key || 'cover_letter_upload',
+                question: field.label || 'Cover Letter upload',
+                fieldType: 'text',
+                reason: `Required cover letter upload could not be verified (${uploadError ?? 'file input remained empty'}). Please upload manually.`,
+              },
+            };
+          } else {
+            logger?.warn('playwright-runner', 'Optional cover letter upload did not attach; skipping field', { field: field.key });
+          }
         }
-      } else if (ctx.docs.resumePdfPath && fs.existsSync(ctx.docs.resumePdfPath)) {
+      } else if (!isCoverField && ctx.docs.resumePdfPath && fs.existsSync(ctx.docs.resumePdfPath)) {
         if (!resumeUploaded || meta.includes('resume') || meta.includes('cv')) {
-          await page.locator(field.selector).first().setInputFiles(ctx.docs.resumePdfPath).catch(() => {});
-          filledFields[field.key] = path.basename(ctx.docs.resumePdfPath);
-          resumeUploaded = true;
+          let uploadError: string | null = null;
+          try {
+            await page.locator(field.selector).first().setInputFiles(ctx.docs.resumePdfPath);
+          } catch (err) {
+            uploadError = err instanceof Error ? err.message : String(err);
+            logger?.warn('playwright-runner', 'Resume upload failed', { field: field.key, error: uploadError });
+          }
+          const fileCount = uploadError ? 0 : await verifyFileInputHasFiles(page, field.selector);
+          if (fileCount > 0) {
+            filledFields[field.key] = path.basename(ctx.docs.resumePdfPath);
+            resumeUploaded = true;
+          } else {
+            // Never proceed to submit an application if the resume failed to attach.
+            return {
+              pendingQuestion: {
+                id: field.id || field.key || 'resume_upload',
+                question: field.label || 'Resume / CV upload',
+                fieldType: 'text',
+                reason: `Resume upload failed or could not be verified (${uploadError ?? 'file input remained empty'}). Please attach your resume manually before submitting.`,
+              },
+            };
+          }
         }
       }
       continue;
@@ -486,8 +708,28 @@ export async function fillDiscoveredFields(params: {
       field.tagName === 'textarea' &&
       (meta.includes('cover letter') || meta.includes('cover_letter') || meta.includes('coverletter'))
     ) {
-      await page.locator(field.selector).first().fill(ctx.docs.coverLetterText, { timeout: 4000 }).catch(() => {});
-      filledFields[field.key] = `Cover letter (${ctx.docs.coverLetterText.length} chars)`;
+      let fillError: string | null = null;
+      try {
+        await page.locator(field.selector).first().fill(ctx.docs.coverLetterText, { timeout: 4000 });
+      } catch (err) {
+        fillError = err instanceof Error ? err.message : String(err);
+        logger?.warn('playwright-runner', 'Cover letter textarea fill failed', { field: field.key, error: fillError });
+      }
+      const verifiedValue = fillError ? '' : await verifyInputValue(page, field.selector);
+      if (verifiedValue.length > 0) {
+        filledFields[field.key] = `Cover letter (${verifiedValue.length} chars)`;
+      } else if (field.required) {
+        return {
+          pendingQuestion: {
+            id: field.id || field.key || 'cover_letter_text',
+            question: field.label || 'Cover Letter',
+            fieldType: 'text',
+            reason: `Required cover letter field could not be filled (${fillError ?? 'field remained empty'}). Please fill it manually.`,
+          },
+        };
+      } else {
+        logger?.warn('playwright-runner', 'Optional cover letter textarea remained empty; skipping field', { field: field.key });
+      }
       continue;
     }
 
@@ -496,10 +738,32 @@ export async function fillDiscoveredFields(params: {
       const isMarketing = /\b(newsletter|marketing|promotional|sms|text messages|job alerts|future opportunities|talent community)\b/i.test(meta);
       const isConsent = /\b(consent|terms|privacy|acknowledge|agree|gdpr|certify|confirm|policy|declaration|retain|data processing)\b/i.test(meta);
       if (!isMarketing && (isConsent || field.required)) {
-        await page.locator(field.selector).first().check({ timeout: 3000 }).catch(async () => {
-          await page.locator(field.selector).first().click({ timeout: 3000 }).catch(() => {});
-        });
-        filledFields[field.key] = 'checked';
+        let checkError: string | null = null;
+        try {
+          await page.locator(field.selector).first().check({ timeout: 3000 });
+        } catch (err) {
+          checkError = err instanceof Error ? err.message : String(err);
+          try {
+            await page.locator(field.selector).first().click({ timeout: 3000 });
+            checkError = null;
+          } catch (clickErr) {
+            checkError = clickErr instanceof Error ? clickErr.message : String(clickErr);
+            logger?.warn('playwright-runner', 'Checkbox check/click failed', { field: field.key, error: checkError });
+          }
+        }
+        const isChecked = await verifyCheckboxOrRadioChecked(page, field.selector);
+        if (isChecked) {
+          filledFields[field.key] = 'checked';
+        } else {
+          return {
+            pendingQuestion: {
+              id: field.id || field.key || 'consent_checkbox',
+              question: field.label || field.name || 'Required consent checkbox',
+              fieldType: 'legal',
+              reason: `Consent or required checkbox could not be verified as checked (${checkError ?? 'checkbox remained unchecked'}). Please review and check it manually.`,
+            },
+          };
+        }
       }
       continue;
     }
@@ -533,8 +797,9 @@ export async function fillDiscoveredFields(params: {
 
       if (resolution.resolved && resolution.answer !== undefined) {
         const wanted = resolution.answer.trim().toLowerCase();
-        const clickedLabel = await page
-          .evaluate(
+        let clickedLabel: string | null = null;
+        try {
+          clickedLabel = await page.evaluate(
             ({ sel, targetAns }) => {
               const container = document.querySelector(sel);
               if (!container) return null;
@@ -553,8 +818,10 @@ export async function fillDiscoveredFields(params: {
               return null;
             },
             { sel: field.selector, targetAns: wanted }
-          )
-          .catch(() => null);
+          );
+        } catch (err) {
+          logger?.warn('playwright-runner', 'Button group click failed', { field: field.key, error: err instanceof Error ? err.message : String(err) });
+        }
 
         if (clickedLabel) {
           filledFields[field.key] = clickedLabel;
@@ -566,6 +833,19 @@ export async function fillDiscoveredFields(params: {
           });
           continue;
         }
+
+        if (field.required) {
+          return {
+            pendingQuestion: {
+              id: field.id || questionText,
+              question: questionText,
+              fieldType: 'radio',
+              options: field.options,
+              reason: `Could not select "${resolution.answer}" in required button group. Please choose an option manually.`,
+            },
+          };
+        }
+        continue;
       }
 
       if ((field.required || resolution.pendingQuestion?.fieldType === 'legal') && !params.allowOptionalUnknown) {
@@ -598,44 +878,82 @@ export async function fillDiscoveredFields(params: {
     });
 
     if (resolution.resolved && resolution.answer !== undefined) {
+      let verifiedFilledValue: string | null = null;
+      let fillError: string | null = null;
+
       if (field.tagName === 'combobox') {
-        const picked = await fillCustomCombobox(page, field.selector, resolution.answer);
-        filledFields[field.key] = picked ?? resolution.answer;
+        verifiedFilledValue = await fillCustomCombobox(page, field.selector, resolution.answer, logger);
       } else if (field.tagName === 'select') {
-        const selected = await page.evaluate(
-          ({ sel, wanted }) => {
-            const el = document.querySelector(sel) as HTMLSelectElement | null;
-            if (!el) return null;
-            const lower = wanted.toLowerCase();
-            const opt =
-              Array.from(el.options).find(
-                (o) => o.value.toLowerCase() === lower || (o.textContent ?? '').trim().toLowerCase() === lower
-              ) ||
-              Array.from(el.options).find((o) => (o.textContent ?? '').toLowerCase().includes(lower));
-            if (opt) {
-              el.value = opt.value;
-              el.dispatchEvent(new Event('change', { bubbles: true }));
-              return opt.textContent?.trim() || opt.value;
-            }
-            return null;
-          },
-          { sel: field.selector, wanted: resolution.answer }
-        );
-        filledFields[field.key] = selected ?? resolution.answer;
+        try {
+          verifiedFilledValue = await page.evaluate(
+            ({ sel, wanted }) => {
+              const el = document.querySelector(sel) as HTMLSelectElement | null;
+              if (!el) return null;
+              const lower = wanted.toLowerCase();
+              const opt =
+                Array.from(el.options).find(
+                  (o) => o.value.toLowerCase() === lower || (o.textContent ?? '').trim().toLowerCase() === lower
+                ) ||
+                Array.from(el.options).find((o) => (o.textContent ?? '').toLowerCase().includes(lower));
+              if (opt) {
+                el.value = opt.value;
+                el.dispatchEvent(new Event('change', { bubbles: true }));
+                return el.value === opt.value ? (opt.textContent?.trim() || opt.value) : null;
+              }
+              return null;
+            },
+            { sel: field.selector, wanted: resolution.answer }
+          );
+        } catch (err) {
+          fillError = err instanceof Error ? err.message : String(err);
+          logger?.warn('playwright-runner', 'Select field update failed', { field: field.key, error: fillError });
+        }
       } else {
         const locator = page.locator(field.selector).first();
-        await locator.fill(resolution.answer, { timeout: 4000 }).catch(() => {});
-        filledFields[field.key] = resolution.answer;
+        try {
+          await locator.fill(resolution.answer, { timeout: 4000 });
+        } catch (err) {
+          fillError = err instanceof Error ? err.message : String(err);
+          logger?.warn('playwright-runner', 'Text field fill failed', { field: field.key, error: fillError });
+        }
+        if (!fillError) {
+          const domValue = await verifyInputValue(page, field.selector);
+          if (domValue.length > 0 || resolution.answer.trim().length === 0) {
+            verifiedFilledValue = domValue || resolution.answer;
+          }
+        }
       }
 
-      if (!['profile'].includes(resolution.source ?? '') || isEeoDemographicQuestion(questionText)) {
-        answeredQuestions.push({
-          question: questionText,
-          answer: resolution.answer,
-          source: resolution.source ?? 'profile',
-          savedToAnswerBank: Boolean(resolution.savedToAnswerBank),
-        });
+      if (verifiedFilledValue !== null) {
+        filledFields[field.key] = verifiedFilledValue;
+        if (!['profile'].includes(resolution.source ?? '') || isEeoDemographicQuestion(questionText)) {
+          answeredQuestions.push({
+            question: questionText,
+            answer: verifiedFilledValue,
+            source: resolution.source ?? 'profile',
+            savedToAnswerBank: Boolean(resolution.savedToAnswerBank),
+          });
+        }
+        continue;
       }
+
+      // Fill failed or DOM verification showed empty/unmatched value
+      if (field.required) {
+        return {
+          pendingQuestion: {
+            id: field.id || field.name || questionText,
+            question: questionText,
+            fieldType: field.tagName === 'select' || field.tagName === 'combobox' ? 'select' : 'text',
+            options: field.options,
+            reason: `Required field "${questionText}" could not be filled or verified (${fillError ?? 'value did not stick in the form'}). Please complete it manually.`,
+          },
+        };
+      }
+      logger?.warn('playwright-runner', 'Optional field fill failed or could not be verified; skipping', {
+        field: field.key,
+        question: questionText,
+        error: fillError ?? 'dom_mismatch',
+      });
       continue;
     }
 
@@ -691,16 +1009,42 @@ export async function fillDiscoveredFields(params: {
         groupFields.find((f) => f.label.trim().toLowerCase().includes(wanted)) ??
         groupFields.find((f) => wanted.includes(f.label.trim().toLowerCase()) && f.label.trim().length > 0);
       if (matched) {
-        await page.locator(matched.selector).first().check({ timeout: 3000 }).catch(async () => {
-          await page.locator(matched.selector).first().click({ timeout: 3000 }).catch(() => {});
-        });
-        filledFields[questionText] = matched.label || resolution.answer;
-        answeredQuestions.push({
-          question: questionText,
-          answer: matched.label || resolution.answer,
-          source: resolution.source ?? 'profile',
-          savedToAnswerBank: Boolean(resolution.savedToAnswerBank),
-        });
+        let radioError: string | null = null;
+        try {
+          await page.locator(matched.selector).first().check({ timeout: 3000 });
+        } catch (err) {
+          radioError = err instanceof Error ? err.message : String(err);
+          try {
+            await page.locator(matched.selector).first().click({ timeout: 3000 });
+            radioError = null;
+          } catch (clickErr) {
+            radioError = clickErr instanceof Error ? clickErr.message : String(clickErr);
+            logger?.warn('playwright-runner', 'Radio button selection failed', { groupKey, selector: matched.selector, error: radioError });
+          }
+        }
+        const isChecked = await verifyCheckboxOrRadioChecked(page, matched.selector);
+        if (isChecked) {
+          filledFields[questionText] = matched.label || resolution.answer;
+          answeredQuestions.push({
+            question: questionText,
+            answer: matched.label || resolution.answer,
+            source: resolution.source ?? 'profile',
+            savedToAnswerBank: Boolean(resolution.savedToAnswerBank),
+          });
+          continue;
+        }
+        if (isRequired) {
+          return {
+            pendingQuestion: {
+              id: groupKey,
+              question: questionText,
+              fieldType: 'radio',
+              options: optionLabels,
+              reason: `Required radio selection "${questionText}" could not be verified as checked (${radioError ?? 'radio remained unchecked'}). Please select it manually.`,
+            },
+          };
+        }
+        logger?.warn('playwright-runner', 'Optional radio selection could not be verified; skipping', { groupKey });
         continue;
       }
     }

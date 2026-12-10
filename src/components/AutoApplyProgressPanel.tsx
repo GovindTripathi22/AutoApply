@@ -2,6 +2,7 @@ import { motion } from 'motion/react';
 import {
   AlertTriangle,
   CheckCircle2,
+  Clock,
   ExternalLink,
   FileCheck2,
   Loader2,
@@ -20,7 +21,7 @@ interface AutoApplyProgressPanelProps {
 const PIPELINE_STEPS = [
   { id: 'tailoring', label: '1. Build 90+ ATS Resume', icon: FileCheck2 },
   { id: 'applying', label: '2. Auto-Fill Portal & Submit', icon: Send },
-  { id: 'done', label: '3. Track & Next Eligible Job', icon: CheckCircle2 },
+  { id: 'done', label: '3. Pace & Next Eligible Job', icon: CheckCircle2 },
 ] as const;
 
 export function AutoApplyProgressPanel({
@@ -42,11 +43,15 @@ export function AutoApplyProgressPanel({
       ? 0
       : status.currentStep === 'applying'
         ? 1
-        : status.currentStep === 'pacing' || status.currentStep === 'completed'
+        : status.currentStep === 'cooling_down' ||
+            status.currentStep === 'pacing' ||
+            status.currentStep === 'completed'
           ? 2
           : -1;
 
   const remaining = Math.max(0, status.totalEligible - status.processedCount);
+  const skippedCount = status.skippedCount ?? 0;
+  const isCoolingDown = status.running && status.currentStep === 'cooling_down';
 
   return (
     <motion.div
@@ -78,54 +83,84 @@ export function AutoApplyProgressPanel({
               )}
             >
               {isCurrent ? (
-                <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--accent)] shrink-0" />
+                isCoolingDown && idx === 2 ? (
+                  <Clock className="h-3.5 w-3.5 text-[var(--accent)] shrink-0" />
+                ) : (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--accent)] shrink-0" />
+                )
               ) : isComplete ? (
                 <CheckCircle2 className="h-3.5 w-3.5 text-emerald-500 shrink-0" />
               ) : (
                 <Icon className="h-3.5 w-3.5 shrink-0 opacity-70" />
               )}
-              <span className="truncate">{step.label}</span>
+              <span className="truncate tabular-nums">
+                {isCoolingDown && idx === 2 && status.cooldownSecondsRemaining
+                  ? `3. Cooling down (${status.cooldownSecondsRemaining}s)`
+                  : step.label}
+              </span>
             </div>
           );
         })}
       </div>
 
-      {/* Animated Progress Bar & Counters */}
+      {/* Animated Progress Bar & Clean Tabular Breakdown */}
       <div className="space-y-2">
         <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-          <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
-            <span className="font-mono tabular-nums font-semibold text-[var(--foreground)]">
-              {status.processedCount} / {status.totalEligible} jobs ({pct}%)
+          <div className="flex flex-wrap items-center gap-x-2 gap-y-1 font-mono tabular-nums">
+            <span className="font-semibold text-[var(--foreground)]">
+              {status.processedCount} / {status.totalEligible} ({pct}%)
             </span>
-            <span className="text-emerald-600 dark:text-emerald-400 font-medium font-mono tabular-nums">
+            <span aria-hidden="true" className="text-[var(--muted-foreground)]">·</span>
+            <span className="text-emerald-600 dark:text-emerald-400 font-medium">
               {status.appliedCount} applied
             </span>
-            <span className="text-[var(--muted-foreground)] font-mono tabular-nums">
+            {skippedCount > 0 && (
+              <>
+                <span aria-hidden="true" className="text-[var(--muted-foreground)]">·</span>
+                <span className="text-[var(--muted-foreground)]">
+                  {skippedCount} skipped
+                </span>
+              </>
+            )}
+            <span aria-hidden="true" className="text-[var(--muted-foreground)]">·</span>
+            <span className="text-[var(--muted-foreground)]">
               {remaining} remaining
             </span>
             {status.currentAtsScore ? (
-              <span className="inline-flex items-center gap-1 font-mono tabular-nums text-[var(--accent)] font-medium">
-                <Sparkles className="h-3 w-3" />
-                {status.currentAtsScore}/100 ATS
-              </span>
+              <>
+                <span aria-hidden="true" className="text-[var(--muted-foreground)]">·</span>
+                <span className="inline-flex items-center gap-1 text-[var(--accent)] font-medium">
+                  <Sparkles className="h-3 w-3" />
+                  {status.currentAtsScore}/100 ATS
+                </span>
+              </>
             ) : null}
             {totalNeedsReview > 0 && (
-              <button
-                type="button"
-                onClick={onOpenNeedsReview}
-                className="inline-flex items-center gap-1 text-amber-600 dark:text-amber-400 font-semibold hover:underline cursor-pointer"
-              >
-                <AlertTriangle className="h-3 w-3" />
-                {totalNeedsReview} quick answer needed
-              </button>
+              <>
+                <span aria-hidden="true" className="text-[var(--muted-foreground)]">·</span>
+                <button
+                  type="button"
+                  onClick={onOpenNeedsReview}
+                  className="inline-flex items-center gap-1 text-amber-600 dark:text-amber-400 font-semibold hover:underline cursor-pointer font-sans"
+                >
+                  <AlertTriangle className="h-3 w-3" />
+                  {totalNeedsReview} quick answer needed
+                </button>
+              </>
             )}
             {status.failedCount > 0 && (
-              <span className="text-red-600 dark:text-red-400 font-medium font-mono tabular-nums">
-                {status.failedCount} failed
-              </span>
+              <>
+                <span aria-hidden="true" className="text-[var(--muted-foreground)]">·</span>
+                <span className="text-red-600 dark:text-red-400 font-medium">
+                  {status.failedCount} failed
+                </span>
+              </>
             )}
           </div>
-          <span className="text-[11px] text-[var(--muted-foreground)] truncate max-w-md">
+          <span
+            data-testid="auto-apply-status-message"
+            className="text-[11px] text-[var(--muted-foreground)] truncate max-w-md tabular-nums"
+          >
             {status.lastMessage}
           </span>
         </div>
@@ -183,9 +218,19 @@ export function AutoApplyProgressPanel({
                     {res.outcome === 'dry_run' ? 'Prepared (Preview)' : 'Auto-Submitted'}
                   </span>
                 ) : res.outcome === 'skipped' ? (
-                  <span className="text-[var(--muted-foreground)]">Auto-skipped (external login)</span>
+                  <span
+                    className="text-[var(--muted-foreground)] truncate max-w-[240px]"
+                    title={res.message}
+                  >
+                    Skipped cleanly
+                  </span>
                 ) : (
-                  <span className="text-[var(--muted-foreground)] capitalize">{res.outcome}</span>
+                  <span
+                    className="text-red-600 dark:text-red-400 font-medium truncate max-w-[240px]"
+                    title={res.message}
+                  >
+                    Failed
+                  </span>
                 )}
               </div>
             </motion.div>

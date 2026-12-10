@@ -1,6 +1,6 @@
 import * as cheerio from 'cheerio';
 import { conditionalFetch, conditionalFetchJson } from './http';
-import { cleanHtmlToText } from './normalize';
+import { cleanHtmlToText, extractHttpUrlsFromHtml, matchesLocationQuery } from './normalize';
 import type { Connector, ConnectorQuery, RawJob } from './types';
 
 const QUERY_STOP_WORDS = new Set([
@@ -77,6 +77,9 @@ export class RemoteOkConnector implements Connector {
       if (since && postedAt && Date.parse(postedAt) < since.getTime()) continue;
       const combined = `${item.position} ${item.company} ${(item.tags ?? []).join(' ')} ${item.description ?? ''}`;
       if (!matchesQueryTerms(combined, query.keywords)) continue;
+      if (!matchesLocationQuery(item.location || 'Remote', true, query.location, query.remoteOnly)) {
+        continue;
+      }
 
       jobs.push({
         externalId: String(item.id ?? item.url ?? item.position),
@@ -154,7 +157,13 @@ export class RemotiveConnector implements Connector {
           return false;
         }
         const hay = `${j.title} ${j.company_name} ${(j.tags ?? []).join(' ')} ${j.description ?? ''}`;
-        return matchesQueryTerms(hay, query.keywords);
+        if (!matchesQueryTerms(hay, query.keywords)) return false;
+        return matchesLocationQuery(
+          j.candidate_required_location || 'Remote',
+          true,
+          query.location,
+          query.remoteOnly
+        );
       })
       .slice(0, 60)
       .map((j) => ({
@@ -210,6 +219,7 @@ export class WeWorkRemotelyConnector implements Connector {
 
       if (since && pubDate && Date.parse(pubDate) < since.getTime()) return;
       if (!matchesQueryTerms(`${fullTitle} ${desc}`, query.keywords)) return;
+      if (!matchesLocationQuery(region, true, query.location, query.remoteOnly)) return;
 
       const colonIdx = fullTitle.indexOf(':');
       const company = colonIdx > 0 ? fullTitle.slice(0, colonIdx).trim() : 'WeWorkRemotely';
@@ -283,13 +293,35 @@ export class HnWhoIsHiringConnector implements Connector {
       const clean = cleanHtmlToText(comment.text);
       if (!matchesQueryTerms(clean, query.keywords)) continue;
 
+      const extractedUrls = extractHttpUrlsFromHtml(comment.text);
+      const pickBestHnUrl = (urls: string[]): string | undefined => {
+        if (urls.length === 0) return undefined;
+        // Prefer Direct ATS job links first (highest auto-apply success rate)
+        const atsLink = urls.find((u) =>
+          /(boards\.greenhouse\.io|job-boards\.greenhouse\.io|jobs\.lever\.co|jobs\.ashbyhq\.com|apply\.workable\.com|jobs\.smartrecruiters\.com|\.recruitee\.com)/i.test(
+            u
+          )
+        );
+        if (atsLink) return atsLink;
+        // Next prefer explicit careers / jobs / hiring / workatastartup links
+        const careerLink = urls.find((u) =>
+          /(\/(careers|jobs|hiring|apply|openings)|workatastartup\.com|ycombinator\.com\/companies)/i.test(u)
+        );
+        if (careerLink) return careerLink;
+        return urls[0];
+      };
+
       const firstLineRaw = clean.split('\n')[0] || '';
       const firstLine = firstLineRaw.length > 220 ? firstLineRaw.slice(0, 220) : firstLineRaw;
       const parts = firstLine
         .split('|')
         .map((p) => p.trim())
         .filter(Boolean);
-      const company = (parts[0] || 'HN Startup').replace(/\s*\(YC\s*[SWFX]\d{2}\)/i, '').trim() || 'HN Startup';
+      const company =
+        (parts[0] || 'HN Startup')
+          .replace(/https?:\/\/\S+/gi, '')
+          .replace(/\s*\(YC\s*[SWFX]\d{2}\)/i, '')
+          .trim() || 'HN Startup';
       const isNonRoleHeaderPart = (val: string) =>
         /^https?:\/\//i.test(val) ||
         /\b(remote|onsite|on-?site|hybrid|in\s*person|full[-\s]?time|part[-\s]?time|contract|visa|relocation|yc\s*[swfx]\d{2}|y\s*combinator)\b/i.test(
@@ -300,7 +332,12 @@ export class HnWhoIsHiringConnector implements Connector {
       const bodyRoleMatch = clean.match(
         /\b((?:Senior|Junior|Staff|Full[-\s]?Stack|Front[-\s]?End|Back[-\s]?End|Founding|Mobile|Platform|Solutions|Software|ML|AI|Data|Product|DevOps|Site Reliability)(?:\s*[+\/&]\s*(?:Mobile|Web|Backend|Frontend|AI))?\s+(?:Software\s+Engineer(?:ing)?(?:\s+Intern)?|Full[-\s]?Stack\s+(?:Engineer|Developer)|Frontend\s+(?:Engineer|Developer)|Front[-\s]?End\s+(?:Engineer|Developer)|Backend\s+(?:Engineer|Developer)|Mobile\s+(?:Engineer|Developer)|Developer|Engineer(?:\s+Intern)?))\b/i
       );
-      const title = headerRole || bodyRoleMatch?.[1]?.trim() || 'Software Engineer';
+      const rawTitle = headerRole || bodyRoleMatch?.[1]?.trim() || 'Software Engineer';
+      const title =
+        rawTitle
+          .replace(/https?:\/\/\S+/gi, '')
+          .replace(/\s+/g, ' ')
+          .trim() || 'Software Engineer';
 
       const cleanLocationCandidate = (seg: string): string => {
         const trimmed = seg
@@ -309,19 +346,29 @@ export class HnWhoIsHiringConnector implements Connector {
           .replace(/\s+/g, ' ')
           .trim();
         // Cut off if a sentence concatenated onto the last header pipe segment
-        const cut = trimmed.split(/(?<=[a-z0-9])\s+(?:We\s+are|Our\s+team|Looking\s+for|Hiring\s+for|About\s+us)\b|(?<=[a-z])(?=[A-Z][a-z]{2,}\s+(?:is|are|was|builds|helps))/)[0]?.trim() ?? trimmed;
+        const cut =
+          trimmed
+            .split(
+              /(?<=[a-z0-9])\s+(?:We\s+are|Our\s+team|Looking\s+for|Hiring\s+for|About\s+us)\b|(?<=[a-z])(?=[A-Z][a-z]{2,}\s+(?:is|are|was|builds|helps))/
+            )[0]
+            ?.trim() ?? trimmed;
         return cut.slice(0, 60).trim();
       };
 
       const rawLocationPart = parts.slice(1).find(
         (p) =>
           p.length <= 90 &&
-          (/\b(remote|onsite|on-?site|hybrid|in\s*person)\b|,\s*(?:[A-Z]{2}|US|USA|UK|India|Canada|Germany)\b/i.test(p))
+          /\b(remote|onsite|on-?site|hybrid|in\s*person)\b|,\s*(?:[A-Z]{2}|US|USA|UK|India|Canada|Germany)\b/i.test(
+            p
+          )
       );
       const location =
         (rawLocationPart ? cleanLocationCandidate(rawLocationPart) : '') ||
         (/\bremote\b/i.test(firstLine) ? 'Remote' : 'Unspecified');
-      const urlMatch = clean.match(/https?:\/\/[^\s)>]+/i)?.[0];
+      const isRemote = /\bremote\b/i.test(`${location} ${clean.slice(0, 300)}`);
+      if (!matchesLocationQuery(location, isRemote, query.location, query.remoteOnly)) continue;
+
+      const urlMatch = pickBestHnUrl(extractedUrls);
       const emailMatch = clean.match(/\b[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}\b/i)?.[0];
       const hnLink = `https://news.ycombinator.com/item?id=${comment.id}`;
 
@@ -330,7 +377,7 @@ export class HnWhoIsHiringConnector implements Connector {
         title: title.slice(0, 140),
         company: company.slice(0, 100),
         location: location.slice(0, 80),
-        remoteFlag: /\bremote\b/i.test(`${location} ${clean.slice(0, 300)}`),
+        remoteFlag: isRemote,
         description: clean,
         postedAt: comment.created_at,
         source: this.id,
@@ -383,7 +430,13 @@ export class ArbeitnowConnector implements Connector {
       .filter((j) => {
         const posted = j.created_at ? j.created_at * 1000 : null;
         if (since && posted && posted < since.getTime()) return false;
-        return matchesQueryTerms(`${j.title} ${j.description}`, query.keywords);
+        if (!matchesQueryTerms(`${j.title} ${j.description}`, query.keywords)) return false;
+        return matchesLocationQuery(
+          j.location || (j.remote ? 'Remote' : 'Europe'),
+          Boolean(j.remote),
+          query.location,
+          query.remoteOnly
+        );
       })
       .slice(0, 60)
       .map((j) => ({

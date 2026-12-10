@@ -28,39 +28,69 @@ export interface ChromiumAvailability {
 const managedBrowsers = new Set<Browser>();
 const managedContexts = new Set<BrowserContext>();
 
-export function resolveChromiumExecutablePath(
-  defaultPath?: string
+const SYSTEM_CHROME_PATHS = [
+  '/usr/bin/google-chrome',
+  '/usr/bin/google-chrome-stable',
+  '/opt/google/chrome/chrome',
+  '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+  'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
+  'C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe',
+];
+
+const SYSTEM_EDGE_PATHS = [
+  '/usr/bin/microsoft-edge',
+  '/usr/bin/microsoft-edge-stable',
+  '/opt/microsoft/msedge/msedge',
+  '/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge',
+  'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe',
+  'C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe',
+];
+
+const BUNDLED_OR_CHROMIUM_PATHS = [
+  '/ms-playwright/chrome-headless-shell-linux64/chrome-headless-shell',
+  '/usr/bin/chromium',
+  '/usr/bin/chromium-browser',
+  '/snap/bin/chromium',
+];
+
+export function findExecutableOnPath(
+  binaryNames: string[],
+  envPath: string = process.env.PATH ?? '',
+  existsFn: (filePath: string) => boolean = fs.existsSync
 ): string | undefined {
-  if (defaultPath && fs.existsSync(defaultPath)) {
+  if (!envPath) return undefined;
+  const dirs = envPath.split(path.delimiter).filter(Boolean);
+  for (const dir of dirs) {
+    for (const bin of binaryNames) {
+      const fullPath = path.join(dir, bin);
+      if (existsFn(fullPath)) {
+        return fullPath;
+      }
+    }
+  }
+  return undefined;
+}
+
+export function resolveBundledChromiumPath(
+  defaultPath?: string,
+  existsFn: (filePath: string) => boolean = fs.existsSync
+): string | undefined {
+  if (defaultPath && existsFn(defaultPath)) {
     return defaultPath;
   }
 
   const envPath = process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH?.trim();
-  if (envPath && fs.existsSync(envPath)) {
+  if (envPath && existsFn(envPath)) {
     return envPath;
   }
 
-  const candidates = [
-    '/ms-playwright/chrome-headless-shell-linux64/chrome-headless-shell',
-    '/usr/bin/chromium',
-    '/usr/bin/chromium-browser',
-    '/usr/bin/google-chrome',
-    '/usr/bin/google-chrome-stable',
-    '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
-    '/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge',
-    'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
-    'C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe',
-    'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe',
-    'C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe',
-  ];
-
-  for (const candidate of candidates) {
-    if (fs.existsSync(candidate)) {
+  for (const candidate of BUNDLED_OR_CHROMIUM_PATHS) {
+    if (existsFn(candidate)) {
       return candidate;
     }
   }
 
-  if (fs.existsSync('/ms-playwright')) {
+  if (existsFn('/ms-playwright')) {
     try {
       const entries = fs.readdirSync('/ms-playwright');
       for (const entry of entries) {
@@ -70,16 +100,62 @@ export function resolveChromiumExecutablePath(
           'chrome-headless-shell-linux64',
           'chrome-headless-shell'
         );
-        if (fs.existsSync(shellPath)) return shellPath;
+        if (existsFn(shellPath)) return shellPath;
         const fullPath = path.join('/ms-playwright', entry, 'chrome-linux64', 'chrome');
-        if (fs.existsSync(fullPath)) return fullPath;
+        if (existsFn(fullPath)) return fullPath;
       }
     } catch {
       // Directory unreadable on some hosts; fall through to channel discovery
     }
   }
 
+  const pathChromium = findExecutableOnPath(['chromium', 'chromium-browser'], process.env.PATH ?? '', existsFn);
+  if (pathChromium) return pathChromium;
+
   return undefined;
+}
+
+export function resolveSystemBrowserCandidate(
+  existsFn: (filePath: string) => boolean = fs.existsSync,
+  envPath: string = process.env.PATH ?? ''
+): { channel: 'chrome' | 'msedge'; executablePath: string } | null {
+  for (const candidate of SYSTEM_CHROME_PATHS) {
+    if (existsFn(candidate)) {
+      return { channel: 'chrome', executablePath: candidate };
+    }
+  }
+  const pathChrome = findExecutableOnPath(
+    ['google-chrome', 'google-chrome-stable', 'chrome', 'chrome.exe'],
+    envPath,
+    existsFn
+  );
+  if (pathChrome) {
+    return { channel: 'chrome', executablePath: pathChrome };
+  }
+
+  for (const candidate of SYSTEM_EDGE_PATHS) {
+    if (existsFn(candidate)) {
+      return { channel: 'msedge', executablePath: candidate };
+    }
+  }
+  const pathEdge = findExecutableOnPath(
+    ['microsoft-edge', 'microsoft-edge-stable', 'msedge', 'msedge.exe'],
+    envPath,
+    existsFn
+  );
+  if (pathEdge) {
+    return { channel: 'msedge', executablePath: pathEdge };
+  }
+
+  return null;
+}
+
+export function resolveChromiumExecutablePath(
+  defaultPath?: string
+): string | undefined {
+  const bundled = resolveBundledChromiumPath(defaultPath);
+  if (bundled) return bundled;
+  return resolveSystemBrowserCandidate()?.executablePath;
 }
 
 export interface ChromiumTypeLike {
@@ -227,52 +303,38 @@ export async function launchPersistentBrowserContext(
 
 /**
  * Non-destructive availability probe used by /api/health and scripts/doctor.ts.
+ * Distinguishes bundled Chromium from system Chrome and Microsoft Edge (including PATH binaries).
  */
-export async function detectChromiumAvailability(): Promise<ChromiumAvailability> {
+export async function detectChromiumAvailability(options?: {
+  existsFn?: (filePath: string) => boolean;
+  envPath?: string;
+}): Promise<ChromiumAvailability> {
+  const existsFn = options?.existsFn ?? fs.existsSync;
+  const envPath = options?.envPath ?? process.env.PATH ?? '';
   try {
     const chromium = await getChromium();
-    const resolved = resolveChromiumExecutablePath(chromium.executablePath());
-    if (resolved) {
+    const bundled = resolveBundledChromiumPath(chromium.executablePath(), existsFn);
+    if (bundled) {
+      const lower = bundled.toLowerCase();
+      const channel: 'bundled' | 'chrome' | 'msedge' = lower.includes('msedge') || lower.includes('edge')
+        ? 'msedge'
+        : lower.includes('google-chrome') || lower.includes('google chrome') || lower.endsWith('chrome.exe')
+          ? 'chrome'
+          : 'bundled';
       return {
         available: true,
-        executablePath: resolved,
-        channel: 'bundled',
+        executablePath: bundled,
+        channel,
       };
     }
 
-    // Check system Chrome / Edge without launching a window
-    const systemChannels: Array<{ channel: 'chrome' | 'msedge'; paths: string[] }> = [
-      {
-        channel: 'chrome',
-        paths: [
-          '/usr/bin/google-chrome',
-          '/usr/bin/google-chrome-stable',
-          '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
-          'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
-          'C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe',
-        ],
-      },
-      {
-        channel: 'msedge',
-        paths: [
-          '/usr/bin/microsoft-edge',
-          '/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge',
-          'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe',
-          'C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe',
-        ],
-      },
-    ];
-
-    for (const entry of systemChannels) {
-      for (const candidate of entry.paths) {
-        if (fs.existsSync(candidate)) {
-          return {
-            available: true,
-            executablePath: candidate,
-            channel: entry.channel,
-          };
-        }
-      }
+    const systemBrowser = resolveSystemBrowserCandidate(existsFn, envPath);
+    if (systemBrowser) {
+      return {
+        available: true,
+        executablePath: systemBrowser.executablePath,
+        channel: systemBrowser.channel,
+      };
     }
 
     return {

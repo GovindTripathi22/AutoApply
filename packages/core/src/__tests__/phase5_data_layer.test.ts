@@ -132,7 +132,7 @@ describe('Phase 5: Data Layer Correctness & Performance', () => {
       const stats = await dispatchIpc(ctx.runtime, 'db:stats');
       expect(stats.jobsCount).toBe(1);
       expect(stats.skillsCount).toBe(1);
-      expect(stats.schemaVersion).toBe('0008_auth_and_essentials');
+      expect(stats.schemaVersion).toBe('0009_outreach_sequences');
 
       const setup = await dispatchIpc(ctx.runtime, 'setup:getStatus');
       expect(setup.skillsCount).toBe(1);

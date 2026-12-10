@@ -6,10 +6,11 @@ import {
   CheckCircle2,
   Clock,
   ExternalLink,
+  Globe2,
   Loader2,
+  MapPin,
   Play,
   Radio,
-  RefreshCw,
   Search,
   Send,
   ShieldCheck,
@@ -81,6 +82,22 @@ const SOURCE_LABELS: Record<string, string> = {
   email: 'Email Alert',
 };
 
+const DIRECT_ATS_SOURCES = new Set([
+  'greenhouse',
+  'lever',
+  'ashby',
+  'workable',
+  'smartrecruiters',
+  'recruitee',
+]);
+
+function isDirectAtsJob(source: string, applyUrl: string): boolean {
+  if (DIRECT_ATS_SOURCES.has(source)) return true;
+  return /(boards\.greenhouse\.io|job-boards\.greenhouse\.io|jobs\.lever\.co|jobs\.ashbyhq\.com|apply\.workable\.com|jobs\.smartrecruiters\.com|\.recruitee\.com)/i.test(
+    applyUrl || ''
+  );
+}
+
 function formatSourceName(src: string): string {
   return (
     SOURCE_LABELS[src] ??
@@ -117,6 +134,11 @@ export function JobsView({
   const [sortBy, setSortBy] = useState<'match' | 'newest' | 'company'>('match');
   const [minFit, setMinFit] = useState<number>(0);
 
+  // Real-time live board search inputs
+  const [liveRoleQuery, setLiveRoleQuery] = useState('');
+  const [liveLocationQuery, setLiveLocationQuery] = useState('');
+  const [liveRemoteOnly, setLiveRemoteOnly] = useState(false);
+
   // Autonomous Auto-Apply & Live Discovery Progress state
   const [autoStatus, setAutoStatus] = useState<AutonomousApplyStatus | null>(null);
   const [togglingAuto, setTogglingAuto] = useState(false);
@@ -125,6 +147,7 @@ export function JobsView({
   const [preflightModalOpen, setPreflightModalOpen] = useState(false);
   const [preflightStatus, setPreflightStatus] = useState<AutoApplyPreflightStatus | null>(null);
   const lastProcessedRef = useRef<number>(0);
+  const lastDiscoveryInsertedRef = useRef<number>(0);
 
   // Drawers / Modals
   const [sourcesOpen, setSourcesOpen] = useState(false);
@@ -172,15 +195,20 @@ export function JobsView({
     void loadAll();
   }, [loadAll]);
 
-  // Poll live discovery progress bar & source graph every 1s while searching
+  // Poll live discovery progress bar & stream newly discovered jobs into the list in real time
   usePolling({
     enabled: syncing,
-    intervalMs: 1000,
+    intervalMs: 900,
     immediate: true,
     onPoll: async () => {
       const snap = await ipcClient.invoke('discovery:getProgress');
       setDiscoveryProgress(snap);
       setShowDiscoveryGraph(true);
+      if (snap.totalInserted > lastDiscoveryInsertedRef.current) {
+        lastDiscoveryInsertedRef.current = snap.totalInserted;
+        const freshJobs = await ipcClient.invoke('jobs:list', { includeClosed: false, limit: 800 });
+        setJobs(freshJobs.jobs);
+      }
     },
     onError: (err) => {
       console.warn('Discovery progress poll failed:', err);
@@ -262,19 +290,42 @@ export function JobsView({
     }
   };
 
-  const handleSyncAll = async () => {
+  const handleLiveSearch = async () => {
     setSyncing(true);
     setShowDiscoveryGraph(true);
     setNotice(null);
+    lastDiscoveryInsertedRef.current = 0;
+    const roleTerms = liveRoleQuery.trim();
+    const locationTerms = liveLocationQuery.trim();
     try {
-      const summary = await ipcClient.invoke('discovery:syncNow', {});
+      const summary = await ipcClient.invoke('discovery:syncNow', {
+        keywords: roleTerms || undefined,
+        location: locationTerms,
+        remoteOnly: liveRemoteOnly,
+        forceFresh: true,
+      });
       await ipcClient.invoke('matching:rescoreAll', { onlyStaleOrUnscored: false });
       const finalProgress = await ipcClient.invoke('discovery:getProgress');
       setDiscoveryProgress(finalProgress);
       await loadAll();
       await onRefreshStats();
+
+      // Sync the local search box with explicit live search terms so matching roles surface right away
+      if (roleTerms) {
+        setSearch(roleTerms);
+      }
+      if (liveRemoteOnly) {
+        setRemoteFilter('remote');
+      }
+
+      const queryParts = [
+        roleTerms ? `"${roleTerms}"` : null,
+        locationTerms || null,
+        liveRemoteOnly ? 'Remote only' : null,
+      ].filter(Boolean);
+      const queryLabel = queryParts.length > 0 ? ` for ${queryParts.join(' · ')}` : '';
       setNotice(
-        `Scanned ${summary.connectorsRun.length} live sources: found ${summary.fetchedCount} live openings, added ${summary.insertedCount} new.`
+        `Searched ${summary.connectorsRun.length} live boards${queryLabel}: found ${summary.fetchedCount} live openings, added ${summary.insertedCount} new.`
       );
     } catch (err) {
       setNotice(err instanceof Error ? err.message : String(err));
@@ -442,13 +493,14 @@ export function JobsView({
         <div>
           <h1 className="text-2xl font-bold tracking-tight">Eligible Jobs</h1>
           <p className="text-sm text-[var(--muted-foreground)] mt-0.5">
-            Genuine roles matched to your Universal Resume.
+            Real-time openings from Direct ATS boards &amp; remote startup feeds, matched to your Universal Resume.
           </p>
         </div>
         <div className="flex items-center gap-2 shrink-0">
           <Button
             variant="outline"
             size="sm"
+            className="whitespace-nowrap shrink-0"
             onClick={() => {
               setSourcesInitialTab('connectors');
               setSourcesOpen(true);
@@ -457,16 +509,71 @@ export function JobsView({
             <SlidersHorizontal className="h-3.5 w-3.5" />
             Sources &amp; Add
           </Button>
-          <Button variant="outline" size="sm" onClick={handleSyncAll} disabled={syncing}>
-            {syncing ? (
-              <Loader2 className="h-3.5 w-3.5 animate-spin" />
-            ) : (
-              <RefreshCw className="h-3.5 w-3.5" />
-            )}
-            Find Jobs
-          </Button>
         </div>
       </div>
+
+      {/* Real-Time Live Job Search Bar */}
+      <form
+        data-testid="live-job-search-bar"
+        onSubmit={(e) => {
+          e.preventDefault();
+          if (!syncing) void handleLiveSearch();
+        }}
+        className="rounded-xl border border-[var(--border)] bg-[var(--card)] p-3 flex flex-col lg:flex-row lg:items-center gap-2.5"
+      >
+        <div className="relative flex-1 min-w-0">
+          <Search className="h-4 w-4 text-[var(--muted-foreground)] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+          <Input
+            data-testid="live-search-role-input"
+            value={liveRoleQuery}
+            onChange={(e) => setLiveRoleQuery(e.target.value)}
+            placeholder="Role or skills (e.g. Full-Stack, React, Python, AI Engineer)"
+            className="pl-9 h-9 text-sm bg-[var(--background)]"
+            aria-label="Live search role or skills"
+          />
+        </div>
+        <div className="relative lg:w-60 shrink-0">
+          <MapPin className="h-4 w-4 text-[var(--muted-foreground)] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+          <Input
+            data-testid="live-search-location-input"
+            value={liveLocationQuery}
+            onChange={(e) => setLiveLocationQuery(e.target.value)}
+            placeholder="Location (e.g. Remote, India)"
+            className="pl-9 h-9 text-sm bg-[var(--background)]"
+            aria-label="Live search location"
+          />
+        </div>
+        <button
+          type="button"
+          data-testid="live-search-remote-toggle"
+          aria-pressed={liveRemoteOnly}
+          onClick={() => setLiveRemoteOnly((prev) => !prev)}
+          className={cn(
+            'h-9 px-3 rounded-md border text-xs font-medium inline-flex items-center justify-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap shrink-0',
+            liveRemoteOnly
+              ? 'border-[var(--accent)] bg-[var(--accent)]/10 text-[var(--foreground)] font-semibold'
+              : 'border-[var(--border)] bg-[var(--background)] text-[var(--muted-foreground)] hover:text-[var(--foreground)]'
+          )}
+        >
+          <Globe2 className="h-3.5 w-3.5" />
+          Remote only
+        </button>
+        <Button
+          type="submit"
+          variant="accent"
+          size="default"
+          data-testid="live-search-submit-btn"
+          disabled={syncing}
+          className="h-9 whitespace-nowrap shrink-0"
+        >
+          {syncing ? (
+            <Loader2 className="h-4 w-4 animate-spin" />
+          ) : (
+            <Search className="h-4 w-4" />
+          )}
+          {syncing ? 'Searching Live Boards...' : 'Search Live Jobs'}
+        </Button>
+      </form>
 
       {notice && (
         <div className="aa-enter rounded-md border border-[var(--border)] bg-[var(--secondary)]/60 px-4 py-2.5 text-xs flex items-center justify-between gap-3">
@@ -519,12 +626,14 @@ export function JobsView({
                 </span>
               </div>
 
-              <p className="text-xs text-[var(--muted-foreground)] leading-relaxed">
+              <p className="text-xs text-[var(--muted-foreground)] leading-relaxed tabular-nums">
                 {autoStatus?.running
-                  ? autoStatus.currentJobTitle
-                    ? `${autoStatus.currentStep === 'tailoring' ? 'Creating 90+ ATS resume for' : 'Applying to'} ${autoStatus.currentJobTitle}${autoStatus.currentCompany ? ` at ${autoStatus.currentCompany}` : ''} (${Math.min(autoStatus.processedCount + 1, Math.max(1, autoStatus.totalEligible))} of ${autoStatus.totalEligible})`
-                    : autoStatus.lastMessage
-                  : 'Builds a custom 90+ ATS resume from your Universal Resume and applies to every eligible live job one by one.'}
+                  ? autoStatus.currentStep === 'cooling_down'
+                    ? `Rate limit reached — cooling down for ${autoStatus.cooldownSecondsRemaining ?? 1}s before resuming automatically.`
+                    : autoStatus.currentJobTitle
+                      ? `${autoStatus.currentStep === 'tailoring' ? 'Creating 90+ ATS resume for' : 'Applying to'} ${autoStatus.currentJobTitle}${autoStatus.currentCompany ? ` at ${autoStatus.currentCompany}` : ''} (${Math.min(autoStatus.processedCount + 1, Math.max(1, autoStatus.totalEligible))} of ${autoStatus.totalEligible})`
+                      : autoStatus.lastMessage
+                  : 'Builds a custom 90+ ATS resume per job, prioritizes Direct ATS boards first, auto-waits on rate limits, and skips login-walled sites cleanly.'}
               </p>
             </div>
 
@@ -733,16 +842,27 @@ export function JobsView({
                   : 'No jobs in this view'}
               </div>
               <p className="text-xs text-[var(--muted-foreground)] max-w-md mx-auto leading-relaxed">
-                Click Find Jobs to fetch fresh verified roles or update your Universal Resume preferences.
+                Use the Search Live Jobs bar above to fetch fresh roles in real time or adjust your filters.
               </p>
               <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
+                {activeTab === 'eligible' && (counts.active > 0 || counts.skipped > 0) && (
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    onClick={() => setActiveTab(counts.active > 0 ? 'active' : 'skipped')}
+                  >
+                    {counts.active > 0
+                      ? `View ${counts.active} Close Matches`
+                      : `View ${counts.skipped} Discovered Jobs`}
+                  </Button>
+                )}
                 {onNavigateToProfile && (
                   <Button variant="outline" size="sm" onClick={onNavigateToProfile}>
                     Edit Preferences
                   </Button>
                 )}
-                <Button variant="accent" size="sm" onClick={handleSyncAll} disabled={syncing}>
-                  Find Jobs
+                <Button variant="accent" size="sm" onClick={() => void handleLiveSearch()} disabled={syncing}>
+                  Search Live Jobs
                 </Button>
               </div>
             </div>
@@ -803,13 +923,22 @@ export function JobsView({
                           </>
                         )}
                         <span aria-hidden="true">·</span>
-                        <span className="inline-flex items-center gap-1 text-emerald-600 dark:text-emerald-400 font-medium">
+                        <span
+                          className={cn(
+                            'inline-flex items-center gap-1 font-medium',
+                            isDirectAtsJob(job.source, job.applyUrl)
+                              ? 'text-emerald-600 dark:text-emerald-400'
+                              : 'text-[var(--foreground)]'
+                          )}
+                        >
                           <Radio className="h-3 w-3" />
-                          Live · {formatSourceName(job.source)}
+                          {isDirectAtsJob(job.source, job.applyUrl)
+                            ? `Direct ATS · ${formatSourceName(job.source)}`
+                            : `Live · ${formatSourceName(job.source)}`}
                         </span>
                         <span aria-hidden="true">·</span>
                         <span
-                          className="inline-flex items-center gap-1 text-[var(--foreground)] font-medium"
+                          className="inline-flex items-center gap-1 text-[var(--foreground)] font-medium tabular-nums"
                           title={`Posted: ${exactTimestamp}`}
                         >
                           <Clock className="h-3 w-3 text-[var(--muted-foreground)]" />

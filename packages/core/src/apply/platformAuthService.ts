@@ -30,6 +30,12 @@ export const SUPPORTED_PLATFORM_SPECS: PlatformSpec[] = [
     cookieDomains: ['linkedin.com'],
   },
   {
+    platform: 'workatastartup',
+    label: 'Work at a Startup (YC)',
+    loginUrl: 'https://www.workatastartup.com/',
+    cookieDomains: ['workatastartup.com', 'ycombinator.com'],
+  },
+  {
     platform: 'naukri',
     label: 'Naukri',
     loginUrl: 'https://www.naukri.com/nlogin/login',

@@ -14,9 +14,11 @@ import type {
   AppSettings,
   ApplyQueueItemRecord,
   AuditLogRecord,
+  AuthUser,
   AutoApplyPreflightStatus,
   AutonomousApplyStatus,
   DashboardSnapshot,
+  InboxWeeklyAnalytics,
   NavSection,
   PlatformInfo,
   SecretStatus,
@@ -24,7 +26,12 @@ import type {
   WorkspaceStats,
 } from '@autoapply/shared';
 import { ipcClient } from '@/lib/ipcClient';
+import { downloadSuccessReportPdf } from '@/lib/exportSuccessReportPdf';
 import { usePolling } from '@/lib/usePolling';
+import {
+  ApplicationSuccessChart,
+  type ChartWindowWeeks,
+} from '@/components/ApplicationSuccessChart';
 import { AutoApplyPreflightModal } from '@/components/AutoApplyPreflightModal';
 import { AutoApplyProgressPanel } from '@/components/AutoApplyProgressPanel';
 import { AutopilotControlCard } from '@/components/AutopilotControlCard';
@@ -35,6 +42,7 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/com
 import { cn } from '@/lib/utils';
 
 interface DashboardViewProps {
+  authUser?: AuthUser | null;
   settings: AppSettings;
   secrets: SecretStatus;
   stats: WorkspaceStats | null;
@@ -49,6 +57,7 @@ interface DashboardViewProps {
 }
 
 export function DashboardView({
+  authUser,
   settings,
   stats,
   onNavigate,
@@ -58,6 +67,10 @@ export function DashboardView({
   onToast,
 }: DashboardViewProps) {
   const [snapshot, setSnapshot] = useState<DashboardSnapshot | null>(null);
+  const [weeklyAnalytics, setWeeklyAnalytics] = useState<InboxWeeklyAnalytics | null>(null);
+  const [chartWeeks, setChartWeeks] = useState<ChartWindowWeeks>(8);
+  const [loadingAnalytics, setLoadingAnalytics] = useState(true);
+  const [exportingPdf, setExportingPdf] = useState(false);
   const [setupStatus, setSetupStatus] = useState<SetupReadiness | null>(null);
   const [autoStatus, setAutoStatus] = useState<AutonomousApplyStatus | null>(null);
   const [needsReviewItems, setNeedsReviewItems] = useState<ApplyQueueItemRecord[]>([]);
@@ -72,35 +85,77 @@ export function DashboardView({
     processedCount: 0,
   });
 
-  const loadSnapshot = useCallback(async () => {
-    try {
-      const [res, setupRes, autoRes, queueRes] = await Promise.all([
-        ipcClient.invoke('dashboard:getSummary'),
-        ipcClient.invoke('setup:getStatus'),
-        ipcClient.invoke('apply:getAutonomousStatus'),
-        ipcClient.invoke('apply:listQueue', { limit: 40 }),
-      ]);
-      setSnapshot(res);
-      setSetupStatus(setupRes);
-      setAutoStatus(autoRes);
-      lastPollStateRef.current = {
-        running: autoRes.running,
-        processedCount: autoRes.processedCount,
-      };
-      setNeedsReviewItems(
-        queueRes.items.filter(
-          (item) => item.status === 'needs_human' || item.status === 'review_pending'
-        )
-      );
-      setLoadError(null);
-    } catch (err) {
-      setLoadError(err instanceof Error ? err.message : 'Could not refresh dashboard summary.');
-    }
-  }, []);
+  const loadSnapshot = useCallback(
+    async (weeksOverride?: ChartWindowWeeks) => {
+      const targetWeeks = weeksOverride ?? chartWeeks;
+      try {
+        const [res, setupRes, autoRes, queueRes, analyticsRes] = await Promise.all([
+          ipcClient.invoke('dashboard:getSummary'),
+          ipcClient.invoke('setup:getStatus'),
+          ipcClient.invoke('apply:getAutonomousStatus'),
+          ipcClient.invoke('apply:listQueue', { limit: 40 }),
+          ipcClient.invoke('analytics:getWeekly', { weeks: targetWeeks }),
+        ]);
+        setSnapshot(res);
+        setSetupStatus(setupRes);
+        setAutoStatus(autoRes);
+        setWeeklyAnalytics(analyticsRes);
+        lastPollStateRef.current = {
+          running: autoRes.running,
+          processedCount: autoRes.processedCount,
+        };
+        setNeedsReviewItems(
+          queueRes.items.filter(
+            (item) => item.status === 'needs_human' || item.status === 'review_pending'
+          )
+        );
+        setLoadError(null);
+      } catch (err) {
+        setLoadError(err instanceof Error ? err.message : 'Could not refresh dashboard summary.');
+      } finally {
+        setLoadingAnalytics(false);
+      }
+    },
+    [chartWeeks]
+  );
 
   useEffect(() => {
     void loadSnapshot();
   }, [loadSnapshot, stats?.jobsCount, stats?.applicationsCount, stats?.skillsCount]);
+
+  const handleChangeChartWeeks = useCallback(async (nextWeeks: ChartWindowWeeks) => {
+    setChartWeeks(nextWeeks);
+    setLoadingAnalytics(true);
+    try {
+      const analyticsRes = await ipcClient.invoke('analytics:getWeekly', { weeks: nextWeeks });
+      setWeeklyAnalytics(analyticsRes);
+    } catch (err) {
+      setLoadError(err instanceof Error ? err.message : 'Could not load weekly analytics.');
+    } finally {
+      setLoadingAnalytics(false);
+    }
+  }, []);
+
+  const handleExportPdf = useCallback(() => {
+    setExportingPdf(true);
+    try {
+      const fileName = downloadSuccessReportPdf({
+        analytics: weeklyAnalytics,
+        snapshot,
+        windowWeeks: chartWeeks,
+        accountName: authUser?.fullName,
+        accountEmail: authUser?.email,
+      });
+      onToast?.(`Exported PDF summary report (${fileName}).`, 'success');
+    } catch (err) {
+      onToast?.(
+        err instanceof Error ? err.message : 'Could not generate PDF summary report.',
+        'error'
+      );
+    } finally {
+      setExportingPdf(false);
+    }
+  }, [weeklyAnalytics, snapshot, chartWeeks, authUser?.fullName, authUser?.email, onToast]);
 
   // Lightweight 2s status/queue poll only while Auto-Apply is actively running;
   // full summary/setup reloads only when running state or processedCount changes.
@@ -126,12 +181,14 @@ export function DashboardView({
           running: autoRes.running,
           processedCount: autoRes.processedCount,
         };
-        const [res, setupRes] = await Promise.all([
+        const [res, setupRes, analyticsRes] = await Promise.all([
           ipcClient.invoke('dashboard:getSummary'),
           ipcClient.invoke('setup:getStatus'),
+          ipcClient.invoke('analytics:getWeekly', { weeks: chartWeeks }),
         ]);
         setSnapshot(res);
         setSetupStatus(setupRes);
+        setWeeklyAnalytics(analyticsRes);
       }
     },
     onError: (err) => {
@@ -482,6 +539,18 @@ export function DashboardView({
           </div>
         </button>
       </div>
+
+      {/* Application Success Over Time (Recharts) */}
+      <ApplicationSuccessChart
+        analytics={weeklyAnalytics}
+        loading={loadingAnalytics}
+        windowWeeks={chartWeeks}
+        onChangeWindowWeeks={(w) => void handleChangeChartWeeks(w)}
+        onExportPdf={handleExportPdf}
+        exportingPdf={exportingPdf}
+        onPrimaryAction={() => onNavigate('jobs')}
+        primaryActionLabel="Browse Eligible Jobs"
+      />
 
       {/* Progress Funnel & Quick Review */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">

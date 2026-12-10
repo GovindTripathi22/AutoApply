@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import {
+  ArrowRight,
   Check,
   Copy,
   Download,
@@ -7,6 +8,7 @@ import {
   Loader2,
   LogOut,
   Shield,
+  ShieldCheck,
   User as UserIcon,
   X,
 } from 'lucide-react';
@@ -23,6 +25,7 @@ interface AccountModalProps {
   onUserUpdated: (user: AuthUser) => void;
   onSignedOut: () => void;
   onExportCsv: () => Promise<void>;
+  onOpenAdmin?: () => void;
   onToast: (message: string, kind?: 'success' | 'error' | 'info') => void;
 }
 
@@ -33,6 +36,7 @@ export function AccountModal({
   onUserUpdated,
   onSignedOut,
   onExportCsv,
+  onOpenAdmin,
   onToast,
 }: AccountModalProps) {
   const [fullName, setFullName] = useState(user.fullName);
@@ -182,15 +186,51 @@ export function AccountModal({
             </div>
           )}
 
-          <div className="flex items-center justify-between text-xs text-[var(--muted-foreground)] rounded-lg bg-[var(--secondary)]/50 px-3 py-2.5">
+          <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[var(--muted-foreground)] rounded-lg bg-[var(--secondary)]/50 px-3 py-2.5">
             <span className="inline-flex items-center gap-1.5">
               <Shield className="h-3.5 w-3.5 text-emerald-500" />
               Role: <strong className="text-[var(--foreground)] capitalize">{user.role}</strong>
+              {user.loginId && (
+                <span className="font-mono text-[11px] text-[var(--muted-foreground)] ml-1">
+                  ({user.loginId})
+                </span>
+              )}
             </span>
             {user.lastLoginAt && (
               <span>Last login: {new Date(user.lastLoginAt).toLocaleDateString()}</span>
             )}
           </div>
+
+          {user.isAdmin === true && onOpenAdmin && (
+            <div
+              data-testid="account-admin-section"
+              className="rounded-lg border border-[var(--accent)]/35 bg-[var(--accent)]/5 p-3 flex items-center justify-between gap-3"
+            >
+              <div className="min-w-0">
+                <div className="flex items-center gap-1.5 text-xs font-semibold text-[var(--foreground)]">
+                  <ShieldCheck className="h-3.5 w-3.5 text-[var(--accent)] shrink-0" />
+                  Admin Console
+                </div>
+                <p className="text-[11px] text-[var(--muted-foreground)] mt-0.5">
+                  View all users, Login IDs, active status, applications &amp; live agent browser preview
+                </p>
+              </div>
+              <Button
+                type="button"
+                variant="accent"
+                size="sm"
+                data-testid="account-open-admin-btn"
+                onClick={() => {
+                  onClose();
+                  onOpenAdmin();
+                }}
+                className="whitespace-nowrap shrink-0"
+              >
+                Open Admin
+                <ArrowRight className="h-3.5 w-3.5" />
+              </Button>
+            </div>
+          )}
 
           <form onSubmit={(e) => void handleSaveName(e)} className="space-y-2.5">
             <div className="flex items-center gap-1.5 text-xs font-semibold">

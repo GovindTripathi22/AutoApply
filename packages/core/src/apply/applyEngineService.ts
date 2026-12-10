@@ -89,6 +89,7 @@ export class ApplyEngineService {
     totalEligible: 0,
     processedCount: 0,
     appliedCount: 0,
+    skippedCount: 0,
     needsAttentionCount: 0,
     failedCount: 0,
     currentJobId: null,
@@ -96,6 +97,7 @@ export class ApplyEngineService {
     currentCompany: null,
     currentAtsScore: null,
     remainingCount: 0,
+    cooldownSecondsRemaining: null,
     lastMessage: 'Ready to auto-apply across all eligible jobs.',
     startedAt: null,
     updatedAt: null,
@@ -1348,11 +1350,12 @@ export class ApplyEngineService {
       currentJobId: null,
       currentJobTitle: null,
       currentCompany: null,
+      cooldownSecondsRemaining: null,
       lastMessage: 'Auto-Apply stopped by user.',
       updatedAt: nowIso,
     };
     this.rateLimiter.recordAudit({
-      actionType: 'apply',
+      actionType: 'autonomous_lifecycle',
       target: 'autonomous_auto_apply',
       status: 'succeeded',
       details: { event: 'stopped_by_user', appliedCount: this.autonomousState.appliedCount },
@@ -1435,11 +1438,14 @@ export class ApplyEngineService {
         totalEligible: 0,
         processedCount: 0,
         appliedCount: 0,
+        skippedCount: 0,
         needsAttentionCount: 0,
         failedCount: 0,
         currentJobId: null,
         currentJobTitle: null,
         currentCompany: null,
+        remainingCount: 0,
+        cooldownSecondsRemaining: null,
         lastMessage: 'All currently eligible jobs have already been applied to.',
         startedAt: nowIso,
         updatedAt: nowIso,
@@ -1455,11 +1461,14 @@ export class ApplyEngineService {
       totalEligible: targetJobs.length,
       processedCount: 0,
       appliedCount: 0,
+      skippedCount: 0,
       needsAttentionCount: 0,
       failedCount: 0,
       currentJobId: targetJobs[0].id,
       currentJobTitle: targetJobs[0].title,
       currentCompany: targetJobs[0].company,
+      remainingCount: targetJobs.length,
+      cooldownSecondsRemaining: null,
       lastMessage: `Auto-Apply started across ${targetJobs.length} eligible job(s)...`,
       startedAt: nowIso,
       updatedAt: nowIso,
@@ -1467,7 +1476,7 @@ export class ApplyEngineService {
     };
 
     this.rateLimiter.recordAudit({
-      actionType: 'apply',
+      actionType: 'autonomous_lifecycle',
       target: 'autonomous_auto_apply',
       status: 'succeeded',
       details: { event: 'started', totalEligible: targetJobs.length },
@@ -1483,6 +1492,124 @@ export class ApplyEngineService {
     );
 
     return this.getAutonomousStatus();
+  }
+
+  private isValidExternalApplyUrl(rawUrl: string): boolean {
+    const trimmed = rawUrl.trim();
+    if (!trimmed) return false;
+    if (/^mailto:/i.test(trimmed)) return true;
+    if (/[\s'<>]/.test(trimmed)) return false;
+    try {
+      const parsed = new URL(trimmed);
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
+      const host = parsed.hostname.toLowerCase();
+      if (!host || !host.includes('.') || !/^[a-z0-9.-]+$/.test(host)) return false;
+      const tld = host.split('.').pop() ?? '';
+      if (tld.length < 2 || tld.length > 24 || !/^[a-z]+$/.test(tld)) return false;
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  private async waitForApplyRateLimit(
+    jobTitle: string,
+    company: string
+  ): Promise<'proceed' | 'stopped' | 'daily_limit'> {
+    const check = () => {
+      const s = this.settingsStore.getSettings();
+      return {
+        settings: s,
+        decision: this.rateLimiter.checkRateLimit(
+          'apply',
+          {
+            maxPerMinute: s.maxExternalActionsPerMinute,
+            maxPerDay: s.maxExternalActionsPerDay,
+          },
+          this.nowFn()
+        ),
+      };
+    };
+
+    let { settings, decision } = check();
+    if (decision.allowed) {
+      this.autonomousState.cooldownSecondsRemaining = null;
+      return 'proceed';
+    }
+
+    if (decision.remainingDay === 0) {
+      this.autonomousState = {
+        ...this.autonomousState,
+        running: false,
+        currentStep: 'paused_safety',
+        currentJobId: null,
+        currentJobTitle: null,
+        currentCompany: null,
+        cooldownSecondsRemaining: null,
+        lastMessage: `Daily safety cap (${settings.maxExternalActionsPerDay}/day) reached — paused Auto-Apply cleanly.`,
+        updatedAt: this.nowFn().toISOString(),
+      };
+      return 'daily_limit';
+    }
+
+    // Per-minute limit reached: wait cleanly in interruptible 500ms ticks
+    let remainingMs = Math.max(1000, decision.retryAfterMs + 350);
+    while (remainingMs > 0) {
+      const latestSettings = this.settingsStore.getSettings();
+      if (this.autonomousStopRequested || latestSettings.applyKillSwitch) {
+        this.autonomousState = {
+          ...this.autonomousState,
+          running: false,
+          currentStep: latestSettings.applyKillSwitch ? 'paused_safety' : 'stopped',
+          currentJobId: null,
+          currentJobTitle: null,
+          currentCompany: null,
+          cooldownSecondsRemaining: null,
+          lastMessage: latestSettings.applyKillSwitch
+            ? 'Emergency Stop (Kill Switch) activated.'
+            : 'Auto-Apply stopped by user.',
+          updatedAt: this.nowFn().toISOString(),
+        };
+        return 'stopped';
+      }
+
+      const secs = Math.max(1, Math.ceil(remainingMs / 1000));
+      this.autonomousState = {
+        ...this.autonomousState,
+        currentStep: 'cooling_down',
+        cooldownSecondsRemaining: secs,
+        lastMessage: `Rate limit (${latestSettings.maxExternalActionsPerMinute}/min) reached — cooling down ${secs}s before ${jobTitle} at ${company}...`,
+        updatedAt: this.nowFn().toISOString(),
+      };
+
+      const stepMs = Math.min(500, remainingMs);
+      await this.delayFn(stepMs);
+      remainingMs -= stepMs;
+
+      const recheck = check();
+      if (recheck.decision.allowed) {
+        break;
+      }
+      if (recheck.decision.remainingDay === 0) {
+        this.autonomousState = {
+          ...this.autonomousState,
+          running: false,
+          currentStep: 'paused_safety',
+          currentJobId: null,
+          currentJobTitle: null,
+          currentCompany: null,
+          cooldownSecondsRemaining: null,
+          lastMessage: `Daily safety cap (${recheck.settings.maxExternalActionsPerDay}/day) reached — paused Auto-Apply cleanly.`,
+          updatedAt: this.nowFn().toISOString(),
+        };
+        return 'daily_limit';
+      }
+      // Keep remainingMs bounded by latest live rate-limiter window when clock advances
+      remainingMs = Math.min(remainingMs, Math.max(0, recheck.decision.retryAfterMs + 350));
+    }
+
+    this.autonomousState.cooldownSecondsRemaining = null;
+    return 'proceed';
   }
 
   private async runAutonomousLoop(
@@ -1503,6 +1630,7 @@ export class ApplyEngineService {
           currentJobId: null,
           currentJobTitle: null,
           currentCompany: null,
+          cooldownSecondsRemaining: null,
           lastMessage: reason,
           updatedAt: this.nowFn().toISOString(),
         };
@@ -1516,6 +1644,7 @@ export class ApplyEngineService {
         currentJobId: job.id,
         currentJobTitle: job.title,
         currentCompany: job.company,
+        cooldownSecondsRemaining: null,
         lastMessage: `Tailoring 90+ ATS resume from your Universal Resume for ${job.title} at ${job.company}...`,
         updatedAt: nowIso,
       };
@@ -1538,15 +1667,60 @@ export class ApplyEngineService {
         if (this.autonomousStopRequested) {
           this.autonomousState.running = false;
           this.autonomousState.currentStep = 'stopped';
+          this.autonomousState.cooldownSecondsRemaining = null;
           return;
         }
 
-        // 2. Apply autonomously in 'auto' mode (one-by-one across all eligible jobs)
+        // 1b. Pre-validate target URL so malformed scraped links skip cleanly instead of crashing Playwright
+        const targetUrl = (job.applyUrl || job.canonicalUrl || '').trim();
+        const isEmailJob =
+          job.applyMethod === 'email' ||
+          Boolean(job.applyEmail && job.applyEmail.trim().includes('@'));
+        if (!isEmailJob && !this.isValidExternalApplyUrl(targetUrl)) {
+          const skipMsg =
+            'Malformed application URL — auto-skipped cleanly; tailored 90+ ATS resume saved.';
+          const resultEntry: AutonomousApplyResultItem = {
+            jobId: job.id,
+            title: job.title,
+            company: job.company,
+            outcome: 'skipped',
+            message: skipMsg,
+            timestamp: this.nowFn().toISOString(),
+            applyUrl: targetUrl,
+            atsScore: Math.round(doc.atsScore),
+            documentVersionId: doc.id,
+          };
+          const nextProcessed = this.autonomousState.processedCount + 1;
+          this.autonomousState = {
+            ...this.autonomousState,
+            processedCount: nextProcessed,
+            skippedCount: (this.autonomousState.skippedCount ?? 0) + 1,
+            remainingCount: Math.max(0, this.autonomousState.totalEligible - nextProcessed),
+            lastMessage: `${job.company}: ${skipMsg}`,
+            updatedAt: this.nowFn().toISOString(),
+            recentResults: [resultEntry, ...this.autonomousState.recentResults].slice(0, 20),
+          };
+          continue;
+        }
+
+        // 2. Respect per-minute & daily rate limits cleanly via interruptible cooldown (never fail on rate limit)
+        if (!isEmailJob) {
+          const gate = await this.waitForApplyRateLimit(job.title, job.company);
+          if (gate !== 'proceed') {
+            return;
+          }
+        }
+
+        // 3. Apply autonomously in 'auto' mode (one-by-one across all eligible jobs)
         this.autonomousState = {
           ...this.autonomousState,
           currentStep: 'applying',
           currentAtsScore: Math.round(doc.atsScore),
-          remainingCount: Math.max(0, this.autonomousState.totalEligible - this.autonomousState.processedCount),
+          cooldownSecondsRemaining: null,
+          remainingCount: Math.max(
+            0,
+            this.autonomousState.totalEligible - this.autonomousState.processedCount
+          ),
           lastMessage: `Applying to ${job.title} at ${job.company} (ATS ${Math.round(doc.atsScore)}/100)...`,
           updatedAt: this.nowFn().toISOString(),
         };
@@ -1559,11 +1733,35 @@ export class ApplyEngineService {
           priority: 80,
         });
 
-        const processed = await this.processNext({
+        let processed = await this.processNext({
           queueItemId: queued.id,
           bypassWorkingHours: true,
           ignoreDelay: true,
         });
+
+        // If a race hit the per-minute limit right inside processNext, cool down & retry this item once cleanly
+        if (
+          processed.item &&
+          processed.item.status === 'queued' &&
+          /per-minute limit/i.test(processed.item.lastError ?? '')
+        ) {
+          const gate = await this.waitForApplyRateLimit(job.title, job.company);
+          if (gate !== 'proceed') {
+            return;
+          }
+          this.autonomousState = {
+            ...this.autonomousState,
+            currentStep: 'applying',
+            cooldownSecondsRemaining: null,
+            lastMessage: `Retrying ${job.title} at ${job.company} after rate-limit cooldown...`,
+            updatedAt: this.nowFn().toISOString(),
+          };
+          processed = await this.processNext({
+            queueItemId: processed.item.id,
+            bypassWorkingHours: true,
+            ignoreDelay: true,
+          });
+        }
 
         const item = processed.item;
         let outcome: AutonomousApplyOutcome = 'applied';
@@ -1571,6 +1769,7 @@ export class ApplyEngineService {
 
         if (!item) {
           outcome = 'skipped';
+          this.autonomousState.skippedCount = (this.autonomousState.skippedCount ?? 0) + 1;
         } else if (item.status === 'succeeded') {
           outcome = 'applied';
           msg = `Applied to ${job.company} with ${Math.round(doc.atsScore)}/100 ATS resume.`;
@@ -1616,11 +1815,13 @@ export class ApplyEngineService {
               .where(eq(applyQueueTable.id, item.id))
               .run();
             outcome = 'skipped';
+            this.autonomousState.skippedCount = (this.autonomousState.skippedCount ?? 0) + 1;
             msg = skipReason;
           }
         } else if (item.status === 'cancelled') {
           outcome = 'skipped';
-          msg = item.lastError || processed.blockedReason || 'Skipped by safety rail.';
+          this.autonomousState.skippedCount = (this.autonomousState.skippedCount ?? 0) + 1;
+          msg = item.lastError || processed.blockedReason || 'Skipped cleanly (closed or duplicate).';
         } else {
           outcome = 'failed';
           this.autonomousState.failedCount += 1;
@@ -1640,9 +1841,11 @@ export class ApplyEngineService {
           queueItemId: item?.id ?? queued.id,
         };
 
+        const nextProcessed = this.autonomousState.processedCount + 1;
         this.autonomousState = {
           ...this.autonomousState,
-          processedCount: this.autonomousState.processedCount + 1,
+          processedCount: nextProcessed,
+          remainingCount: Math.max(0, this.autonomousState.totalEligible - nextProcessed),
           lastMessage: `${job.company}: ${msg}`,
           updatedAt: this.nowFn().toISOString(),
           recentResults: [resultEntry, ...this.autonomousState.recentResults].slice(0, 20),
@@ -1658,10 +1861,12 @@ export class ApplyEngineService {
           timestamp: this.nowFn().toISOString(),
           applyUrl: job.applyUrl || job.canonicalUrl,
         };
+        const nextProcessed = this.autonomousState.processedCount + 1;
         this.autonomousState = {
           ...this.autonomousState,
-          processedCount: this.autonomousState.processedCount + 1,
+          processedCount: nextProcessed,
           failedCount: this.autonomousState.failedCount + 1,
+          remainingCount: Math.max(0, this.autonomousState.totalEligible - nextProcessed),
           lastMessage: `${job.company}: ${message}`,
           updatedAt: this.nowFn().toISOString(),
           recentResults: [resultEntry, ...this.autonomousState.recentResults].slice(0, 20),
@@ -1676,6 +1881,7 @@ export class ApplyEngineService {
     }
 
     const doneIso = this.nowFn().toISOString();
+    const skippedCount = this.autonomousState.skippedCount ?? 0;
     this.autonomousState = {
       ...this.autonomousState,
       running: false,
@@ -1683,9 +1889,11 @@ export class ApplyEngineService {
       currentJobId: null,
       currentJobTitle: null,
       currentCompany: null,
+      cooldownSecondsRemaining: null,
+      remainingCount: 0,
       lastMessage: this.autonomousStopRequested
         ? 'Auto-Apply stopped by user.'
-        : `Auto-Apply finished: ${this.autonomousState.appliedCount} applied, ${this.autonomousState.needsAttentionCount} need review, ${this.autonomousState.failedCount} failed.`,
+        : `Auto-Apply finished: ${this.autonomousState.appliedCount} applied, ${skippedCount} skipped, ${this.autonomousState.needsAttentionCount} need review, ${this.autonomousState.failedCount} failed.`,
       updatedAt: doneIso,
     };
   }

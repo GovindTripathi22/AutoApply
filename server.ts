@@ -16,13 +16,16 @@ import {
   SESSION_COOKIE_NAME,
   SlidingWindowRateLimiter,
   applySecurityHeaders,
+  browserPreviewRegistry,
   buildClearSessionCookieHeader,
   buildSessionCookieHeader,
   createCoreRuntime,
   detectChromiumAvailability,
   dispatchIpc,
   extractClientIp,
+  formatUserLoginId,
   isAllowedOrigin,
+  isAuthorizedAdminEmail,
   isHttpsRequest,
   parseCookies,
   resolveHttpStatusForError,
@@ -47,11 +50,42 @@ const SESSION_ISSUING_CHANNELS = new Set<string>([
   'auth:resetPassword',
 ]);
 
+const ADMIN_ONLY_IPC_CHANNELS = new Set<string>([
+  'admin:getOverview',
+  'admin:getBrowserPreview',
+  'admin:captureBrowserFrame',
+  'admin:revokeUserSessions',
+  'admin:toggleUserActive',
+]);
+
+const OWNER_SENSITIVE_IPC_CHANNELS = new Set<string>([
+  'settings:setSecret',
+  'backup:exportZip',
+  'backup:restoreZip',
+]);
+
+const APPLY_ATTRIBUTION_CHANNELS = new Set<string>([
+  'apply:enqueue',
+  'apply:processNext',
+  'apply:startAutonomous',
+  'apply:applySingleCustom',
+  'apply:approveAndSubmit',
+  'applications:updateStatus',
+]);
+
 const TOKEN_BOUND_CHANNELS = new Set<string>([
   'auth:me',
   'auth:logout',
   'auth:updateAccount',
   'auth:changePassword',
+  ...ADMIN_ONLY_IPC_CHANNELS,
+]);
+
+const REQUEST_META_CHANNELS = new Set<string>([
+  'auth:register',
+  'auth:login',
+  'auth:logout',
+  ...ADMIN_ONLY_IPC_CHANNELS,
 ]);
 
 export interface ResolvedServerConfig {
@@ -233,6 +267,10 @@ export function createServerApp(options?: {
           ? secrets.groqKeyConfigured
           : Boolean(settings.ollamaBaseUrl);
 
+    const emailConfigured =
+      Boolean(settings.smtpHost && settings.smtpUser && secrets.smtpPasswordConfigured) ||
+      Boolean(secrets.gmailTokenConfigured);
+
     res.json({
       ok: true,
       runtime: 'web',
@@ -249,6 +287,10 @@ export function createServerApp(options?: {
       provider: {
         active: settings.activeProvider,
         configured: providerConfigured,
+      },
+      email: {
+        transport: settings.emailTransport,
+        configured: emailConfigured,
       },
     });
   });
@@ -306,34 +348,101 @@ export function createServerApp(options?: {
     }
 
     const sessionToken = extractSessionToken(req);
+    const userAgent =
+      typeof req.headers['user-agent'] === 'string' ? req.headers['user-agent'] : '';
     let requestInput = rawInput;
+    let authenticatedUser: ReturnType<CoreRuntime['auth']['verifySession']> = null;
 
     if (!PUBLIC_IPC_CHANNELS.has(channel)) {
-      const authenticatedUser = runtime.auth.verifySession(sessionToken);
+      authenticatedUser = runtime.auth.verifySession(sessionToken);
       if (!authenticatedUser) {
         res.status(401).json({ ok: false, error: 'Please sign in to continue.' });
         return;
       }
-      if (authenticatedUser.role !== 'owner') {
+
+      if (authenticatedUser.isSuspended && !isAuthorizedAdminEmail(authenticatedUser.email)) {
         res.status(403).json({
           ok: false,
-          error: 'Workspace access is restricted to the owner account.',
+          error: 'This account has been deactivated by the administrator.',
         });
         return;
       }
+
+      if (ADMIN_ONLY_IPC_CHANNELS.has(channel)) {
+        if (!isAuthorizedAdminEmail(authenticatedUser.email)) {
+          runtime.auth.recordLoginEvent({
+            userId: authenticatedUser.id,
+            loginId: authenticatedUser.loginId || formatUserLoginId(authenticatedUser.id),
+            email: authenticatedUser.email,
+            fullName: authenticatedUser.fullName,
+            eventType: 'access_denied',
+            ipAddress: clientIp,
+            userAgent,
+          });
+          res.status(403).json({
+            ok: false,
+            error: 'Admin console access is strictly restricted to the authorized administrator account.',
+          });
+          return;
+        }
+      } else if (
+        OWNER_SENSITIVE_IPC_CHANNELS.has(channel) &&
+        authenticatedUser.role !== 'owner' &&
+        !isAuthorizedAdminEmail(authenticatedUser.email)
+      ) {
+        res.status(403).json({
+          ok: false,
+          error: 'This action is restricted to the workspace owner or administrator.',
+        });
+        return;
+      }
+
+      runtime.auth.touchSessionActivity(sessionToken, {
+        ipAddress: clientIp,
+        userAgent,
+      });
+
+      if (APPLY_ATTRIBUTION_CHANNELS.has(channel)) {
+        browserPreviewRegistry.setAgentContext({
+          currentUserEmail: authenticatedUser.email,
+        });
+      }
     }
 
-    if (TOKEN_BOUND_CHANNELS.has(channel)) {
+    if (TOKEN_BOUND_CHANNELS.has(channel) || REQUEST_META_CHANNELS.has(channel)) {
       const baseObj =
         requestInput && typeof requestInput === 'object' && !Array.isArray(requestInput)
           ? (requestInput as Record<string, unknown>)
           : {};
-      requestInput = { ...baseObj, token: sessionToken ?? undefined };
+      requestInput = {
+        ...baseObj,
+        ...(TOKEN_BOUND_CHANNELS.has(channel) ? { token: sessionToken ?? undefined } : {}),
+        ...(REQUEST_META_CHANNELS.has(channel)
+          ? { _ipAddress: clientIp, _userAgent: userAgent }
+          : {}),
+        ...(channel === 'admin:captureBrowserFrame'
+          ? { _localFallbackUrl: `http://127.0.0.1:${config.port}` }
+          : {}),
+      };
     }
 
     try {
       const result = await dispatchIpc(runtime, channel as IpcChannel, requestInput);
       const secureCookie = isHttpsRequest(req);
+
+      // Stamp active user attribution on newly created applications & apply_queue rows
+      if (authenticatedUser && APPLY_ATTRIBUTION_CHANNELS.has(channel)) {
+        try {
+          runtime.dbCtx.sqlite
+            .prepare('UPDATE applications SET user_id = ? WHERE user_id IS NULL')
+            .run(authenticatedUser.id);
+          runtime.dbCtx.sqlite
+            .prepare('UPDATE apply_queue SET user_id = ? WHERE user_id IS NULL')
+            .run(authenticatedUser.id);
+        } catch {
+          // Ignore optional attribution errors
+        }
+      }
 
       if (SESSION_ISSUING_CHANNELS.has(channel) && result && typeof result === 'object') {
         const sessionRes = result as Partial<AuthSessionResult>;
@@ -343,8 +452,8 @@ export function createServerApp(options?: {
       } else if (channel === 'auth:logout') {
         res.setHeader('Set-Cookie', buildClearSessionCookieHeader(secureCookie));
       } else if (channel === 'auth:me' && result && typeof result === 'object') {
-        const me = result as { user?: { role?: string } | null };
-        if (me.user && me.user.role !== 'owner') {
+        const me = result as { user?: { isSuspended?: boolean; isAdmin?: boolean } | null };
+        if (me.user && me.user.isSuspended && !me.user.isAdmin) {
           res.json({ ok: true, data: { user: null } });
           return;
         }

@@ -1,5 +1,8 @@
 import { z } from 'zod';
 import {
+  AdminBrowserFrameRecordSchema,
+  AdminBrowserPreviewSnapshotSchema,
+  AdminOverviewSnapshotSchema,
   AlertIngestInputSchema,
   AnswerBankInputSchema,
   AnswerBankRecordSchema,
@@ -57,7 +60,14 @@ import {
   ManualJobInputSchema,
   NormalizedJobRecordSchema,
   OutreachChannelSchema,
+  OutreachLimitsSnapshotSchema,
+  OutreachSequenceModeSchema,
+  OutreachSequencePreviewSchema,
+  OutreachSequenceRecordSchema,
+  OutreachSequenceStatusSchema,
+  OutreachSequenceStatusSummarySchema,
   OutreachStatusSchema,
+  OutreachTouchRecordSchema,
   ParsedResumeDraftSchema,
   PartialAppSettingsSchema,
   PlatformConnectionKeySchema,
@@ -297,7 +307,10 @@ export const IPC_CONTRACT = {
       .object({
         connectorId: z.string().optional(),
         tier: ConnectorFrequencyTierSchema.optional(),
-        keywords: z.string().optional(),
+        keywords: z.string().max(240).optional(),
+        location: z.string().max(120).optional(),
+        remoteOnly: z.boolean().optional(),
+        forceFresh: z.boolean().optional(),
       })
       .optional(),
     output: DiscoverySyncSummarySchema,
@@ -1062,6 +1075,174 @@ export const IPC_CONTRACT = {
       csv: z.string(),
       rowCount: z.number().int().nonnegative(),
     }),
+  },
+
+  // Phase 12: Strictly-Authorized Admin Console & Live Agent Browser Preview
+  'admin:getOverview': {
+    input: z
+      .object({
+        token: z.string().optional(),
+        search: z.string().max(160).optional(),
+      })
+      .optional(),
+    output: AdminOverviewSnapshotSchema,
+  },
+  'admin:getBrowserPreview': {
+    input: z
+      .object({
+        token: z.string().optional(),
+        limit: z.number().int().min(1).max(20).optional(),
+      })
+      .optional(),
+    output: AdminBrowserPreviewSnapshotSchema,
+  },
+  'admin:captureBrowserFrame': {
+    input: z
+      .object({
+        token: z.string().optional(),
+        targetUrl: z.string().max(1000).optional(),
+      })
+      .optional(),
+    output: z.object({
+      ok: z.boolean(),
+      frame: AdminBrowserFrameRecordSchema.nullable(),
+      message: z.string(),
+    }),
+  },
+  'admin:revokeUserSessions': {
+    input: z.object({
+      token: z.string().optional(),
+      userId: z.number().int().positive(),
+    }),
+    output: z.object({
+      ok: z.boolean(),
+      revokedCount: z.number().int().nonnegative(),
+    }),
+  },
+  'admin:toggleUserActive': {
+    input: z.object({
+      token: z.string().optional(),
+      userId: z.number().int().positive(),
+      suspended: z.boolean(),
+    }),
+    output: z.object({
+      ok: z.boolean(),
+      userId: z.number().int().positive(),
+      suspended: z.boolean(),
+    }),
+  },
+
+  // Phase 13: Founder Outreach Sequences
+  'sequences:preview': {
+    input: z.object({
+      jobId: z.number().int().positive(),
+      waasCompanyUrl: z.string().max(500).optional(),
+      companyWebsiteUrl: z.string().max(500).optional(),
+      skipNetworkFetch: z.boolean().optional(),
+    }),
+    output: OutreachSequencePreviewSchema,
+  },
+  'sequences:start': {
+    input: z.object({
+      jobIds: z.array(z.number().int().positive()).min(1).max(30),
+      mode: OutreachSequenceModeSchema.default('assisted'),
+      consentAccepted: z.boolean().default(true),
+      skipNetworkFetch: z.boolean().optional(),
+    }),
+    output: z.object({
+      created: z.array(OutreachSequenceRecordSchema),
+      skipped: z.array(
+        z.object({
+          jobId: z.number().int(),
+          reason: z.string(),
+        })
+      ),
+      status: OutreachSequenceStatusSummarySchema,
+    }),
+  },
+  'sequences:getStatus': {
+    input: EmptyInputSchema,
+    output: OutreachSequenceStatusSummarySchema,
+  },
+  'sequences:pause': {
+    input: z
+      .object({
+        sequenceId: z.number().int().positive().optional(),
+        reason: z.string().max(300).optional(),
+      })
+      .optional(),
+    output: OutreachSequenceStatusSummarySchema,
+  },
+  'sequences:resume': {
+    input: z
+      .object({
+        sequenceId: z.number().int().positive().optional(),
+        runTickImmediately: z.boolean().default(true),
+      })
+      .optional(),
+    output: OutreachSequenceStatusSummarySchema,
+  },
+  'sequences:stop': {
+    input: z
+      .object({
+        sequenceId: z.number().int().positive().optional(),
+        reason: z.string().max(300).optional(),
+      })
+      .optional(),
+    output: OutreachSequenceStatusSummarySchema,
+  },
+  'sequences:list': {
+    input: z
+      .object({
+        status: OutreachSequenceStatusSchema.optional(),
+        search: z.string().max(200).optional(),
+        limit: z.number().int().min(1).max(200).default(100),
+      })
+      .optional(),
+    output: z.object({
+      sequences: z.array(OutreachSequenceRecordSchema),
+    }),
+  },
+  'sequences:get': {
+    input: z.object({
+      sequenceId: z.number().int().positive(),
+    }),
+    output: OutreachSequenceRecordSchema,
+  },
+  'sequences:approveTouch': {
+    input: z.object({
+      touchId: z.number().int().positive(),
+      subject: z.string().max(300).optional(),
+      body: z.string().max(10000).optional(),
+      markAlreadySent: z.boolean().optional(),
+      accessToken: z.string().optional(),
+    }),
+    output: z.object({
+      touch: OutreachTouchRecordSchema,
+      sequence: OutreachSequenceRecordSchema,
+      message: z.string(),
+    }),
+  },
+  'sequences:skipTouch': {
+    input: z.object({
+      touchId: z.number().int().positive(),
+      reason: z.string().max(300).default('Skipped by user'),
+    }),
+    output: z.object({
+      touch: OutreachTouchRecordSchema,
+      sequence: OutreachSequenceRecordSchema,
+    }),
+  },
+  'sequences:markReplied': {
+    input: z.object({
+      sequenceId: z.number().int().positive(),
+      note: z.string().max(300).optional(),
+    }),
+    output: OutreachSequenceRecordSchema,
+  },
+  'sequences:getLimits': {
+    input: EmptyInputSchema,
+    output: OutreachLimitsSnapshotSchema,
   },
 } as const;
 

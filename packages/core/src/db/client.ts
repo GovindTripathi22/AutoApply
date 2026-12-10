@@ -52,14 +52,57 @@ export function createDatabase(
   const migrationsFolder = resolveMigrationsFolder(options?.migrationsFolder);
   migrate(db, { migrationsFolder });
 
-  // Performance indexes for hot lookup, queue claim, and auth session paths
+  const ensureColumn = (table: string, column: string, definition: string) => {
+    const cols = sqlite.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>;
+    if (!cols.some((c) => c.name === column)) {
+      sqlite.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+    }
+  };
+
+  // Phase 12: User login IDs, live activity timestamps, suspension state, and application attribution
+  ensureColumn('users', 'login_id', 'TEXT');
+  ensureColumn('users', 'last_active_at', 'TEXT');
+  ensureColumn('users', 'is_suspended', 'INTEGER NOT NULL DEFAULT 0');
+  ensureColumn('auth_sessions', 'last_seen_at', 'TEXT');
+  ensureColumn('auth_sessions', 'ip_address', "TEXT NOT NULL DEFAULT ''");
+  ensureColumn('auth_sessions', 'user_agent', "TEXT NOT NULL DEFAULT ''");
+  ensureColumn('applications', 'user_id', 'INTEGER');
+  ensureColumn('apply_queue', 'user_id', 'INTEGER');
+
+  // Backfill deterministic login IDs for any pre-existing user rows
+  const missingLoginIds = sqlite
+    .prepare("SELECT id FROM users WHERE login_id IS NULL OR TRIM(login_id) = ''")
+    .all() as Array<{ id: number }>;
+  const updateLoginIdStmt = sqlite.prepare('UPDATE users SET login_id = ? WHERE id = ?');
+  for (const row of missingLoginIds) {
+    updateLoginIdStmt.run(`USR-${String(row.id).padStart(4, '0')}`, row.id);
+  }
+
+  sqlite.exec(`
+    CREATE TABLE IF NOT EXISTS user_login_events (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      user_id INTEGER REFERENCES users(id) ON DELETE CASCADE,
+      login_id TEXT NOT NULL,
+      email TEXT NOT NULL,
+      full_name TEXT NOT NULL DEFAULT '',
+      event_type TEXT NOT NULL,
+      ip_address TEXT NOT NULL DEFAULT '',
+      user_agent TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL
+    );
+  `);
+
+  // Performance indexes for hot lookup, queue claim, auth session, and admin audit paths
   sqlite.exec(`
     CREATE INDEX IF NOT EXISTS idx_jobs_status_score ON jobs (status, match_score);
     CREATE INDEX IF NOT EXISTS idx_jobs_source_posted ON jobs (source, posted_at);
     CREATE INDEX IF NOT EXISTS idx_apply_queue_status_job ON apply_queue (status, job_id);
     CREATE INDEX IF NOT EXISTS idx_applications_job_status ON applications (job_id, status);
+    CREATE INDEX IF NOT EXISTS idx_applications_user_id ON applications (user_id);
     CREATE INDEX IF NOT EXISTS idx_document_versions_job ON document_versions (job_id, version_number);
     CREATE INDEX IF NOT EXISTS idx_auth_sessions_user_expires ON auth_sessions (user_id, expires_at);
+    CREATE INDEX IF NOT EXISTS idx_user_login_events_user_created ON user_login_events (user_id, created_at);
+    CREATE INDEX IF NOT EXISTS idx_user_login_events_created ON user_login_events (created_at);
     CREATE INDEX IF NOT EXISTS idx_founder_outreach_job ON founder_outreach (job_id);
     CREATE INDEX IF NOT EXISTS idx_app_notifications_read ON app_notifications (read, created_at);
   `);
