@@ -15,7 +15,9 @@ import { cn } from '@/lib/utils';
 interface AutoApplyProgressPanelProps {
   status: AutonomousApplyStatus;
   totalNeedsReview: number;
+  totalFailedCount?: number;
   onOpenNeedsReview: () => void;
+  onOpenFailedReasons?: (focusJobId?: number) => void;
 }
 
 const PIPELINE_STEPS = [
@@ -27,7 +29,9 @@ const PIPELINE_STEPS = [
 export function AutoApplyProgressPanel({
   status,
   totalNeedsReview,
+  totalFailedCount,
   onOpenNeedsReview,
+  onOpenFailedReasons,
 }: AutoApplyProgressPanelProps) {
   if (!status.running && status.processedCount === 0) return null;
 
@@ -51,6 +55,7 @@ export function AutoApplyProgressPanel({
 
   const remaining = Math.max(0, status.totalEligible - status.processedCount);
   const skippedCount = status.skippedCount ?? 0;
+  const displayedFailed = Math.max(status.failedCount, totalFailedCount ?? 0);
   const isCoolingDown = status.running && status.currentStep === 'cooling_down';
 
   return (
@@ -148,12 +153,17 @@ export function AutoApplyProgressPanel({
                 </button>
               </>
             )}
-            {status.failedCount > 0 && (
+            {displayedFailed > 0 && (
               <>
                 <span aria-hidden="true" className="text-[var(--muted-foreground)]">·</span>
-                <span className="text-red-600 dark:text-red-400 font-medium">
-                  {status.failedCount} failed
-                </span>
+                <button
+                  type="button"
+                  data-testid="failed-count-button"
+                  onClick={() => onOpenFailedReasons?.()}
+                  className="inline-flex items-center gap-1 text-red-600 dark:text-red-400 font-semibold hover:underline cursor-pointer font-sans"
+                >
+                  {displayedFailed} failed — see why
+                </button>
               </>
             )}
           </div>
@@ -225,12 +235,14 @@ export function AutoApplyProgressPanel({
                     Skipped cleanly
                   </span>
                 ) : (
-                  <span
-                    className="text-red-600 dark:text-red-400 font-medium truncate max-w-[240px]"
-                    title={res.message}
+                  <button
+                    type="button"
+                    data-testid="failed-item-why-btn"
+                    onClick={() => onOpenFailedReasons?.(res.jobId)}
+                    className="inline-flex items-center gap-1 text-red-600 dark:text-red-400 font-semibold hover:underline cursor-pointer"
                   >
-                    Failed
-                  </span>
+                    Failed · Why?
+                  </button>
                 )}
               </div>
             </motion.div>
@@ -240,3 +252,4 @@ export function AutoApplyProgressPanel({
     </motion.div>
   );
 }
+

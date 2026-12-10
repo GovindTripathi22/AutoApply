@@ -5,4 +5,5 @@ export * from './time';
 export * from './resumeQuality';
 export * from './outreachQuality';
 export * from './urlSafety';
-
+export * from './countries';
+export * from './failureReasons';

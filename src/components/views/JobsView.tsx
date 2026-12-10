@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import {
+  AlertCircle,
   AlertTriangle,
   Bookmark,
   CheckCircle2,
@@ -20,7 +21,11 @@ import {
   Zap,
 } from 'lucide-react';
 import {
+  ALL_COUNTRIES,
+  POPULAR_REGION_OPTIONS,
   formatRelativePostedTime,
+  getCountrySearchLabel,
+  matchesCountryOrRegion,
   sanitizeExternalHref,
   type ApplyQueueItemRecord,
   type AutoApplyPreflightStatus,
@@ -36,6 +41,10 @@ import { ipcClient } from '@/lib/ipcClient';
 import { usePolling } from '@/lib/usePolling';
 import { AutoApplyPreflightModal } from '@/components/AutoApplyPreflightModal';
 import { AutoApplyProgressPanel } from '@/components/AutoApplyProgressPanel';
+import {
+  FailedApplicationsModal,
+  isFailedOrErroredQueueItem,
+} from '@/components/FailedApplicationsModal';
 import { LiveDiscoveryGraph } from '@/components/LiveDiscoveryGraph';
 import { NeedsReviewModal } from '@/components/NeedsReviewModal';
 import { Button } from '@/components/ui/button';
@@ -120,6 +129,7 @@ export function JobsView({
   const [companies, setCompanies] = useState<CompanyWatchTarget[]>([]);
   const [watchers, setWatchers] = useState<CareerWatcherTarget[]>([]);
   const [needsReviewItems, setNeedsReviewItems] = useState<ApplyQueueItemRecord[]>([]);
+  const [failedQueueItems, setFailedQueueItems] = useState<ApplyQueueItemRecord[]>([]);
   const [loading, setLoading] = useState(true);
   const [syncing, setSyncing] = useState(false);
   const [scoringJobId, setScoringJobId] = useState<number | null>(null);
@@ -129,6 +139,7 @@ export function JobsView({
   // Filters: default directly to genuine jobs the user is eligible for
   const [activeTab, setActiveTab] = useState<JobFeedTab>('eligible');
   const [search, setSearch] = useState('');
+  const [countryFilter, setCountryFilter] = useState('all');
   const [remoteFilter, setRemoteFilter] = useState('all');
   const [trackFilter, setTrackFilter] = useState<'all' | 'early' | 'ai' | 'fullstack' | 'backend'>('all');
   const [sortBy, setSortBy] = useState<'match' | 'newest' | 'company'>('match');
@@ -136,7 +147,7 @@ export function JobsView({
 
   // Real-time live board search inputs
   const [liveRoleQuery, setLiveRoleQuery] = useState('');
-  const [liveLocationQuery, setLiveLocationQuery] = useState('');
+  const [liveCountryCode, setLiveCountryCode] = useState('all');
   const [liveRemoteOnly, setLiveRemoteOnly] = useState(false);
 
   // Autonomous Auto-Apply & Live Discovery Progress state
@@ -155,6 +166,8 @@ export function JobsView({
   const [selectedJobId, setSelectedJobId] = useState<number | null>(null);
   const [customApplyJobId, setCustomApplyJobId] = useState<number | null>(null);
   const [reviewModalOpen, setReviewModalOpen] = useState(false);
+  const [failedModalOpen, setFailedModalOpen] = useState(false);
+  const [failedFocusJobId, setFailedFocusJobId] = useState<number | null>(null);
 
   const loadAll = useCallback(async () => {
     try {
@@ -166,7 +179,7 @@ export function JobsView({
           ipcClient.invoke('companies:list'),
           ipcClient.invoke('watchers:list'),
           ipcClient.invoke('apply:getAutonomousStatus'),
-          ipcClient.invoke('apply:listQueue', { limit: 60 }),
+          ipcClient.invoke('apply:listQueue', { limit: 100 }),
           ipcClient.invoke('discovery:getProgress'),
         ]);
       setJobs(jobsRes.jobs);
@@ -180,6 +193,7 @@ export function JobsView({
           (item) => item.status === 'needs_human' || item.status === 'review_pending'
         )
       );
+      setFailedQueueItems(queueRes.items.filter(isFailedOrErroredQueueItem));
       if (progRes.running) {
         setDiscoveryProgress(progRes);
         setShowDiscoveryGraph(true);
@@ -296,7 +310,7 @@ export function JobsView({
     setNotice(null);
     lastDiscoveryInsertedRef.current = 0;
     const roleTerms = liveRoleQuery.trim();
-    const locationTerms = liveLocationQuery.trim();
+    const locationTerms = getCountrySearchLabel(liveCountryCode);
     try {
       const summary = await ipcClient.invoke('discovery:syncNow', {
         keywords: roleTerms || undefined,
@@ -310,9 +324,12 @@ export function JobsView({
       await loadAll();
       await onRefreshStats();
 
-      // Sync the local search box with explicit live search terms so matching roles surface right away
+      // Sync the local filter controls with explicit live search terms so matching roles surface right away
       if (roleTerms) {
         setSearch(roleTerms);
+      }
+      if (liveCountryCode !== 'all') {
+        setCountryFilter(liveCountryCode);
       }
       if (liveRemoteOnly) {
         setRemoteFilter('remote');
@@ -409,6 +426,12 @@ export function JobsView({
       }
 
       if (remoteFilter !== 'all' && job.remoteType !== remoteFilter) return false;
+      if (
+        countryFilter !== 'all' &&
+        !matchesCountryOrRegion(job.location, job.remoteFlag, countryFilter)
+      ) {
+        return false;
+      }
       if (minFit > 0 && (job.matchScore ?? 0) < minFit) return false;
 
       if (trackFilter !== 'all') {
@@ -461,7 +484,7 @@ export function JobsView({
       sorted.sort((a, b) => (b.matchScore ?? 0) - (a.matchScore ?? 0));
     }
     return sorted;
-  }, [jobs, activeTab, remoteFilter, trackFilter, minFit, sortBy, search, savedSet]);
+  }, [jobs, activeTab, countryFilter, remoteFilter, trackFilter, minFit, sortBy, search, savedSet]);
 
   const selectedJob = useMemo(
     () => jobs.find((j) => j.id === selectedJobId) ?? null,
@@ -477,6 +500,20 @@ export function JobsView({
     needsReviewItems.length,
     autoStatus?.needsAttentionCount ?? 0
   );
+
+  const uniqueFailedJobCount = useMemo(() => {
+    const ids = new Set<number>();
+    for (const q of failedQueueItems) ids.add(q.jobId);
+    for (const r of autoStatus?.recentResults ?? []) {
+      if (r.outcome === 'failed') ids.add(r.jobId);
+    }
+    return Math.max(ids.size, autoStatus?.failedCount ?? 0);
+  }, [failedQueueItems, autoStatus]);
+
+  const openFailedModal = useCallback((jobId?: number) => {
+    setFailedFocusJobId(jobId ?? null);
+    setFailedModalOpen(true);
+  }, []);
 
   const tabs: Array<{ id: JobFeedTab; label: string; count?: number }> = [
     { id: 'eligible', label: 'Eligible for You', count: counts.eligible },
@@ -533,15 +570,34 @@ export function JobsView({
           />
         </div>
         <div className="relative lg:w-60 shrink-0">
-          <MapPin className="h-4 w-4 text-[var(--muted-foreground)] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
-          <Input
-            data-testid="live-search-location-input"
-            value={liveLocationQuery}
-            onChange={(e) => setLiveLocationQuery(e.target.value)}
-            placeholder="Location (e.g. Remote, India)"
-            className="pl-9 h-9 text-sm bg-[var(--background)]"
-            aria-label="Live search location"
-          />
+          <MapPin className="h-4 w-4 text-[var(--muted-foreground)] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none z-10" />
+          <Select
+            data-testid="live-search-country-select"
+            value={liveCountryCode}
+            onChange={(e) => {
+              const next = e.target.value;
+              setLiveCountryCode(next);
+              setCountryFilter(next);
+            }}
+            aria-label="Live search country or region"
+            className="pl-9 h-9 text-xs bg-[var(--background)] w-full"
+          >
+            <option value="all">All Countries &amp; Regions</option>
+            <optgroup label="Popular Regions">
+              {POPULAR_REGION_OPTIONS.map((region) => (
+                <option key={`live-pop-${region.code}`} value={region.code}>
+                  {region.name}
+                </option>
+              ))}
+            </optgroup>
+            <optgroup label="All Countries (A–Z)">
+              {ALL_COUNTRIES.map((country) => (
+                <option key={`live-all-${country.code}`} value={country.code}>
+                  {country.name}
+                </option>
+              ))}
+            </optgroup>
+          </Select>
         </div>
         <button
           type="button"
@@ -650,13 +706,26 @@ export function JobsView({
                 </Button>
               )}
 
+              {uniqueFailedJobCount > 0 && (
+                <Button
+                  variant="outline"
+                  size="default"
+                  data-testid="failed-reasons-trigger"
+                  onClick={() => openFailedModal()}
+                  className="border-red-500/40 text-red-600 dark:text-red-400 hover:bg-red-500/10 whitespace-nowrap shrink-0"
+                >
+                  <AlertCircle className="h-4 w-4 text-red-500" />
+                  {uniqueFailedJobCount} Failed — Why?
+                </Button>
+              )}
+
               {totalNeedsReview > 0 && (
                 <Button
                   variant="outline"
                   size="default"
                   data-testid="needs-review-trigger"
                   onClick={() => setReviewModalOpen(true)}
-                  className="border-amber-500/40 text-amber-700 dark:text-amber-300 hover:bg-amber-500/10"
+                  className="border-amber-500/40 text-amber-700 dark:text-amber-300 hover:bg-amber-500/10 whitespace-nowrap shrink-0"
                 >
                   <AlertTriangle className="h-4 w-4 text-amber-500" />
                   {totalNeedsReview} Needs Review
@@ -702,7 +771,9 @@ export function JobsView({
             <AutoApplyProgressPanel
               status={autoStatus}
               totalNeedsReview={totalNeedsReview}
+              totalFailedCount={uniqueFailedJobCount}
               onOpenNeedsReview={() => setReviewModalOpen(true)}
+              onOpenFailedReasons={(jobId) => openFailedModal(jobId)}
             />
           )}
         </CardContent>
@@ -749,6 +820,33 @@ export function JobsView({
                 aria-label="Search jobs"
               />
             </div>
+            <Select
+              data-testid="country-region-filter"
+              value={countryFilter}
+              onChange={(e) => {
+                const next = e.target.value;
+                setCountryFilter(next);
+                setLiveCountryCode(next);
+              }}
+              aria-label="Filter by country or region"
+              className="w-44 h-9 text-xs"
+            >
+              <option value="all">All Countries</option>
+              <optgroup label="Popular Regions">
+                {POPULAR_REGION_OPTIONS.map((region) => (
+                  <option key={`filter-pop-${region.code}`} value={region.code}>
+                    {region.name}
+                  </option>
+                ))}
+              </optgroup>
+              <optgroup label="All Countries (A–Z)">
+                {ALL_COUNTRIES.map((country) => (
+                  <option key={`filter-all-${country.code}`} value={country.code}>
+                    {country.name}
+                  </option>
+                ))}
+              </optgroup>
+            </Select>
             <Select
               value={remoteFilter}
               onChange={(e) => setRemoteFilter(e.target.value)}
@@ -809,11 +907,17 @@ export function JobsView({
             {track.label}
           </button>
         ))}
-        {(trackFilter !== 'all' || remoteFilter !== 'all' || minFit > 0 || search.trim()) && (
+        {(trackFilter !== 'all' ||
+          countryFilter !== 'all' ||
+          remoteFilter !== 'all' ||
+          minFit > 0 ||
+          search.trim()) && (
           <button
             type="button"
             onClick={() => {
               setTrackFilter('all');
+              setCountryFilter('all');
+              setLiveCountryCode('all');
               setRemoteFilter('all');
               setMinFit(0);
               setSearch('');
@@ -1106,6 +1210,20 @@ export function JobsView({
       <NeedsReviewModal
         open={reviewModalOpen}
         onClose={() => setReviewModalOpen(false)}
+        onUpdated={async () => {
+          await loadAll();
+          await onRefreshStats();
+        }}
+      />
+
+      <FailedApplicationsModal
+        open={failedModalOpen}
+        focusJobId={failedFocusJobId}
+        recentFailedResults={autoStatus?.recentResults ?? []}
+        onClose={() => {
+          setFailedModalOpen(false);
+          setFailedFocusJobId(null);
+        }}
         onUpdated={async () => {
           await loadAll();
           await onRefreshStats();

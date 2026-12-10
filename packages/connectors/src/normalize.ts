@@ -1,6 +1,6 @@
 import crypto from 'crypto';
 import * as cheerio from 'cheerio';
-import type { ApplyMethod, RemoteWorkType } from '@autoapply/shared';
+import { matchesCountryOrRegion, type ApplyMethod, type RemoteWorkType } from '@autoapply/shared';
 import type { RawJob } from './types';
 
 export interface NormalizedJobPayload {
@@ -128,17 +128,6 @@ export function extractHttpUrlsFromHtml(input: string): string[] {
   return found;
 }
 
-const LOCATION_ALIAS_GROUPS: string[][] = [
-  ['bengaluru', 'bangalore', 'blr'],
-  ['san francisco', 'sf', 'bay area'],
-  ['new york', 'nyc', 'manhattan', 'brooklyn'],
-  ['united states', 'usa', 'us', 'u.s.', 'u.s.a.'],
-  ['united kingdom', 'uk', 'u.k.', 'britain'],
-  ['london', 'uk', 'united kingdom'],
-  ['india', 'bengaluru', 'bangalore', 'mumbai', 'delhi', 'hyderabad', 'pune', 'chennai', 'noida', 'gurgaon', 'gurugram'],
-  ['europe', 'eu', 'emea'],
-];
-
 export function matchesLocationQuery(
   jobLocation: string,
   remoteFlag: boolean,
@@ -153,50 +142,7 @@ export function matchesLocationQuery(
     return false;
   }
 
-  const rawQuery = (queryLocation ?? '').trim().toLowerCase();
-  if (!rawQuery || /^(any|anywhere|all|worldwide|global)$/i.test(rawQuery)) {
-    return true;
-  }
-
-  if (/^remote$/i.test(rawQuery)) {
-    return isRemote;
-  }
-
-  // A worldwide / anywhere / unspecified-remote job is open to candidates from any location
-  if (
-    /\b(worldwide|anywhere|global|all\s+countries|international)\b/i.test(locLower) ||
-    locLower === 'remote' ||
-    locLower === 'remote (worldwide)' ||
-    locLower === 'remote - global'
-  ) {
-    return true;
-  }
-
-  const tokens = rawQuery
-    .split(/[,;/|]+/)
-    .map((t) => t.trim())
-    .filter((t) => t.length >= 2);
-  if (tokens.length === 0) return true;
-
-  const expanded = new Set<string>(tokens);
-  for (const token of tokens) {
-    for (const group of LOCATION_ALIAS_GROUPS) {
-      if (group.includes(token)) {
-        for (const alias of group) expanded.add(alias);
-      }
-    }
-  }
-
-  for (const candidate of expanded) {
-    if (candidate.length <= 2) {
-      const re = new RegExp(`\\b${candidate.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`, 'i');
-      if (re.test(locLower)) return true;
-    } else if (locLower.includes(candidate)) {
-      return true;
-    }
-  }
-
-  return false;
+  return matchesCountryOrRegion(jobLocation, remoteFlag, queryLocation);
 }
 
 export function cleanHtmlToText(input: string): string {

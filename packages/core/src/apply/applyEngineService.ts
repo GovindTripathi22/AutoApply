@@ -557,8 +557,17 @@ export class ApplyEngineService {
       return { processed: true, item: this.mapQueueRow(closedRow) };
     }
 
+    const mailConfigured = this.isEmailTransportConfigured(settings);
+    const hasWebApplyUrl =
+      this.isValidExternalApplyUrl(job.applyUrl) && !/^mailto:/i.test(job.applyUrl.trim());
+    const preferredStrategies =
+      !mailConfigured && hasWebApplyUrl
+        ? this.strategies.filter((s) => s.id !== 'email_apply')
+        : this.strategies;
+
     const strategy =
-      this.strategies.find((s) => s.canHandle(job, sourceKey)) ??
+      preferredStrategies.find((s) => s.canHandle(job, sourceKey)) ??
+      preferredStrategies[preferredStrategies.length - 1] ??
       this.strategies[this.strategies.length - 1];
 
     const previousFilled = safeJsonParse<Record<string, string>>(row.filledFieldsJson, {});
@@ -724,7 +733,7 @@ export class ApplyEngineService {
   ): { processed: boolean; item: ApplyQueueItemRecord } {
     const now = this.nowFn();
     const isNonRetryable =
-      /rate limit|duplicate|chromium not found|executable doesn't exist|not configured|outside workspace/i.test(
+      /rate limit|duplicate|chromium not found|executable doesn't exist|not configured|must be configured|outside workspace/i.test(
         message
       );
     const canRetry = attemptCount < maxAttempts && !isNonRetryable;
@@ -1385,13 +1394,12 @@ export class ApplyEngineService {
       .all()
       .filter((j) => j.hardFilterPassed === 1 && j.status === 'eligible');
 
-    const DIRECT_ATS_KEYS = new Set<ApplySourceKey>([
-      'greenhouse',
-      'lever',
-      'ashby',
-      'workable',
-      'email',
-    ]);
+    const mailConfigured = this.isEmailTransportConfigured(settings);
+    const DIRECT_ATS_KEYS = new Set<ApplySourceKey>(
+      mailConfigured
+        ? ['greenhouse', 'lever', 'ashby', 'workable', 'email']
+        : ['greenhouse', 'lever', 'ashby', 'workable']
+    );
     const BOARD_EASY_KEYS = new Set<ApplySourceKey>([
       'linkedin',
       'naukri',
@@ -1400,12 +1408,29 @@ export class ApplyEngineService {
       'wellfound',
     ]);
     const getAutoTier = (jobRow: typeof jobsTable.$inferSelect): number => {
+      const rawUrl = (jobRow.applyUrl || jobRow.canonicalUrl || '').trim();
       const src = classifyJobSourceKey({
         source: jobRow.source,
-        applyUrl: jobRow.applyUrl || jobRow.canonicalUrl,
+        applyUrl: rawUrl,
         applyMethod: jobRow.applyMethod as ApplyMethod,
         applyEmail: jobRow.applyEmail ?? '',
       });
+      if (src === 'email' && !mailConfigured) {
+        // If job also has a real web URL, rank it by its web URL instead of failing on SMTP
+        if (this.isValidExternalApplyUrl(rawUrl) && !/^mailto:/i.test(rawUrl)) {
+          const webSrc = classifyJobSourceKey({
+            source: jobRow.source,
+            applyUrl: rawUrl,
+            applyMethod: 'external_form',
+            applyEmail: '',
+          });
+          if (DIRECT_ATS_KEYS.has(webSrc)) return 0;
+          if (BOARD_EASY_KEYS.has(webSrc)) return 1;
+          return 2;
+        }
+        // Pure mailto-only job without mail configured goes last
+        return 3;
+      }
       if (DIRECT_ATS_KEYS.has(src)) return 0;
       if (BOARD_EASY_KEYS.has(src)) return 1;
       return 2;
@@ -1492,6 +1517,16 @@ export class ApplyEngineService {
     );
 
     return this.getAutonomousStatus();
+  }
+
+  private isEmailTransportConfigured(settings: ReturnType<SettingsStore['getSettings']>): boolean {
+    if (this.sendEmailFn) return true;
+    if (settings.emailTransport === 'gmail_api') {
+      return Boolean(this.settingsStore.getSecret('gmail_access_token'));
+    }
+    return Boolean(
+      settings.smtpHost && settings.smtpUser && this.settingsStore.getSecret('smtp_password')
+    );
   }
 
   private isValidExternalApplyUrl(rawUrl: string): boolean {
@@ -1671,12 +1706,50 @@ export class ApplyEngineService {
           return;
         }
 
-        // 1b. Pre-validate target URL so malformed scraped links skip cleanly instead of crashing Playwright
+        // 1b. Pre-validate target URL & email-only configuration so unsubmittable jobs skip cleanly
         const targetUrl = (job.applyUrl || job.canonicalUrl || '').trim();
+        const mailConfigured = this.isEmailTransportConfigured(currentSettings);
+        const hasHttpApplyUrl =
+          this.isValidExternalApplyUrl(targetUrl) && !/^mailto:/i.test(targetUrl);
+        const isEmailOnlyJob =
+          !hasHttpApplyUrl &&
+          (job.applyMethod === 'email' ||
+            /^mailto:/i.test(targetUrl) ||
+            Boolean(job.applyEmail && job.applyEmail.trim().includes('@')));
         const isEmailJob =
-          job.applyMethod === 'email' ||
-          Boolean(job.applyEmail && job.applyEmail.trim().includes('@'));
-        if (!isEmailJob && !this.isValidExternalApplyUrl(targetUrl)) {
+          mailConfigured &&
+          (job.applyMethod === 'email' ||
+            /^mailto:/i.test(targetUrl) ||
+            Boolean(job.applyEmail && job.applyEmail.trim().includes('@')));
+
+        if (isEmailOnlyJob && !mailConfigured) {
+          const skipMsg =
+            'Email-only opening requires Gmail or SMTP in Settings — auto-skipped cleanly; tailored 90+ ATS resume saved.';
+          const resultEntry: AutonomousApplyResultItem = {
+            jobId: job.id,
+            title: job.title,
+            company: job.company,
+            outcome: 'skipped',
+            message: skipMsg,
+            timestamp: this.nowFn().toISOString(),
+            applyUrl: targetUrl,
+            atsScore: Math.round(doc.atsScore),
+            documentVersionId: doc.id,
+          };
+          const nextProcessed = this.autonomousState.processedCount + 1;
+          this.autonomousState = {
+            ...this.autonomousState,
+            processedCount: nextProcessed,
+            skippedCount: (this.autonomousState.skippedCount ?? 0) + 1,
+            remainingCount: Math.max(0, this.autonomousState.totalEligible - nextProcessed),
+            lastMessage: `${job.company}: ${skipMsg}`,
+            updatedAt: this.nowFn().toISOString(),
+            recentResults: [resultEntry, ...this.autonomousState.recentResults].slice(0, 20),
+          };
+          continue;
+        }
+
+        if (!isEmailJob && !hasHttpApplyUrl) {
           const skipMsg =
             'Malformed application URL — auto-skipped cleanly; tailored 90+ ATS resume saved.';
           const resultEntry: AutonomousApplyResultItem = {

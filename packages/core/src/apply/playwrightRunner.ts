@@ -501,16 +501,160 @@ export async function extractVisibleFormFields(target: PlaywrightTarget): Promis
   });
 }
 
-async function verifyFileInputHasFiles(target: PlaywrightTarget, selector: string): Promise<number> {
-  try {
-    return await target.evaluate((sel) => {
-      const el = document.querySelector(sel) as HTMLInputElement | null;
-      return el?.files?.length ?? 0;
-    }, selector);
-  } catch (err) {
-    console.warn('[playwrightRunner] verifyFileInputHasFiles failed:', err instanceof Error ? err.message : String(err));
-    return 0;
+function isExecutionContextError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  return /Execution context was destroyed|Cannot find context with specified id|Target closed|Frame was detached/i.test(
+    msg
+  );
+}
+
+export function normalizeFieldAnswerForInputType(answer: string, inputType: string): string {
+  const trimmed = answer.trim();
+  if (!trimmed) return trimmed;
+  const type = inputType.toLowerCase();
+
+  if (type === 'date') {
+    if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) return trimmed;
+    if (/^\d{4}-\d{2}$/.test(trimmed)) return `${trimmed}-01`;
+    const yr = trimmed.match(/\b(20\d{2}|19\d{2})\b/)?.[1];
+    if (yr) return `${yr}-05-01`;
   }
+  if (type === 'month') {
+    if (/^\d{4}-\d{2}$/.test(trimmed)) return trimmed;
+    const yr = trimmed.match(/\b(20\d{2}|19\d{2})\b/)?.[1];
+    if (yr) return `${yr}-05`;
+  }
+  if (type === 'number') {
+    const cleanedNum = trimmed.replace(/,/g, '').match(/-?\d+(?:\.\d+)?/)?.[0];
+    if (cleanedNum) return cleanedNum;
+  }
+  return trimmed;
+}
+
+interface UploadContainerSnapshot {
+  text: string;
+  removeCount: number;
+}
+
+async function captureUploadContainerSnapshot(
+  target: PlaywrightTarget,
+  selector: string
+): Promise<UploadContainerSnapshot> {
+  try {
+    const snap = await target.evaluate((sel) => {
+      const el = document.querySelector(sel);
+      const container =
+        el?.closest(
+          '.field, .attach-or-paste, [class*="upload" i], [class*="file" i], [class*="dropzone" i], [class*="resume" i], [role="group"], fieldset'
+        ) ??
+        el?.parentElement?.parentElement ??
+        document.body;
+      const text = (container?.textContent ?? '').replace(/\s+/g, ' ').trim().toLowerCase();
+      const removeCount = container
+        ? Array.from(container.querySelectorAll('button, a')).filter((btn) =>
+            /\b(remove|delete|replace|clear)\b/i.test(
+              `${btn.textContent ?? ''} ${btn.getAttribute('aria-label') ?? ''}`
+            )
+          ).length
+        : 0;
+      return { text, removeCount };
+    }, selector);
+    if (snap && typeof snap === 'object' && typeof snap.text === 'string') {
+      return snap;
+    }
+    return { text: '', removeCount: 0 };
+  } catch {
+    return { text: '', removeCount: 0 };
+  }
+}
+
+async function verifyFileUploadAttached(
+  target: PlaywrightTarget,
+  selector: string,
+  filePath: string,
+  before: UploadContainerSnapshot
+): Promise<boolean> {
+  const baseName = path.basename(filePath).toLowerCase();
+  const stem = baseName.replace(/\.[^.]+$/, '');
+  const prevTextSafe = before?.text ?? '';
+  const prevRemoveCountSafe = before?.removeCount ?? 0;
+
+  // Poll briefly because React ATS uploaders (Greenhouse / Ashby / Lever) upload async to S3
+  // and often clear input.value='' immediately while rendering the uploaded filename chip.
+  for (let attempt = 0; attempt < 5; attempt++) {
+    try {
+      const attached = await target.evaluate(
+        ({ sel, expectedFile, expectedStem, prevText, prevRemoveCount }) => {
+          const el = document.querySelector(sel) as HTMLInputElement | null;
+          if (el && (el.files?.length ?? 0) > 0) {
+            return true;
+          }
+          const container =
+            el?.closest(
+              '.field, .attach-or-paste, [class*="upload" i], [class*="file" i], [class*="dropzone" i], [class*="resume" i], [role="group"], fieldset'
+            ) ??
+            el?.parentElement?.parentElement ??
+            document.body;
+          const containerText = (container?.textContent ?? '').replace(/\s+/g, ' ').trim().toLowerCase();
+          const bodyText = (document.body?.innerText ?? '').replace(/\s+/g, ' ').trim().toLowerCase();
+
+          // Uploaded filename appeared in the upload widget or page
+          if (
+            (expectedFile && (containerText.includes(expectedFile) || bodyText.includes(expectedFile))) ||
+            (expectedStem.length >= 6 &&
+              !prevText.includes(expectedStem) &&
+              containerText.includes(expectedStem))
+          ) {
+            return true;
+          }
+
+          // Upload widget rendered a new Remove / Replace / Delete action or hidden S3/PDF token
+          if (container) {
+            const nextRemoveCount = Array.from(container.querySelectorAll('button, a')).filter((btn) =>
+              /\b(remove|delete|replace|clear)\b/i.test(
+                `${btn.textContent ?? ''} ${btn.getAttribute('aria-label') ?? ''}`
+              )
+            ).length;
+            if (nextRemoveCount > prevRemoveCount) {
+              return true;
+            }
+            const hiddenWithFile = Array.from(container.querySelectorAll('input[type="hidden"]')).some(
+              (h) => {
+                const v = ((h as HTMLInputElement).value ?? '').toLowerCase();
+                return v.length > 6 && /(\.pdf|s3|amazonaws|storage|upload|blob|file)/i.test(v);
+              }
+            );
+            if (hiddenWithFile) {
+              return true;
+            }
+            if (
+              !prevText.includes('.pdf') &&
+              containerText.includes('.pdf') &&
+              !/only\s+\.pdf|accepts?\s+.*\.pdf/i.test(containerText)
+            ) {
+              return true;
+            }
+          }
+          return false;
+        },
+        {
+          sel: selector,
+          expectedFile: baseName,
+          expectedStem: stem,
+          prevText: prevTextSafe,
+          prevRemoveCount: prevRemoveCountSafe,
+        }
+      );
+      if (Boolean(attached)) return true;
+    } catch (err) {
+      console.warn('[playwrightRunner] verifyFileUploadAttached failed:', err instanceof Error ? err.message : String(err));
+      return false;
+    }
+    if (attempt < 4) {
+      await new Promise((r) => setTimeout(r, 450));
+    }
+  }
+  return false;
 }
 
 async function verifyInputValue(target: PlaywrightTarget, selector: string): Promise<string> {
@@ -522,6 +666,110 @@ async function verifyInputValue(target: PlaywrightTarget, selector: string): Pro
   } catch (err) {
     console.warn('[playwrightRunner] verifyInputValue failed:', err instanceof Error ? err.message : String(err));
     return '';
+  }
+}
+
+async function resilientDomFill(
+  target: PlaywrightTarget,
+  field: DiscoveredFormField,
+  value: string
+): Promise<string | null> {
+  try {
+    return await target.evaluate(
+      ({ sel, fieldId, fieldName, fieldLabel, fieldPlaceholder, fieldType, val }) => {
+        let el = document.querySelector(sel) as HTMLInputElement | HTMLTextAreaElement | null;
+        if (!el && fieldId) {
+          el = document.getElementById(fieldId) as HTMLInputElement | HTMLTextAreaElement | null;
+        }
+        if (!el && fieldName) {
+          el = document.querySelector(
+            `input[name="${CSS.escape(fieldName)}"], textarea[name="${CSS.escape(fieldName)}"]`
+          ) as HTMLInputElement | HTMLTextAreaElement | null;
+        }
+        if (!el) {
+          const lowerLabel = (fieldLabel || '').trim().toLowerCase();
+          const lowerPh = (fieldPlaceholder || '').trim().toLowerCase();
+          const candidates = Array.from(
+            document.querySelectorAll(
+              'input:not([type="hidden"]):not([type="file"]):not([type="checkbox"]):not([type="radio"]), textarea'
+            )
+          ) as Array<HTMLInputElement | HTMLTextAreaElement>;
+          for (let i = 0; i < candidates.length; i++) {
+            const cand = candidates[i];
+            const aria = (cand.getAttribute('aria-label') || '').trim().toLowerCase();
+            const ph = (cand.getAttribute('placeholder') || '').trim().toLowerCase();
+            const id = cand.getAttribute('id') || '';
+            const explicitLbl = id
+              ? (document.querySelector(`label[for="${CSS.escape(id)}"]`)?.textContent || '')
+                  .replace(/\s+/g, ' ')
+                  .replace(/\*+$/g, '')
+                  .trim()
+                  .toLowerCase()
+              : '';
+            const wrappedLbl = (cand.closest('label')?.textContent || '')
+              .replace(/\s+/g, ' ')
+              .replace(/\*+$/g, '')
+              .trim()
+              .toLowerCase();
+            const groupLbl = (
+              cand
+                .closest(
+                  '[role="group"], .field, .form-group, .application-question, fieldset, [class*="fieldEntry"], [class*="field-entry"]'
+                )
+                ?.querySelector('label, legend, [class*="label"]')?.textContent || ''
+            )
+              .replace(/\s+/g, ' ')
+              .replace(/\*+$/g, '')
+              .trim()
+              .toLowerCase();
+            if (
+              (lowerLabel &&
+                (explicitLbl === lowerLabel ||
+                  wrappedLbl === lowerLabel ||
+                  aria === lowerLabel ||
+                  groupLbl === lowerLabel ||
+                  (lowerLabel.length >= 4 &&
+                    (explicitLbl.includes(lowerLabel) || groupLbl.includes(lowerLabel))))) ||
+              (lowerPh && ph === lowerPh) ||
+              (fieldType === 'tel' && (cand.getAttribute('type') || '').toLowerCase() === 'tel')
+            ) {
+              el = cand;
+              break;
+            }
+          }
+        }
+
+        if (!el || el.disabled || el.readOnly) return null;
+
+        const proto =
+          el.tagName.toLowerCase() === 'textarea'
+            ? window.HTMLTextAreaElement.prototype
+            : window.HTMLInputElement.prototype;
+        const descriptor = Object.getOwnPropertyDescriptor(proto, 'value');
+        el.focus();
+        if (descriptor?.set) {
+          descriptor.set.call(el, val);
+        } else {
+          el.value = val;
+        }
+        el.dispatchEvent(new Event('input', { bubbles: true }));
+        el.dispatchEvent(new Event('change', { bubbles: true }));
+        el.dispatchEvent(new Event('blur', { bubbles: true }));
+        const finalVal = (el.value ?? '').trim();
+        return finalVal.length > 0 ? finalVal : null;
+      },
+      {
+        sel: field.selector,
+        fieldId: field.id,
+        fieldName: field.name,
+        fieldLabel: field.label,
+        fieldPlaceholder: field.placeholder,
+        fieldType: field.inputType,
+        val: value,
+      }
+    );
+  } catch {
+    return null;
   }
 }
 
@@ -605,7 +853,9 @@ async function fillCustomCombobox(
     });
   }
 
-  if (picked) return picked;
+  if (picked) {
+    return picked;
+  }
 
   if (tagName === 'input') {
     try {
@@ -617,6 +867,13 @@ async function fillCustomCombobox(
     } catch (err) {
       logger?.warn('playwright-runner', 'Combobox Enter press failed', { selector, error: err instanceof Error ? err.message : String(err) });
     }
+  }
+
+  // Close any open dropdown menu so it does not cover the next form input (e.g. Phone right below Country)
+  try {
+    await locator.press('Escape');
+  } catch {
+    // Ignore escape errors on closed popovers
   }
   return null;
 }
@@ -641,7 +898,7 @@ export async function fillDiscoveredFields(params: {
   for (const field of fields) {
     const meta = `${field.label} ${field.name} ${field.id} ${field.placeholder}`.toLowerCase();
 
-    // Handle file inputs (resume & cover letter) — always verify files.length > 0 after upload
+    // Handle file inputs (resume & cover letter) — supports both standard inputs & React SPA S3 uploaders
     if (field.inputType === 'file') {
       const isCoverField = meta.includes('cover') || meta.includes('letter');
       if (
@@ -651,14 +908,17 @@ export async function fillDiscoveredFields(params: {
       ) {
         if (!coverUploaded) {
           let uploadError: string | null = null;
+          const beforeSnap = await captureUploadContainerSnapshot(page, field.selector);
           try {
             await page.locator(field.selector).first().setInputFiles(ctx.docs.coverLetterPdfPath);
           } catch (err) {
             uploadError = err instanceof Error ? err.message : String(err);
             logger?.warn('playwright-runner', 'Cover letter upload failed', { field: field.key, error: uploadError });
           }
-          const fileCount = uploadError ? 0 : await verifyFileInputHasFiles(page, field.selector);
-          if (fileCount > 0) {
+          const attached = uploadError
+            ? false
+            : await verifyFileUploadAttached(page, field.selector, ctx.docs.coverLetterPdfPath, beforeSnap);
+          if (attached) {
             filledFields[field.key] = path.basename(ctx.docs.coverLetterPdfPath);
             coverUploaded = true;
           } else if (field.required) {
@@ -677,14 +937,17 @@ export async function fillDiscoveredFields(params: {
       } else if (!isCoverField && ctx.docs.resumePdfPath && fs.existsSync(ctx.docs.resumePdfPath)) {
         if (!resumeUploaded || meta.includes('resume') || meta.includes('cv')) {
           let uploadError: string | null = null;
+          const beforeSnap = await captureUploadContainerSnapshot(page, field.selector);
           try {
             await page.locator(field.selector).first().setInputFiles(ctx.docs.resumePdfPath);
           } catch (err) {
             uploadError = err instanceof Error ? err.message : String(err);
             logger?.warn('playwright-runner', 'Resume upload failed', { field: field.key, error: uploadError });
           }
-          const fileCount = uploadError ? 0 : await verifyFileInputHasFiles(page, field.selector);
-          if (fileCount > 0) {
+          const attached = uploadError
+            ? false
+            : await verifyFileUploadAttached(page, field.selector, ctx.docs.resumePdfPath, beforeSnap);
+          if (attached) {
             filledFields[field.key] = path.basename(ctx.docs.resumePdfPath);
             resumeUploaded = true;
           } else {
@@ -909,17 +1172,29 @@ export async function fillDiscoveredFields(params: {
           logger?.warn('playwright-runner', 'Select field update failed', { field: field.key, error: fillError });
         }
       } else {
+        const formattedAnswer = normalizeFieldAnswerForInputType(resolution.answer, field.inputType);
         const locator = page.locator(field.selector).first();
         try {
-          await locator.fill(resolution.answer, { timeout: 4000 });
+          await locator.fill(formattedAnswer, { timeout: 4000 });
         } catch (err) {
           fillError = err instanceof Error ? err.message : String(err);
-          logger?.warn('playwright-runner', 'Text field fill failed', { field: field.key, error: fillError });
+          logger?.warn('playwright-runner', 'Text field fill failed, attempting resilient DOM fallback', {
+            field: field.key,
+            error: fillError,
+          });
         }
         if (!fillError) {
           const domValue = await verifyInputValue(page, field.selector);
-          if (domValue.length > 0 || resolution.answer.trim().length === 0) {
-            verifiedFilledValue = domValue || resolution.answer;
+          if (domValue.length > 0 || formattedAnswer.trim().length === 0) {
+            verifiedFilledValue = domValue || formattedAnswer;
+          }
+        }
+        // Fallback when React re-renders strip data-autoapply-idx or an overlay blocks Playwright fill
+        if (verifiedFilledValue === null) {
+          const domFallbackValue = await resilientDomFill(page, field, formattedAnswer);
+          if (domFallbackValue !== null) {
+            verifiedFilledValue = domFallbackValue;
+            fillError = null;
           }
         }
       }
@@ -1071,35 +1346,50 @@ export async function clickButtonMatching(
   patterns: RegExp[]
 ): Promise<string | null> {
   for (const regex of patterns) {
-    const clickedText = await target.evaluate((src) => {
-      const re = new RegExp(src.source, src.flags);
-      const candidates = Array.from(
-        document.querySelectorAll('button, input[type="submit"], a[role="button"]')
-      );
-      for (const el of candidates) {
-        const style = window.getComputedStyle(el);
-        const rect = el.getBoundingClientRect();
-        if (
-          style.display === 'none' ||
-          style.visibility === 'hidden' ||
-          rect.width === 0 ||
-          rect.height === 0
-        ) {
+    let clickedText: string | null = null;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        clickedText = await target.evaluate((src) => {
+          const re = new RegExp(src.source, src.flags);
+          const candidates = Array.from(
+            document.querySelectorAll('button, input[type="submit"], a[role="button"]')
+          );
+          for (const el of candidates) {
+            const style = window.getComputedStyle(el);
+            const rect = el.getBoundingClientRect();
+            if (
+              style.display === 'none' ||
+              style.visibility === 'hidden' ||
+              rect.width === 0 ||
+              rect.height === 0
+            ) {
+              continue;
+            }
+            if ((el as HTMLButtonElement).disabled) continue;
+            const label =
+              (el.tagName === 'INPUT'
+                ? (el as HTMLInputElement).value
+                : el.textContent) ?? '';
+            const clean = label.replace(/\s+/g, ' ').trim();
+            if (clean && re.test(clean)) {
+              (el as HTMLElement).click();
+              return clean;
+            }
+          }
+          return null;
+        }, { source: regex.source, flags: regex.flags });
+        break;
+      } catch (err) {
+        if (attempt === 0 && isExecutionContextError(err)) {
+          await new Promise((r) => setTimeout(r, 850));
           continue;
         }
-        if ((el as HTMLButtonElement).disabled) continue;
-        const label =
-          (el.tagName === 'INPUT'
-            ? (el as HTMLInputElement).value
-            : el.textContent) ?? '';
-        const clean = label.replace(/\s+/g, ' ').trim();
-        if (clean && re.test(clean)) {
-          (el as HTMLElement).click();
-          return clean;
+        if (isExecutionContextError(err)) {
+          return null;
         }
+        throw err;
       }
-      return null;
-    }, { source: regex.source, flags: regex.flags });
+    }
 
     if (clickedText) {
       await new Promise((r) => setTimeout(r, 200));
@@ -1114,31 +1404,46 @@ export async function hasButtonMatching(
   patterns: RegExp[]
 ): Promise<string | null> {
   for (const regex of patterns) {
-    const label = await target.evaluate((src) => {
-      const re = new RegExp(src.source, src.flags);
-      const candidates = Array.from(
-        document.querySelectorAll('button, input[type="submit"], a[role="button"]')
-      );
-      for (const el of candidates) {
-        const style = window.getComputedStyle(el);
-        const rect = el.getBoundingClientRect();
-        if (
-          style.display === 'none' ||
-          style.visibility === 'hidden' ||
-          rect.width === 0 ||
-          rect.height === 0
-        ) {
+    let label: string | null = null;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        label = await target.evaluate((src) => {
+          const re = new RegExp(src.source, src.flags);
+          const candidates = Array.from(
+            document.querySelectorAll('button, input[type="submit"], a[role="button"]')
+          );
+          for (const el of candidates) {
+            const style = window.getComputedStyle(el);
+            const rect = el.getBoundingClientRect();
+            if (
+              style.display === 'none' ||
+              style.visibility === 'hidden' ||
+              rect.width === 0 ||
+              rect.height === 0
+            ) {
+              continue;
+            }
+            const text =
+              (el.tagName === 'INPUT'
+                ? (el as HTMLInputElement).value
+                : el.textContent) ?? '';
+            const clean = text.replace(/\s+/g, ' ').trim();
+            if (clean && re.test(clean)) return clean;
+          }
+          return null;
+        }, { source: regex.source, flags: regex.flags });
+        break;
+      } catch (err) {
+        if (attempt === 0 && isExecutionContextError(err)) {
+          await new Promise((r) => setTimeout(r, 850));
           continue;
         }
-        const text =
-          (el.tagName === 'INPUT'
-            ? (el as HTMLInputElement).value
-            : el.textContent) ?? '';
-        const clean = text.replace(/\s+/g, ' ').trim();
-        if (clean && re.test(clean)) return clean;
+        if (isExecutionContextError(err)) {
+          return null;
+        }
+        throw err;
       }
-      return null;
-    }, { source: regex.source, flags: regex.flags });
+    }
     if (label) return label;
   }
   return null;

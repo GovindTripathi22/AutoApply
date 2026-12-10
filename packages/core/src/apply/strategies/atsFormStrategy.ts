@@ -88,6 +88,12 @@ export class AtsFormStrategy implements ApplyStrategy {
       // Discover form fields across main page AND embedded ATS iframes (Greenhouse/Ashby/Workable)
       let resolved = await resolveFormFrame(page);
       if (resolved.fields.length === 0) {
+        // Some ATS links (e.g. Stripe -> Greenhouse embed) redirect client-side right after load
+        await page.waitForTimeout(900);
+        await waitForSpaFormReady(page);
+        resolved = await resolveFormFrame(page);
+      }
+      if (resolved.fields.length === 0) {
         const opened = await clickButtonMatching(page, [
           /\bapply\s+for\s+this\s+job\b/i,
           /\bapply\s+now\b/i,

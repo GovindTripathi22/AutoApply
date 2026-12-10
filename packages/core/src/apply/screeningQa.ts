@@ -268,7 +268,11 @@ export function inferAnswerFromProfile(
     if (/\b(major|discipline|field\s+of\s+study|specialization|branch)\b/.test(q) && primaryEdu.field) {
       return primaryEdu.field;
     }
-    if (/\b(graduation\s*year|expected\s*graduation|year\s*of\s*graduation|grad\s*year|end\s*year)\b/.test(q)) {
+    if (
+      /\b(graduation\s*(?:year|date)|expected\s*graduation(?:\s*date)?|year\s*of\s*graduation|grad\s*(?:year|date)|end\s*(?:year|date))\b/.test(
+        q
+      )
+    ) {
       const yr = (primaryEdu.endDate || '').match(/20\d{2}/)?.[0];
       if (yr) return yr;
     }

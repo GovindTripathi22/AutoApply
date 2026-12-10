@@ -11,6 +11,7 @@ import {
   X,
 } from 'lucide-react';
 import {
+  explainApplyFailure,
   sanitizeExternalHref,
   type ApplyQueueItemRecord,
   type DocumentVersionRecord,
@@ -302,9 +303,24 @@ export function NeedsReviewModal({ open, onClose, onUpdated }: NeedsReviewModalP
                   </div>
 
                   <p className="text-xs text-[var(--muted-foreground)] leading-relaxed">
-                    {item.humanPrompt ||
-                      item.lastError ||
-                      'Open the external application page to complete submission with your tailored resume.'}
+                    {(() => {
+                      const rawPrompt = item.humanPrompt || item.lastError || '';
+                      if (
+                        /locator\.|call log:|file input remained empty|execution context|timeout \d+ms|smtp host/i.test(
+                          rawPrompt
+                        )
+                      ) {
+                        const plain = explainApplyFailure(rawPrompt, {
+                          company: item.jobCompany,
+                          title: item.jobTitle,
+                        });
+                        return `${plain.simpleReason} ${plain.whatToDo}`;
+                      }
+                      return (
+                        rawPrompt ||
+                        'Open the external application page to complete submission with your tailored resume.'
+                      );
+                    })()}
                   </p>
 
                   {needsQuestionAnswer && item.pendingQuestion && (
