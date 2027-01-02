@@ -123,6 +123,7 @@ export async function dispatchIpc<C extends IpcChannel>(
           runtime.inboxTracker.stopPolling();
         }
       }
+      runtime.applyEngine.invalidatePreRunGateCache();
       runtime.rateLimiter.recordAudit({
         actionType: 'settings_update',
         target: 'app_settings',
@@ -139,6 +140,7 @@ export async function dispatchIpc<C extends IpcChannel>(
     case 'settings:setSecret': {
       const payload = input as IpcInput<'settings:setSecret'>;
       runtime.settingsStore.setSecret(payload.key, payload.value);
+      runtime.applyEngine.invalidatePreRunGateCache();
       result = runtime.settingsStore.getSecretStatus();
       break;
     }
@@ -318,6 +320,7 @@ export async function dispatchIpc<C extends IpcChannel>(
     case 'profile:save': {
       result = runtime.profileVault.saveProfile(input);
       runtime.matchingEngine.markAllMatchesStale();
+      runtime.applyEngine.invalidatePreRunGateCache();
       break;
     }
 
@@ -1149,13 +1152,24 @@ export async function dispatchIpc<C extends IpcChannel>(
       break;
     }
 
+    case 'apply:runPreRunGate': {
+      const payload = (contract.input.parse(input) ?? {}) as {
+        forceRefresh?: boolean;
+        autonomousScreeningAnswering?: boolean;
+      };
+      result = await runtime.applyEngine.runPreRunGate(payload);
+      break;
+    }
+
     case 'apply:startAutonomous': {
       const payload = (contract.input.parse(input) ?? {}) as {
         dryRun?: boolean;
         maxJobs?: number;
         pacingMs?: number;
+        forceRefreshGate?: boolean;
+        autonomousScreeningAnswering?: boolean;
       };
-      result = runtime.applyEngine.startAutonomous(payload);
+      result = await runtime.applyEngine.startAutonomous(payload);
       break;
     }
 
@@ -1172,6 +1186,7 @@ export async function dispatchIpc<C extends IpcChannel>(
     case 'apply:savePreflightInfo': {
       const payload = (input as IpcInput<'apply:savePreflightInfo'>) ?? {};
       result = runtime.applyEngine.savePreflightInfo(payload);
+      runtime.applyEngine.invalidatePreRunGateCache();
       break;
     }
 

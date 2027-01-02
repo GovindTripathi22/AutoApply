@@ -134,7 +134,7 @@ describe('All-Countries Filter, Plain-English Failure Reasons & Auto-Apply Root-
     expect(normalizeFieldAnswerForInputType('2027-06-15', 'date')).toBe('2027-06-15');
     expect(normalizeFieldAnswerForInputType('2027', 'month')).toBe('2027-05');
     expect(normalizeFieldAnswerForInputType('$120,000 USD', 'number')).toBe('120000');
-    expect(normalizeFieldAnswerForInputType('+91 9876543210', 'tel')).toBe('+91 9876543210');
+    expect(normalizeFieldAnswerForInputType('+91 9876543210', 'tel')).toBe('+919876543210');
 
     const profile = {
       fullName: 'Govind Tripathi',
@@ -303,12 +303,8 @@ describe('All-Countries Filter, Plain-English Failure Reasons & Auto-Apply Root-
       delayFn: async () => {},
     });
 
-    applyEngine.startAutonomous({ dryRun: false, pacingMs: 0 });
-    for (let i = 0; i < 400; i++) {
-      const st = applyEngine.getAutonomousStatus();
-      if (!st.running && st.processedCount >= 2) break;
-      await new Promise((r) => setTimeout(r, 25));
-    }
+    await applyEngine.startAutonomous({ dryRun: false, pacingMs: 0 });
+    await applyEngine.waitForAutonomousCompletion();
 
     const finalStatus = applyEngine.getAutonomousStatus();
     expect(finalStatus.running).toBe(false);
@@ -316,5 +312,5 @@ describe('All-Countries Filter, Plain-English Failure Reasons & Auto-Apply Root-
     expect(finalStatus.appliedCount).toBe(1);
     expect(finalStatus.skippedCount).toBe(1);
     expect(webAppliedUrls).toEqual(['https://starbridge.ai/careers']);
-  });
+  }, 15_000);
 });

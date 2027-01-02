@@ -1,5 +1,6 @@
 export type NavSection =
   | 'dashboard'
+  | 'action-center'
   | 'jobs'
   | 'outreach'
   | 'applications'
@@ -62,6 +63,33 @@ export type ApplyQueueStatus =
   | 'failed'
   | 'dry_run'
   | 'cancelled';
+
+export type ApplyUiBucket = 'applied' | 'review' | 'blocked' | 'retryable';
+
+export type TerminalReason =
+  | 'captcha'
+  | 'interactive_captcha'
+  | 'security_verification'
+  | 'legal_consent'
+  | 'salary_required_but_blank'
+  | 'account_required'
+  | 'linkedin_auto_send_disabled'
+  | 'duplicate_application'
+  | 'job_closed'
+  | 'mail_not_configured'
+  | 'unsupported_portal';
+
+export type ApplyFailureReasonCode =
+  | TerminalReason
+  | 'awaiting_approval'
+  | 'submit_button_not_found'
+  | 'no_visible_form'
+  | 'execution_context_destroyed'
+  | 'navigation'
+  | 'rate_limit'
+  | 'http_429'
+  | 'form_field_required_unfilled'
+  | 'form_field_optional_unfilled';
 
 export type ApplicationStatus =
   | 'discovered'
@@ -127,6 +155,7 @@ export interface AppSettings {
   applyWorkHoursEnd: number;
   applyKillSwitch: boolean;
   applyDryRun: boolean;
+  allowSimilarRoles: boolean;
   emailTransport: 'smtp' | 'gmail_api';
   smtpHost: string;
   smtpPort: number;
@@ -1192,6 +1221,37 @@ export interface AutonomousApplyResultItem {
   queueItemId?: number | null;
 }
 
+export type GateCheckId =
+  | 'node_version'
+  | 'sqlite_native'
+  | 'migrations'
+  | 'data_dir'
+  | 'chromium'
+  | 'preflight_profile'
+  | 'ai_provider'
+  | 'mail_transport';
+
+export interface GateCheckFixAction {
+  kind: 'install_chromium' | 'open_settings' | 'open_profile';
+  target?: string;
+}
+
+export interface GateCheck {
+  id: GateCheckId;
+  status: 'pass' | 'warn' | 'fail';
+  detail: string;
+  fixAction?: GateCheckFixAction;
+  blocksRun: boolean;
+}
+
+export interface PreRunGateResult {
+  ready: boolean;
+  checks: GateCheck[];
+  blockingIds: GateCheckId[];
+  missingProfileFields: string[];
+  excludeEmailOnlyJobs: boolean;
+}
+
 export interface AutonomousApplyStatus {
   running: boolean;
   currentStep: AutonomousApplyStep;
@@ -1211,6 +1271,7 @@ export interface AutonomousApplyStatus {
   startedAt: string | null;
   updatedAt: string | null;
   recentResults: AutonomousApplyResultItem[];
+  preRunGate?: PreRunGateResult;
 }
 
 export type DiscoverySourceRunStatus = 'pending' | 'running' | 'done' | 'skipped' | 'error';

@@ -7,6 +7,7 @@ import {
   Home,
   Inbox,
   Keyboard,
+  ListChecks,
   LogOut,
   Search,
   Send,
@@ -156,6 +157,17 @@ export function CommandPalette({
         onSelect: () => {
           onClose();
           onNavigate('dashboard');
+        },
+      },
+      {
+        id: 'nav-action-center',
+        group: 'Navigate',
+        label: 'Action Center',
+        subtitle: 'Headline fixes, tailoring, held questions & follow-ups',
+        icon: ListChecks,
+        onSelect: () => {
+          onClose();
+          onNavigate('action-center');
         },
       },
       {

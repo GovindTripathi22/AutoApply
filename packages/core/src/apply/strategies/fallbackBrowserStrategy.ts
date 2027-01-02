@@ -15,6 +15,7 @@ import {
   waitForSpaFormReady,
   withPersistentApplyPage,
 } from '../playwrightRunner';
+import { evaluateSubmitOutcome, isLikelySubmitResponse } from '../submitVerification';
 import { EmailApplyStrategy } from './emailApplyStrategy';
 import type { ApplyStrategy, ApplyStrategyContext } from '../types';
 
@@ -239,8 +240,112 @@ export class FallbackBrowserStrategy implements ApplyStrategy {
             ? page.mainFrame()
             : null;
         if (submitTarget) {
-          await clickButtonMatching(submitTarget, SUBMIT_PATTERNS).catch(() => {});
-          await page.waitForTimeout(1200);
+          const preSubmitUrl = page.url();
+          let observedSubmitPostOk = false;
+          const onResponse = (resp: {
+            url: () => string;
+            request: () => { method: () => string };
+            status: () => number;
+          }) => {
+            try {
+              if (isLikelySubmitResponse(resp.request().method(), resp.status(), resp.url())) {
+                observedSubmitPostOk = true;
+              }
+            } catch {
+              // Ignore response inspection errors
+            }
+          };
+
+          const inspectTarget = async (target: typeof formTarget) =>
+            target
+              .evaluate(() => {
+                const bodyText = (document.body?.innerText ?? '').replace(/\s+/g, ' ').trim();
+                const invalidCount = document.querySelectorAll(
+                  '[aria-invalid="true"], input:invalid, select:invalid, textarea:invalid'
+                ).length;
+                const alertTexts = Array.from(
+                  document.querySelectorAll(
+                    '[role="alert"], .error, .field-error, .form-error, .validation-error, .invalid-feedback'
+                  )
+                )
+                  .filter((el) => {
+                    const s = window.getComputedStyle(el);
+                    const r = el.getBoundingClientRect();
+                    return (
+                      s.display !== 'none' &&
+                      s.visibility !== 'hidden' &&
+                      r.width > 0 &&
+                      r.height > 0
+                    );
+                  })
+                  .map((el) => (el.textContent ?? '').replace(/\s+/g, ' ').trim())
+                  .filter((t) => t.length >= 4 && t.length <= 200);
+
+                return {
+                  url: window.location.href,
+                  bodySnippet: bodyText.slice(0, 4000),
+                  invalidCount,
+                  alertTexts: alertTexts.slice(0, 3),
+                };
+              })
+              .catch(() => ({
+                url: page.url(),
+                bodySnippet: '',
+                invalidCount: 0,
+                alertTexts: [] as string[],
+              }));
+
+          let evaluation = evaluateSubmitOutcome({
+            preSubmitUrl,
+            currentUrl: preSubmitUrl,
+            bodyText: '',
+            invalidCount: 0,
+            alertTexts: [],
+            observedSubmitPostOk: false,
+            submitStillPresent: true,
+          });
+          let postChallenge: string | null = null;
+
+          page.on('response', onResponse);
+          try {
+            await clickButtonMatching(submitTarget, SUBMIT_PATTERNS).catch(() => {});
+            const maxWaitMs = 4500;
+            const pollMs = 300;
+            for (let elapsed = 0; elapsed < maxWaitMs; elapsed += pollMs) {
+              await page.waitForTimeout(pollMs);
+              const primaryCheck = await inspectTarget(submitTarget);
+              const mainCheck =
+                submitTarget !== page.mainFrame()
+                  ? await inspectTarget(page.mainFrame())
+                  : primaryCheck;
+              const submitStillPresent = Boolean(
+                await hasButtonMatching(submitTarget, SUBMIT_PATTERNS).catch(() => null)
+              );
+              postChallenge = await checkPageForChallenge(page).catch(() => null);
+              evaluation = evaluateSubmitOutcome({
+                preSubmitUrl,
+                currentUrl: mainCheck.url,
+                bodyText: `${primaryCheck.bodySnippet} ${mainCheck.bodySnippet}`,
+                invalidCount:
+                  primaryCheck.invalidCount +
+                  (submitTarget !== page.mainFrame() ? mainCheck.invalidCount : 0),
+                alertTexts: [...primaryCheck.alertTexts, ...mainCheck.alertTexts],
+                observedSubmitPostOk,
+                submitStillPresent,
+                postChallenge,
+              });
+              if (
+                evaluation.confirmed ||
+                postChallenge ||
+                (evaluation.hasValidationError && elapsed >= 600)
+              ) {
+                break;
+              }
+            }
+          } finally {
+            page.off('response', onResponse);
+          }
+
           await captureApplyScreenshot({
             page,
             screenshotsDir: ctx.screenshotsDir,
@@ -249,17 +354,41 @@ export class FallbackBrowserStrategy implements ApplyStrategy {
             label: 'fallback-submitted',
             screenshots,
           });
-          const postChallenge = await checkPageForChallenge(page);
-          if (!postChallenge) {
+
+          if (evaluation.confirmed) {
             return {
               status: 'success' as const,
               strategyId: this.id,
-              message: `Auto-filled ${Object.keys(filledFields).length} field(s) and submitted application on ${resolvedUrl}.`,
+              message: `Auto-filled ${Object.keys(filledFields).length} field(s) and verified submission on ${resolvedUrl}.`,
               screenshots,
               answeredQuestions,
               filledFields,
             };
           }
+
+          return {
+            status: 'needs_human' as const,
+            strategyId: this.id,
+            message: evaluation.hasValidationError
+              ? `External form showed validation errors after submit: ${evaluation.reason}`
+              : evaluation.reason,
+            screenshots,
+            answeredQuestions,
+            filledFields,
+            challengeDetected: postChallenge ?? undefined,
+            requiresFinalReview: true,
+            humanPrompt: postChallenge
+              ? `Detected ${postChallenge} after submit on ${resolvedUrl}. Complete verification manually.`
+              : evaluation.hasValidationError
+                ? `Form validation blocked submission (${evaluation.reason}). Review the screenshot and submit manually.`
+                : `Submission could not be confirmed automatically on ${resolvedUrl}. Check the screenshot and confirm if submitted.`,
+            pendingQuestion: {
+              id: '__confirm_submit__',
+              question: `Confirm submission for ${ctx.job.title} at ${ctx.job.company}?`,
+              fieldType: 'confirm_submit' as const,
+              reason: evaluation.reason,
+            },
+          };
         }
       }
 

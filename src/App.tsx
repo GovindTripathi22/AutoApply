@@ -54,6 +54,9 @@ const InboxView = lazy(() =>
 const FounderOutreachView = lazy(() =>
   import('@/components/views/FounderOutreachView').then((m) => ({ default: m.FounderOutreachView }))
 );
+const ActionCenterView = lazy(() =>
+  import('@/components/views/ActionCenterView').then((m) => ({ default: m.ActionCenterView }))
+);
 const AdminView = lazy(() =>
   import('@/components/views/AdminView').then((m) => ({ default: m.AdminView }))
 );
@@ -260,6 +263,7 @@ export default function App() {
         window.clearTimeout(pendingGChordRef.current);
         pendingGChordRef.current = null;
         if (lower === 'h') setActiveSection('dashboard');
+        else if (lower === 'a') setActiveSection('action-center');
         else if (lower === 'j') setActiveSection('jobs');
         else if (lower === 'o') setActiveSection('outreach');
         else if (lower === 'i') setActiveSection('inbox');
@@ -526,6 +530,16 @@ export default function App() {
                       onUpdateSettings={handleUpdateSettings}
                       onToast={pushToast}
                     />
+                  ) : effectiveSection === 'action-center' ? (
+                    <ActionCenterView
+                      settings={settings}
+                      secrets={secrets}
+                      onNavigate={setActiveSection}
+                      onOpenOnboarding={() => setWizardOpen(true)}
+                      onRefreshWorkspace={refreshStatsAndAudit}
+                      onTailorJob={handleOpenTailorStudio}
+                      onToast={pushToast}
+                    />
                   ) : effectiveSection === 'admin' && isAdminUser ? (
                     <AdminView onToast={pushToast} />
                   ) : effectiveSection === 'jobs' ? (
@@ -537,6 +551,7 @@ export default function App() {
                         setProfileInitialTab('details');
                         setActiveSection('profile');
                       }}
+                      onNavigateToSettings={() => setActiveSection('settings')}
                       onToast={pushToast}
                     />
                   ) : effectiveSection === 'outreach' ? (

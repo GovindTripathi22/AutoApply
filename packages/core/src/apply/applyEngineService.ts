@@ -1,3 +1,4 @@
+import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 import { and, desc, eq } from 'drizzle-orm';
@@ -29,6 +30,7 @@ import {
   applicationEventsTable,
   applicationsTable,
   applyQueueTable,
+  autopilotStateTable,
   documentVersionsTable,
   jobsTable,
 } from '../db/schema';
@@ -40,6 +42,12 @@ import type { AuditAndRateLimiter } from '../rateLimiter';
 import type { SettingsStore } from '../settings';
 import type { ProfileVaultService } from '../vault/profileService';
 import type { ProjectVaultService } from '../vault/projectService';
+import { ApplyPacer, SharedBrowserLock } from './applyPacer';
+import {
+  PreRunGateCache,
+  type PreRunGateResult,
+  type RunPreRunGateOptions,
+} from './preRunGate';
 import {
   classifyJobSourceKey,
   computeRandomDelayMs,
@@ -54,7 +62,15 @@ import { AtsFormStrategy } from './strategies/atsFormStrategy';
 import { BoardEasyApplyStrategy } from './strategies/boardEasyApplyStrategy';
 import { EmailApplyStrategy, defaultSendEmail } from './strategies/emailApplyStrategy';
 import { FallbackBrowserStrategy } from './strategies/fallbackBrowserStrategy';
+import {
+  StrategyRouter,
+  buildChain,
+  buildStrategyContextForAttempt,
+  resolveStrategyFromList,
+  type StrategyId,
+} from './strategyRouter';
 import type { ApplyStrategy, EmailSendFn } from './types';
+import type { ChromiumAvailability } from '@autoapply/connectors';
 
 function safeJsonParse<T>(raw: string | null | undefined, fallback: T): T {
   if (!raw) return fallback;
@@ -76,9 +92,21 @@ export class ApplyEngineService {
   private readonly logger?: StructuredLogger;
   private readonly screenshotsDir: string;
   private readonly strategies: ApplyStrategy[];
+  private readonly hasCustomStrategies: boolean;
+  private readonly strategyRouter: StrategyRouter;
   private readonly delayFn: (ms: number) => Promise<void>;
   private readonly nowFn: () => Date;
   private readonly sendEmailFn?: EmailSendFn;
+  private readonly browserContextLifecycle?: {
+    create: () => Promise<unknown>;
+    close: (ctxToken: unknown) => Promise<void>;
+  };
+  private readonly isDomainInCooldownFn?: (url: string, now: Date) => boolean;
+  private readonly browserLock: SharedBrowserLock;
+  private readonly pacer: ApplyPacer;
+  private readonly preRunGateCache: PreRunGateCache;
+  private lastExcludeEmailOnlyJobs = false;
+  private interruptedJobIdToSkipOnce: number | null = null;
 
   // Autonomous one-by-one Auto-Apply state (runs continuously until stopped or all eligible jobs are processed)
   private autonomousStopRequested = false;
@@ -118,6 +146,15 @@ export class ApplyEngineService {
     delayFn?: (ms: number) => Promise<void>;
     nowFn?: () => Date;
     sendEmailFn?: EmailSendFn;
+    dataDir?: string;
+    detectChromiumFn?: () => Promise<ChromiumAvailability>;
+    browserContextLifecycle?: {
+      create: () => Promise<unknown>;
+      close: (ctxToken: unknown) => Promise<void>;
+    };
+    isDomainInCooldownFn?: (url: string, now: Date) => boolean;
+    browserLock?: SharedBrowserLock;
+    pacer?: ApplyPacer;
   }) {
     this.db = options.db;
     this.settingsStore = options.settingsStore;
@@ -131,7 +168,20 @@ export class ApplyEngineService {
     this.delayFn = options.delayFn ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
     this.nowFn = options.nowFn ?? (() => new Date());
     this.sendEmailFn = options.sendEmailFn;
+    this.browserContextLifecycle = options.browserContextLifecycle;
+    this.isDomainInCooldownFn = options.isDomainInCooldownFn;
+    this.browserLock =
+      options.browserLock ?? options.pacer?.getBrowserLock() ?? new SharedBrowserLock();
+    this.pacer =
+      options.pacer ??
+      new ApplyPacer({
+        db: this.db,
+        rateLimiter: this.rateLimiter,
+        browserLock: this.browserLock,
+        nowFn: this.nowFn,
+      });
 
+    this.hasCustomStrategies = Boolean(options.strategies);
     this.strategies = options.strategies ?? [
       new EmailApplyStrategy(),
       new BoardEasyApplyStrategy(),
@@ -139,13 +189,154 @@ export class ApplyEngineService {
       new FallbackBrowserStrategy(),
     ];
 
+    this.strategyRouter = new StrategyRouter({
+      db: this.db,
+      nowFn: this.nowFn,
+    });
+
+    this.preRunGateCache = new PreRunGateCache({
+      settingsStore: this.settingsStore,
+      getPreflightStatus: () => this.getPreflightStatus(),
+      isEmailTransportConfigured: (s) => this.isEmailTransportConfigured(s),
+      dataDir: options.dataDir ?? path.dirname(this.screenshotsDir),
+      detectChromiumFn: options.detectChromiumFn,
+      nowFn: this.nowFn,
+    });
+
     this.resumeInterruptedOnStartup();
+  }
+
+  getPacer(): ApplyPacer {
+    return this.pacer;
+  }
+
+  getBrowserLock(): SharedBrowserLock {
+    return this.browserLock;
+  }
+
+  async runPreRunGate(options?: RunPreRunGateOptions): Promise<PreRunGateResult> {
+    return this.preRunGateCache.run(options);
+  }
+
+  invalidatePreRunGateCache(): void {
+    this.preRunGateCache.invalidate();
+  }
+
+  getLastExcludeEmailOnlyJobs(): boolean {
+    return this.lastExcludeEmailOnlyJobs;
+  }
+
+  /**
+   * AA-004: Persist the resumable run cursor to autopilot_state (row id=1).
+   */
+  private persistRunCursor(cursor: {
+    runId?: string | null;
+    lastAttemptedJobId: number | null;
+    lastAttemptStartedAt: string | null;
+  }): void {
+    const nowIso = this.nowFn().toISOString();
+    const existing = this.db
+      .select()
+      .from(autopilotStateTable)
+      .where(eq(autopilotStateTable.id, 1))
+      .get();
+
+    if (existing) {
+      this.db
+        .update(autopilotStateTable)
+        .set({
+          lastAttemptedJobId: cursor.lastAttemptedJobId,
+          lastAttemptStartedAt: cursor.lastAttemptStartedAt,
+          ...(cursor.runId !== undefined ? { runId: cursor.runId } : {}),
+          updatedAt: nowIso,
+        })
+        .where(eq(autopilotStateTable.id, 1))
+        .run();
+    } else {
+      this.db
+        .insert(autopilotStateTable)
+        .values({
+          id: 1,
+          status: 'idle',
+          lastAttemptedJobId: cursor.lastAttemptedJobId,
+          lastAttemptStartedAt: cursor.lastAttemptStartedAt,
+          runId: cursor.runId ?? null,
+          updatedAt: nowIso,
+        })
+        .run();
+    }
+  }
+
+  getPersistedRunCursor(): {
+    lastAttemptedJobId: number | null;
+    lastAttemptStartedAt: string | null;
+    runId: string | null;
+  } {
+    const row = this.db
+      .select()
+      .from(autopilotStateTable)
+      .where(eq(autopilotStateTable.id, 1))
+      .get();
+    return {
+      lastAttemptedJobId: row?.lastAttemptedJobId ?? null,
+      lastAttemptStartedAt: row?.lastAttemptStartedAt ?? null,
+      runId: row?.runId ?? null,
+    };
+  }
+
+  /**
+   * AA-004: If the persisted cursor points to a job still marked 'running' in apply_queue,
+   * mark it failed with reason 'interrupted' and skip it once on the next run.
+   */
+  private recoverCursorInterruptedJob(): number | null {
+    const cursor = this.getPersistedRunCursor();
+    if (!cursor.lastAttemptedJobId) return null;
+
+    const runningRows = this.db
+      .select()
+      .from(applyQueueTable)
+      .where(
+        and(
+          eq(applyQueueTable.jobId, cursor.lastAttemptedJobId),
+          eq(applyQueueTable.status, 'running')
+        )
+      )
+      .all();
+
+    if (runningRows.length === 0) return null;
+
+    const nowIso = this.nowFn().toISOString();
+    for (const row of runningRows) {
+      this.db
+        .update(applyQueueTable)
+        .set({
+          status: 'failed',
+          lastError: 'interrupted',
+          updatedAt: nowIso,
+          completedAt: nowIso,
+        })
+        .where(eq(applyQueueTable.id, row.id))
+        .run();
+    }
+
+    this.interruptedJobIdToSkipOnce = cursor.lastAttemptedJobId;
+    this.persistRunCursor({
+      lastAttemptedJobId: null,
+      lastAttemptStartedAt: null,
+    });
+    return cursor.lastAttemptedJobId;
   }
 
   /**
    * Recover any items left in 'running' state after a crash or app restart.
    */
   resumeInterruptedOnStartup(): number {
+    let recovered = 0;
+    const cursorInterrupted = this.recoverCursorInterruptedJob();
+    if (cursorInterrupted !== null) {
+      recovered += 1;
+    }
+
     const nowIso = this.nowFn().toISOString();
     const stale = this.db
       .select()
@@ -164,8 +355,15 @@ export class ApplyEngineService {
         })
         .where(eq(applyQueueTable.id, row.id))
         .run();
+      recovered += 1;
     }
-    return stale.length;
+    return recovered;
+  }
+
+  async waitForAutonomousCompletion(): Promise<void> {
+    if (this.autonomousPromise) {
+      await this.autonomousPromise;
+    }
   }
 
   private mapQueueRow(row: typeof applyQueueTable.$inferSelect): ApplyQueueItemRecord {
@@ -220,6 +418,16 @@ export class ApplyEngineService {
       throw new Error(`Job #${jobId} not found.`);
     }
     return found;
+  }
+
+  private getJobExternalId(jobId: number): string | null {
+    return (
+      this.db
+        .select({ externalId: jobsTable.externalId })
+        .from(jobsTable)
+        .where(eq(jobsTable.id, jobId))
+        .get()?.externalId ?? null
+    );
   }
 
   private resolveDocumentVersion(jobId: number, explicitVersionId?: number): DocumentVersionRecord {
@@ -278,18 +486,37 @@ export class ApplyEngineService {
     }
 
     const job = this.getJobRecord(input.jobId);
-    if (job.status === 'closed') {
-      throw new Error(`Cannot queue closed job "${job.title}" at ${job.company}.`);
+    if (this.isJobClosedOrExpired(job, this.nowFn())) {
+      throw new Error(`Cannot queue closed or expired job "${job.title}" at ${job.company}.`);
     }
 
     const docs = this.resolveDocumentVersion(input.jobId, input.documentVersionId);
     const sourceKey = classifyJobSourceKey(job);
     const mode = input.mode ?? settings.applyModeBySource[sourceKey] ?? 'review_first';
     const dryRun = input.dryRun ?? settings.applyDryRun;
-    const companyRoleKey = normalizeCompanyRoleKey(job.company, job.title);
+    const jobExternalId = this.getJobExternalId(job.id);
+    const companyRoleKey = normalizeCompanyRoleKey(job.company, job.title, {
+      location: job.location,
+      externalId: jobExternalId,
+      applyUrl: job.applyUrl || job.canonicalUrl,
+    });
 
     if (!dryRun) {
-      const dup = hasDuplicateCompanyRoleApplication(this.db, companyRoleKey);
+      const dup = hasDuplicateCompanyRoleApplication(this.db, companyRoleKey, undefined, {
+        company: job.company,
+        title: job.title,
+        location: job.location,
+        externalId: jobExternalId,
+        applyUrl: job.applyUrl || job.canonicalUrl,
+        allowSimilarRoles: settings.allowSimilarRoles,
+        now: this.nowFn(),
+      });
+      if (dup.softWarning) {
+        this.logger?.warn('apply', dup.softWarning, {
+          jobId: job.id,
+          similarity: dup.similarRoleSimilarity,
+        });
+      }
       if (dup.duplicate) {
         throw new Error(dup.reason ?? 'Duplicate company+role application blocked.');
       }
@@ -471,7 +698,24 @@ export class ApplyEngineService {
 
     // Duplicate company+role check
     if (!dryRun) {
-      const dup = hasDuplicateCompanyRoleApplication(this.db, row.companyRoleKey, row.id);
+      const candidateJob = this.getJobRecord(row.jobId);
+      const candidateExternalId = this.getJobExternalId(row.jobId);
+      const dup = hasDuplicateCompanyRoleApplication(this.db, row.companyRoleKey, row.id, {
+        company: candidateJob.company,
+        title: candidateJob.title,
+        location: candidateJob.location,
+        externalId: candidateExternalId,
+        applyUrl: candidateJob.applyUrl || candidateJob.canonicalUrl,
+        allowSimilarRoles: settings.allowSimilarRoles,
+        now,
+      });
+      if (dup.softWarning) {
+        this.logger?.warn('apply', dup.softWarning, {
+          queueItemId: row.id,
+          jobId: candidateJob.id,
+          similarity: dup.similarRoleSimilarity,
+        });
+      }
       if (dup.duplicate) {
         const failed = this.db
           .update(applyQueueTable)
@@ -509,6 +753,46 @@ export class ApplyEngineService {
           processed: false,
           item: this.mapQueueRow(paused),
           blockedReason: paused.lastError ?? undefined,
+        };
+      }
+
+      // AA-006: Per-domain token-bucket pacer & shared browser lock check.
+      // Budget exhaustion or busy browser requeues cleanly without failing or burning attemptCount.
+      const candidateUrl = (candidateJob.applyUrl || candidateJob.canonicalUrl || '').trim();
+      const isEmailTarget =
+        candidateJob.applyMethod === 'email' ||
+        /^mailto:/i.test(candidateUrl) ||
+        (!candidateUrl && Boolean(candidateJob.applyEmail));
+      const pacerTarget = isEmailTarget ? 'email' : candidateUrl || sourceKey;
+      const pacerDecision = this.pacer.consume(pacerTarget, now, {
+        isBrowserAction: !isEmailTarget,
+        ignoreMinGap: Boolean(options?.ignoreDelay),
+      });
+      if (!pacerDecision.allowed) {
+        const retryAt = new Date(
+          now.getTime() + Math.max(1000, pacerDecision.retryAfterMs)
+        ).toISOString();
+        const requeued = this.db
+          .update(applyQueueTable)
+          .set({
+            status: 'queued',
+            nextRunAt: retryAt,
+            lastError: `rate_limit: ${pacerDecision.message}`,
+            updatedAt: nowIso,
+          })
+          .where(eq(applyQueueTable.id, row.id))
+          .returning()
+          .get();
+        this.logger?.info('apply', `Requeued item #${row.id} by domain pacer: ${pacerDecision.message}`, {
+          queueItemId: row.id,
+          domain: pacerDecision.domain,
+          reason: pacerDecision.reason,
+          retryAfterMs: pacerDecision.retryAfterMs,
+        });
+        return {
+          processed: false,
+          item: this.mapQueueRow(requeued),
+          blockedReason: pacerDecision.message,
         };
       }
     }
@@ -565,10 +849,47 @@ export class ApplyEngineService {
         ? this.strategies.filter((s) => s.id !== 'email_apply')
         : this.strategies;
 
-    const strategy =
-      preferredStrategies.find((s) => s.canHandle(job, sourceKey)) ??
-      preferredStrategies[preferredStrategies.length - 1] ??
-      this.strategies[this.strategies.length - 1];
+    // AA-003: Build ordered strategy chain with fallback instead of single-strategy first-error exit
+    const executionPlan: Array<{ label: string; strategy: ApplyStrategy }> = [];
+    if (this.hasCustomStrategies) {
+      const matched = preferredStrategies.filter((s) => s.canHandle(job, sourceKey));
+      const ordered = matched.length > 0 ? matched : preferredStrategies.slice(-1);
+      for (const strat of ordered) {
+        if (!executionPlan.some((e) => e.strategy === strat)) {
+          executionPlan.push({ label: strat.id, strategy: strat });
+        }
+      }
+    } else {
+      const chainIds = buildChain(job, { sourceKey, mailConfigured });
+      const usedInstances = new Set<ApplyStrategy>();
+      for (const sid of chainIds) {
+        let resolved = resolveStrategyFromList(sid, preferredStrategies, job, sourceKey);
+        if (resolved && usedInstances.has(resolved) && sid === 'external_form') {
+          resolved =
+            preferredStrategies.find(
+              (s) => s.id === 'fallback_assisted' && !usedInstances.has(s)
+            ) ?? null;
+        }
+        if (resolved && !usedInstances.has(resolved)) {
+          usedInstances.add(resolved);
+          executionPlan.push({ label: sid, strategy: resolved });
+        }
+      }
+      if (executionPlan.length === 0) {
+        const fallback =
+          preferredStrategies.find((s) => s.canHandle(job, sourceKey)) ??
+          preferredStrategies[preferredStrategies.length - 1] ??
+          this.strategies[this.strategies.length - 1];
+        if (fallback) {
+          executionPlan.push({ label: fallback.id, strategy: fallback });
+        }
+      }
+    }
+
+    const strategyByLabel = new Map<string, ApplyStrategy>(
+      executionPlan.map((entry) => [entry.label, entry.strategy])
+    );
+    const primaryStrategy = executionPlan[0]?.strategy ?? this.strategies[this.strategies.length - 1];
 
     const previousFilled = safeJsonParse<Record<string, string>>(row.filledFieldsJson, {});
     const humanAnswers: Record<string, string> = {};
@@ -584,40 +905,78 @@ export class ApplyEngineService {
     });
 
     try {
-      const runStrategy = async () =>
-        strategy.apply({
-          queueItemId: row.id,
-          job,
-          sourceKey,
-          mode: row.mode as ApplyMode,
-          dryRun,
-          docs,
-          profile,
-          skills,
-          projects,
-          humanAnswers,
-          approvedFinalSubmit,
+      const baseStrategyCtx = {
+        queueItemId: row.id,
+        job,
+        sourceKey,
+        mode: row.mode as ApplyMode,
+        dryRun,
+        docs,
+        profile,
+        skills,
+        projects,
+        humanAnswers,
+        approvedFinalSubmit,
+        screenshotsDir: this.screenshotsDir,
+        deps: {
+          db: this.db,
+          settingsStore: this.settingsStore,
+          profileVault: this.profileVault,
+          rateLimiter: this.rateLimiter,
+          llmProviderFactory: () =>
+            readyLlm ??
+            createLlmProvider(this.settingsStore.getSettings().activeProvider, this.settingsStore, {
+              logger: this.logger,
+            }),
+          logger: this.logger,
           screenshotsDir: this.screenshotsDir,
-          deps: {
-            db: this.db,
-            settingsStore: this.settingsStore,
-            profileVault: this.profileVault,
-            rateLimiter: this.rateLimiter,
-            llmProviderFactory: () =>
-              readyLlm ??
-              createLlmProvider(this.settingsStore.getSettings().activeProvider, this.settingsStore, {
-                logger: this.logger,
-              }),
-            logger: this.logger,
-            screenshotsDir: this.screenshotsDir,
-            sendEmailFn: this.sendEmailFn,
-          },
-        });
+          sendEmailFn: this.sendEmailFn,
+        },
+      };
+
+      const isPureEmailChain =
+        primaryStrategy.id === 'email_apply' && executionPlan.length === 1;
+
+      const runRoutedChain = async () => {
+        let lockAcquired = false;
+        if (!dryRun && !isPureEmailChain) {
+          const acquired = this.browserLock.tryAcquire('apply', this.nowFn().getTime(), {
+            bypassCooldown: Boolean(options?.ignoreDelay),
+          });
+          if (!acquired.acquired) {
+            throw new Error(
+              `Shared browser lock busy (${acquired.currentOwner ?? acquired.reason ?? 'cooldown'})`
+            );
+          }
+          lockAcquired = true;
+        }
+        try {
+          const routed = await this.strategyRouter.execute({
+            job,
+            queueItemId: row.id,
+            sourceKey,
+            mailConfigured,
+            dryRun,
+            chainOverride: executionPlan.map((e) => e.label as StrategyId),
+            createContextFn: this.browserContextLifecycle?.create,
+            closeContextFn: this.browserContextLifecycle?.close,
+            executeStrategy: async (strategyLabel) => {
+              const strat = strategyByLabel.get(String(strategyLabel)) ?? primaryStrategy;
+              return strat.apply(buildStrategyContextForAttempt(baseStrategyCtx));
+            },
+          });
+          return routed.finalRawResult;
+        } finally {
+          if (lockAcquired) {
+            this.browserLock.release(0, this.nowFn().getTime());
+          }
+        }
+      };
 
       // Route through rate limiter & audit log unless it's pure email strategy (which audits send_email directly)
       const outcome =
-        strategy.id === 'email_apply'
-          ? await runStrategy()
+        primaryStrategy.id === 'email_apply' && executionPlan.length === 1
+          ? await runRoutedChain()
           : await this.rateLimiter.guardExternalAction(
               {
                 actionType: 'apply',
@@ -628,7 +987,7 @@ export class ApplyEngineService {
                 },
                 now,
               },
-              runStrategy
+              runRoutedChain
             );
 
       const finishedAt = this.nowFn().toISOString();
@@ -1064,12 +1423,15 @@ export class ApplyEngineService {
       return hit?.answer.trim() ?? '';
     };
 
-    const noticeAnswer = findAnswer('notice_period', /notice\s*period|start\s*date|availability/i);
+    const noticeAnswer =
+      (profile.preferences.noticePeriod ?? '').trim() ||
+      findAnswer('notice_period', /notice\s*period|start\s*date|availability/i);
     const visaAnswer = findAnswer('visa_status', /work\s*auth|visa|sponsorship/i);
     const salaryAnswer = findAnswer('salary', /salary|ctc|compensation|expected/i);
 
     const workAuthValue = profile.preferences.workAuthorization.trim() || visaAnswer;
     const expectedCtcValue =
+      (profile.preferences.expectedCtc ?? '').trim() ||
       salaryAnswer ||
       (profile.preferences.salaryFloor
         ? `${profile.preferences.currency} ${profile.preferences.salaryFloor.toLocaleString()}`
@@ -1148,11 +1510,11 @@ export class ApplyEngineService {
       {
         key: 'expectedCtc',
         label: 'Expected Compensation / Stipend',
-        required: true,
+        required: false,
         present: expectedCtcValue.trim().length >= 2,
         value: expectedCtcValue.trim(),
         placeholder: 'e.g. Open / Market rate (or 8-12 LPA / $3000/mo)',
-        hint: 'Answers required salary expectation inputs automatically.',
+        hint: 'Recommended: answers salary expectation inputs automatically when asked.',
       },
       {
         key: 'linkedinUrl',
@@ -1285,6 +1647,8 @@ export class ApplyEngineService {
       preferences: {
         ...current.preferences,
         workAuthorization: workAuthCombined,
+        noticePeriod: input.noticePeriod?.trim() || current.preferences.noticePeriod,
+        expectedCtc: input.expectedCtc?.trim() ?? current.preferences.expectedCtc,
         relocation: input.relocation ?? current.preferences.relocation,
         remotePreference: input.remotePreference ?? current.preferences.remotePreference,
       },
@@ -1373,17 +1737,55 @@ export class ApplyEngineService {
     return this.getAutonomousStatus();
   }
 
-  startAutonomous(options?: {
+  async startAutonomous(options?: {
     dryRun?: boolean;
     maxJobs?: number;
     pacingMs?: number;
-  }): AutonomousApplyStatus {
+    forceRefreshGate?: boolean;
+    autonomousScreeningAnswering?: boolean;
+  }): Promise<AutonomousApplyStatus> {
     const settings = this.settingsStore.getSettings();
     if (settings.applyKillSwitch) {
       throw new Error('Emergency Stop (Kill Switch) is active. Turn it off in Settings before starting Auto-Apply.');
     }
 
     if (this.autonomousState.running) {
+      return this.getAutonomousStatus();
+    }
+
+    // AA-001: Always evaluate the pre-run readiness gate before touching the queue
+    const gate = await this.runPreRunGate({
+      forceRefresh: options?.forceRefreshGate,
+      autonomousScreeningAnswering: options?.autonomousScreeningAnswering,
+    });
+    this.lastExcludeEmailOnlyJobs = gate.excludeEmailOnlyJobs;
+
+    if (!gate.ready) {
+      const nowIso = this.nowFn().toISOString();
+      const blockingDetails = gate.checks
+        .filter((c) => c.status === 'fail' && c.blocksRun)
+        .map((c) => c.detail);
+      this.autonomousState = {
+        ...this.autonomousState,
+        running: false,
+        currentStep: 'paused_safety',
+        totalEligible: 0,
+        processedCount: 0,
+        remainingCount: 0,
+        currentJobId: null,
+        currentJobTitle: null,
+        currentCompany: null,
+        cooldownSecondsRemaining: null,
+        lastMessage:
+          blockingDetails[0] ||
+          `Auto-Apply cannot start until blocking checks pass (${gate.blockingIds.join(', ')}).`,
+        updatedAt: nowIso,
+        preRunGate: gate,
+      };
+      this.logger?.warn('apply', 'Pre-run gate blocked autonomous Auto-Apply start.', {
+        blockingIds: gate.blockingIds,
+        missingProfileFields: gate.missingProfileFields,
+      });
       return this.getAutonomousStatus();
     }
 
@@ -1436,11 +1838,110 @@ export class ApplyEngineService {
       return 2;
     };
 
+    const now = this.nowFn();
+    const nowIso = now.toISOString();
+
+    // AA-004: Recover any interrupted cursor job before building this run's target list,
+    // and skip that interrupted job once on restart while continuing cleanly with the rest.
+    this.recoverCursorInterruptedJob();
+    const skipOnceJobId = this.interruptedJobIdToSkipOnce;
+    this.interruptedJobIdToSkipOnce = null;
+
+    const preQueueSkippedResults: AutonomousApplyResultItem[] = [];
+    let preQueueSkippedCount = 0;
+
+    // AA-005: Filter out jobs that cannot possibly succeed BEFORE slicing to maxJobs so
+    // unsubmittable jobs never consume queue slots or produce false technical failures.
     const candidateJobs = eligibleJobs
       .filter((j) => {
+        if (skipOnceJobId !== null && j.id === skipOnceJobId) {
+          return false;
+        }
+        if (this.isJobClosedOrExpired(j, now)) {
+          return false;
+        }
+
+        const rawUrl = (j.applyUrl || j.canonicalUrl || '').trim();
+        const hasHttpUrl =
+          this.isValidExternalApplyUrl(rawUrl) && !/^mailto:/i.test(rawUrl);
+        const isEmailOnly =
+          !hasHttpUrl &&
+          (j.applyMethod === 'email' ||
+            /^mailto:/i.test(rawUrl) ||
+            Boolean(j.applyEmail && j.applyEmail.trim().includes('@')));
+
+        if (isEmailOnly && (!mailConfigured || this.lastExcludeEmailOnlyJobs)) {
+          const companyRoleKey = normalizeCompanyRoleKey(j.company, j.title, {
+            location: j.location,
+            externalId: j.externalId,
+            applyUrl: rawUrl,
+          });
+          const alreadyLogged = this.db
+            .select()
+            .from(applyQueueTable)
+            .where(and(eq(applyQueueTable.jobId, j.id), eq(applyQueueTable.status, 'cancelled')))
+            .get();
+          if (!alreadyLogged) {
+            this.db
+              .insert(applyQueueTable)
+              .values({
+                jobId: j.id,
+                sourceKey: 'email',
+                mode: 'auto',
+                status: 'cancelled',
+                dryRun: 0,
+                priority: 10,
+                attemptCount: 0,
+                maxAttempts: 0,
+                nextRunAt: nowIso,
+                lastError: 'mail_not_configured',
+                humanPrompt:
+                  'Email-only opening requires Gmail or SMTP in Settings — moved to Needs Review before queueing.',
+                companyRoleKey,
+                createdAt: nowIso,
+                updatedAt: nowIso,
+                completedAt: nowIso,
+              })
+              .run();
+          }
+          preQueueSkippedCount += 1;
+          preQueueSkippedResults.push({
+            jobId: j.id,
+            title: j.title,
+            company: j.company,
+            outcome: 'skipped',
+            message:
+              'Email-only opening requires Gmail or SMTP in Settings — skipped before queueing.',
+            timestamp: nowIso,
+            applyUrl: rawUrl,
+          });
+          return false;
+        }
+
+        if (
+          hasHttpUrl &&
+          (this.isDomainInCooldownFn?.(rawUrl, now) || this.pacer.isDomainInCooldown(rawUrl, now))
+        ) {
+          return false;
+        }
+
         const dup = hasDuplicateCompanyRoleApplication(
           this.db,
-          normalizeCompanyRoleKey(j.company, j.title)
+          normalizeCompanyRoleKey(j.company, j.title, {
+            location: j.location,
+            externalId: j.externalId,
+            applyUrl: rawUrl,
+          }),
+          undefined,
+          {
+            company: j.company,
+            title: j.title,
+            location: j.location,
+            externalId: j.externalId,
+            applyUrl: rawUrl,
+            allowSimilarRoles: settings.allowSimilarRoles,
+            now,
+          }
         );
         return !dup.duplicate;
       })
@@ -1454,7 +1955,6 @@ export class ApplyEngineService {
 
     const maxJobs = options?.maxJobs ?? candidateJobs.length;
     const targetJobs = candidateJobs.slice(0, maxJobs);
-    const nowIso = this.nowFn().toISOString();
 
     if (targetJobs.length === 0) {
       this.autonomousState = {
@@ -1463,7 +1963,7 @@ export class ApplyEngineService {
         totalEligible: 0,
         processedCount: 0,
         appliedCount: 0,
-        skippedCount: 0,
+        skippedCount: preQueueSkippedCount,
         needsAttentionCount: 0,
         failedCount: 0,
         currentJobId: null,
@@ -1471,10 +1971,14 @@ export class ApplyEngineService {
         currentCompany: null,
         remainingCount: 0,
         cooldownSecondsRemaining: null,
-        lastMessage: 'All currently eligible jobs have already been applied to.',
+        lastMessage:
+          preQueueSkippedCount > 0
+            ? `No auto-submittable jobs ready (${preQueueSkippedCount} email-only skipped cleanly without SMTP).`
+            : 'All currently eligible jobs have already been applied to.',
         startedAt: nowIso,
         updatedAt: nowIso,
-        recentResults: [],
+        recentResults: preQueueSkippedResults.slice(0, 20),
+        preRunGate: gate,
       };
       return this.getAutonomousStatus();
     }
@@ -1486,7 +1990,7 @@ export class ApplyEngineService {
       totalEligible: targetJobs.length,
       processedCount: 0,
       appliedCount: 0,
-      skippedCount: 0,
+      skippedCount: preQueueSkippedCount,
       needsAttentionCount: 0,
       failedCount: 0,
       currentJobId: targetJobs[0].id,
@@ -1497,7 +2001,8 @@ export class ApplyEngineService {
       lastMessage: `Auto-Apply started across ${targetJobs.length} eligible job(s)...`,
       startedAt: nowIso,
       updatedAt: nowIso,
-      recentResults: [],
+      recentResults: preQueueSkippedResults.slice(0, 20),
+      preRunGate: gate,
     };
 
     this.rateLimiter.recordAudit({
@@ -1517,6 +2022,31 @@ export class ApplyEngineService {
     );
 
     return this.getAutonomousStatus();
+  }
+
+  private isJobClosedOrExpired(
+    job: { status: string; rawJson?: string | null },
+    now: Date
+  ): boolean {
+    const status = String(job.status || '').toLowerCase();
+    if (status === 'closed' || status === 'expired' || status === 'archived') {
+      return true;
+    }
+    if (job.rawJson) {
+      try {
+        const parsed = JSON.parse(job.rawJson) as Record<string, unknown>;
+        if (parsed.closed === true || parsed.expired === true || parsed.archived === true) {
+          return true;
+        }
+        const expiresAt = typeof parsed.expiresAt === 'string' ? Date.parse(parsed.expiresAt) : NaN;
+        if (Number.isFinite(expiresAt) && expiresAt <= now.getTime()) {
+          return true;
+        }
+      } catch {
+        // Ignore malformed rawJson
+      }
+    }
+    return false;
   }
 
   private isEmailTransportConfigured(settings: ReturnType<SettingsStore['getSettings']>): boolean {
@@ -1652,6 +2182,24 @@ export class ApplyEngineService {
     dryRun: boolean,
     pacingMs: number
   ): Promise<void> {
+    const runId = crypto.randomUUID();
+    let activeJob: (typeof jobsTable.$inferSelect) | null = null;
+    let activeJobRejectionHandler: ((reason: unknown) => void) | null = null;
+
+    const onUnhandledRejection = (reason: unknown) => {
+      if (activeJobRejectionHandler) {
+        activeJobRejectionHandler(reason);
+        return;
+      }
+      if (activeJob) {
+        const message = reason instanceof Error ? reason.message : String(reason);
+        this.logger?.error('apply', `Captured unhandled rejection during job #${activeJob.id}: ${message}`);
+      }
+    };
+
+    process.on('unhandledRejection', onUnhandledRejection);
+
+    try {
     for (const job of jobsList) {
       const currentSettings = this.settingsStore.getSettings();
       if (this.autonomousStopRequested || currentSettings.applyKillSwitch) {
@@ -1673,6 +2221,13 @@ export class ApplyEngineService {
       }
 
       const nowIso = this.nowFn().toISOString();
+      activeJob = job;
+      this.persistRunCursor({
+        runId,
+        lastAttemptedJobId: job.id,
+        lastAttemptStartedAt: nowIso,
+      });
+
       this.autonomousState = {
         ...this.autonomousState,
         currentStep: 'tailoring',
@@ -1682,6 +2237,14 @@ export class ApplyEngineService {
         cooldownSecondsRemaining: null,
         lastMessage: `Tailoring 90+ ATS resume from your Universal Resume for ${job.title} at ${job.company}...`,
         updatedAt: nowIso,
+      };
+
+      let jobRejectionRecorded = false;
+      activeJobRejectionHandler = (reason: unknown) => {
+        if (jobRejectionRecorded) return;
+        jobRejectionRecorded = true;
+        const msg = reason instanceof Error ? reason.message : String(reason);
+        this.logger?.error('apply', `Unhandled rejection routed to job #${job.id}: ${msg}`);
       };
 
       try {
@@ -1812,21 +2375,65 @@ export class ApplyEngineService {
           ignoreDelay: true,
         });
 
-        // If a race hit the per-minute limit right inside processNext, cool down & retry this item once cleanly
+        // If a race hit the per-minute limit or per-domain pacer right inside processNext, cool down & retry once cleanly
+        const lastErrorText = processed.item?.lastError ?? '';
         if (
           processed.item &&
           processed.item.status === 'queued' &&
-          /per-minute limit/i.test(processed.item.lastError ?? '')
+          (/per-minute limit/i.test(lastErrorText) || /^rate_limit:/i.test(lastErrorText))
         ) {
-          const gate = await this.waitForApplyRateLimit(job.title, job.company);
-          if (gate !== 'proceed') {
-            return;
+          if (/per-minute limit/i.test(lastErrorText)) {
+            const gate = await this.waitForApplyRateLimit(job.title, job.company);
+            if (gate !== 'proceed') {
+              return;
+            }
+          } else {
+            const retryAtMs = processed.item.nextRunAt
+              ? Date.parse(processed.item.nextRunAt)
+              : NaN;
+            const rawWaitMs = Number.isFinite(retryAtMs)
+              ? retryAtMs - this.nowFn().getTime()
+              : 0;
+            if (rawWaitMs > 0 && rawWaitMs <= 95_000) {
+              let remainingMs = Math.max(500, rawWaitMs);
+              while (remainingMs > 0) {
+                const latestSettings = this.settingsStore.getSettings();
+                if (this.autonomousStopRequested || latestSettings.applyKillSwitch) {
+                  this.autonomousState = {
+                    ...this.autonomousState,
+                    running: false,
+                    currentStep: latestSettings.applyKillSwitch ? 'paused_safety' : 'stopped',
+                    currentJobId: null,
+                    currentJobTitle: null,
+                    currentCompany: null,
+                    cooldownSecondsRemaining: null,
+                    lastMessage: latestSettings.applyKillSwitch
+                      ? 'Emergency Stop (Kill Switch) activated.'
+                      : 'Auto-Apply stopped by user.',
+                    updatedAt: this.nowFn().toISOString(),
+                  };
+                  return;
+                }
+                const secs = Math.max(1, Math.ceil(remainingMs / 1000));
+                this.autonomousState = {
+                  ...this.autonomousState,
+                  currentStep: 'cooling_down',
+                  cooldownSecondsRemaining: secs,
+                  lastMessage: `Waiting ${secs}s for domain pacing before ${job.title} at ${job.company}...`,
+                  updatedAt: this.nowFn().toISOString(),
+                };
+                const stepMs = Math.min(500, remainingMs);
+                await this.delayFn(stepMs);
+                remainingMs -= stepMs;
+              }
+            }
           }
+
           this.autonomousState = {
             ...this.autonomousState,
             currentStep: 'applying',
             cooldownSecondsRemaining: null,
-            lastMessage: `Retrying ${job.title} at ${job.company} after rate-limit cooldown...`,
+            lastMessage: `Retrying ${job.title} at ${job.company} after pacing cooldown...`,
             updatedAt: this.nowFn().toISOString(),
           };
           processed = await this.processNext({
@@ -1862,39 +2469,33 @@ export class ApplyEngineService {
             Boolean(item.pendingQuestion) &&
             item.pendingQuestion?.fieldType !== 'confirm_submit';
 
+          outcome = 'needs_human';
+          this.autonomousState.needsAttentionCount += 1;
           if (isRealUnansweredQuestion) {
-            outcome = 'needs_human';
-            this.autonomousState.needsAttentionCount += 1;
-            msg =
-              item.pendingQuestion?.question
-                ? `Needs one-time answer: ${item.pendingQuestion.question}`
-                : item.humanPrompt || 'One quick answer needed to continue.';
+            msg = item.pendingQuestion?.question
+              ? `Needs one-time answer: ${item.pendingQuestion.question}`
+              : item.humanPrompt || 'One quick answer needed to continue.';
           } else {
-            // Auto-skip unautomatable external portals / CAPTCHA walls in autonomous mode so
-            // Auto-Apply keeps progressing without piling up confusing "Needs Review" blockers.
-            const skipReason = item.lastError
-              ? `External verification wall (${item.lastError}) — auto-skipped; tailored resume saved.`
-              : 'External portal requires direct browser sign-in — auto-skipped; tailored resume saved.';
-            this.db
-              .update(applyQueueTable)
-              .set({
-                status: 'cancelled',
-                humanPrompt: null,
-                pendingQuestionJson: null,
-                lastError: skipReason,
-                updatedAt: this.nowFn().toISOString(),
-                completedAt: this.nowFn().toISOString(),
-              })
-              .where(eq(applyQueueTable.id, item.id))
-              .run();
-            outcome = 'skipped';
-            this.autonomousState.skippedCount = (this.autonomousState.skippedCount ?? 0) + 1;
-            msg = skipReason;
+            msg =
+              item.lastError ||
+              item.humanPrompt ||
+              item.pendingQuestion?.question ||
+              'Manual review needed to complete this application.';
           }
-        } else if (item.status === 'cancelled') {
+        } else if (
+          item.status === 'cancelled' ||
+          (item.status === 'queued' &&
+            !processed.processed &&
+            /^rate_limit:/i.test(item.lastError ?? ''))
+        ) {
           outcome = 'skipped';
           this.autonomousState.skippedCount = (this.autonomousState.skippedCount ?? 0) + 1;
-          msg = item.lastError || processed.blockedReason || 'Skipped cleanly (closed or duplicate).';
+          msg =
+            item.lastError ||
+            processed.blockedReason ||
+            (item.status === 'queued'
+              ? 'Requeued cleanly for per-domain pacing.'
+              : 'Skipped cleanly (closed or duplicate).');
         } else {
           outcome = 'failed';
           this.autonomousState.failedCount += 1;
@@ -1944,6 +2545,9 @@ export class ApplyEngineService {
           updatedAt: this.nowFn().toISOString(),
           recentResults: [resultEntry, ...this.autonomousState.recentResults].slice(0, 20),
         };
+      } finally {
+        activeJobRejectionHandler = null;
+        activeJob = null;
       }
 
       // Smooth pacing between jobs while checking stop signal
@@ -1969,6 +2573,14 @@ export class ApplyEngineService {
         : `Auto-Apply finished: ${this.autonomousState.appliedCount} applied, ${skippedCount} skipped, ${this.autonomousState.needsAttentionCount} need review, ${this.autonomousState.failedCount} failed.`,
       updatedAt: doneIso,
     };
+    } finally {
+      process.off('unhandledRejection', onUnhandledRejection);
+      this.persistRunCursor({
+        runId,
+        lastAttemptedJobId: null,
+        lastAttemptStartedAt: null,
+      });
+    }
   }
 
   async applySingleCustom(params: {

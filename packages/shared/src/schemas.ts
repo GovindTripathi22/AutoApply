@@ -31,6 +31,45 @@ export const ApplyQueueStatusSchema = z.enum([
   'cancelled',
 ]);
 
+export const ApplyUiBucketSchema = z.enum(['applied', 'review', 'blocked', 'retryable']);
+
+export const TerminalReasonSchema = z.enum([
+  'captcha',
+  'interactive_captcha',
+  'security_verification',
+  'legal_consent',
+  'salary_required_but_blank',
+  'account_required',
+  'linkedin_auto_send_disabled',
+  'duplicate_application',
+  'job_closed',
+  'mail_not_configured',
+  'unsupported_portal',
+]);
+
+export const ApplyFailureReasonCodeSchema = z.enum([
+  'captcha',
+  'interactive_captcha',
+  'security_verification',
+  'legal_consent',
+  'salary_required_but_blank',
+  'account_required',
+  'linkedin_auto_send_disabled',
+  'duplicate_application',
+  'job_closed',
+  'mail_not_configured',
+  'unsupported_portal',
+  'awaiting_approval',
+  'submit_button_not_found',
+  'no_visible_form',
+  'execution_context_destroyed',
+  'navigation',
+  'rate_limit',
+  'http_429',
+  'form_field_required_unfilled',
+  'form_field_optional_unfilled',
+]);
+
 export const ApplyModeBySourceSchema = z.object({
   linkedin: ApplyModeSchema,
   naukri: ApplyModeSchema,
@@ -92,6 +131,7 @@ export const AppSettingsSchema = z.object({
   applyWorkHoursEnd: z.number().int().min(1).max(24),
   applyKillSwitch: z.boolean(),
   applyDryRun: z.boolean(),
+  allowSimilarRoles: z.boolean().default(true),
   emailTransport: z.enum(['smtp', 'gmail_api']),
   smtpHost: z.string().max(200),
   smtpPort: z.number().int().min(1).max(65535),
@@ -195,6 +235,7 @@ export const DEFAULT_APP_SETTINGS: z.infer<typeof AppSettingsSchema> = {
   applyWorkHoursEnd: 19,
   applyKillSwitch: false,
   applyDryRun: false,
+  allowSimilarRoles: true,
   emailTransport: 'smtp',
   smtpHost: '',
   smtpPort: 587,
@@ -1002,7 +1043,7 @@ export const ApplyQueueItemRecordSchema = z.object({
   dryRun: z.boolean(),
   priority: z.number().int(),
   attemptCount: z.number().int().nonnegative(),
-  maxAttempts: z.number().int().positive(),
+  maxAttempts: z.number().int().nonnegative(),
   nextRunAt: z.string(),
   lastError: z.string().nullable(),
   humanPrompt: z.string().nullable(),
@@ -1532,6 +1573,38 @@ export const AutonomousApplyResultItemSchema = z.object({
   queueItemId: z.number().int().nullable().optional(),
 });
 
+export const GateCheckIdSchema = z.enum([
+  'node_version',
+  'sqlite_native',
+  'migrations',
+  'data_dir',
+  'chromium',
+  'preflight_profile',
+  'ai_provider',
+  'mail_transport',
+]);
+
+export const GateCheckFixActionSchema = z.object({
+  kind: z.enum(['install_chromium', 'open_settings', 'open_profile']),
+  target: z.string().optional(),
+});
+
+export const GateCheckSchema = z.object({
+  id: GateCheckIdSchema,
+  status: z.enum(['pass', 'warn', 'fail']),
+  detail: z.string(),
+  fixAction: GateCheckFixActionSchema.optional(),
+  blocksRun: z.boolean(),
+});
+
+export const PreRunGateResultSchema = z.object({
+  ready: z.boolean(),
+  checks: z.array(GateCheckSchema),
+  blockingIds: z.array(GateCheckIdSchema),
+  missingProfileFields: z.array(z.string()),
+  excludeEmailOnlyJobs: z.boolean(),
+});
+
 export const AutonomousApplyStatusSchema = z.object({
   running: z.boolean(),
   currentStep: AutonomousApplyStepSchema,
@@ -1551,6 +1624,7 @@ export const AutonomousApplyStatusSchema = z.object({
   startedAt: z.string().nullable(),
   updatedAt: z.string().nullable(),
   recentResults: z.array(AutonomousApplyResultItemSchema),
+  preRunGate: PreRunGateResultSchema.optional(),
 });
 
 export const DiscoverySourceRunStatusSchema = z.enum([
@@ -1708,6 +1782,7 @@ export const AuthSessionResultSchema = z.object({
 
 export const NavSectionSchema = z.enum([
   'dashboard',
+  'action-center',
   'jobs',
   'outreach',
   'applications',

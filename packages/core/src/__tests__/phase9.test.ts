@@ -169,6 +169,7 @@ describe('Phase 9: Relative Posted Time, Local SLM Engine, Autonomous Auto-Apply
     runtime.profileVault.saveProfile({
       fullName: 'Govind Tiwari',
       email: 'govindtripathi662@gmail.com',
+      phone: '+91 9876543210',
       location: 'India',
       headline: 'B.Tech Computer Science Student (Class of 2027)',
       summary: 'Fresher CS student building TypeScript and React apps.',

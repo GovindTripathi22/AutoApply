@@ -312,12 +312,8 @@ describe('URL parsing, Live Search filtering & Auto-Apply rate-limit cooldown fi
       },
     });
 
-    applyEngine.startAutonomous({ dryRun: false, pacingMs: 10 });
-
-    for (let i = 0; i < 200; i++) {
-      if (!applyEngine.getAutonomousStatus().running) break;
-      await new Promise((r) => setTimeout(r, 15));
-    }
+    await applyEngine.startAutonomous({ dryRun: false, pacingMs: 10 });
+    await applyEngine.waitForAutonomousCompletion();
 
     const finalStatus = applyEngine.getAutonomousStatus();
     expect(finalStatus.running).toBe(false);
@@ -327,5 +323,5 @@ describe('URL parsing, Live Search filtering & Auto-Apply rate-limit cooldown fi
     expect(finalStatus.skippedCount).toBe(1);
     expect(finalStatus.failedCount).toBe(0);
     expect(finalStatus.processedCount).toBe(4);
-  });
+  }, 15_000);
 });

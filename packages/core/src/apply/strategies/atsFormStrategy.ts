@@ -15,6 +15,7 @@ import {
   waitForSpaFormReady,
   withPersistentApplyPage,
 } from '../playwrightRunner';
+import { evaluateSubmitOutcome, isLikelySubmitResponse } from '../submitVerification';
 import type { ApplyStrategy, ApplyStrategyContext } from '../types';
 
 const ATS_SOURCES = new Set<ApplySourceKey>(['greenhouse', 'lever', 'ashby', 'workable']);
@@ -226,31 +227,19 @@ export class AtsFormStrategy implements ApplyStrategy {
 
       const preSubmitUrl = page.url();
       let observedSubmitPostOk = false;
-      const onResponse = (resp: { request: () => { method: () => string }; status: () => number }) => {
+      const onResponse = (resp: {
+        url: () => string;
+        request: () => { method: () => string };
+        status: () => number;
+      }) => {
         try {
-          const method = resp.request().method().toUpperCase();
-          if ((method === 'POST' || method === 'PUT') && resp.status() >= 200 && resp.status() < 300) {
+          if (isLikelySubmitResponse(resp.request().method(), resp.status(), resp.url())) {
             observedSubmitPostOk = true;
           }
         } catch {
           // Ignore response inspection errors
         }
       };
-      page.on('response', onResponse);
-      try {
-        await clickButtonMatching(submitTarget, SUBMIT_PATTERNS);
-        await page.waitForTimeout(1400);
-      } finally {
-        page.off('response', onResponse);
-      }
-      await captureApplyScreenshot({
-        page,
-        screenshotsDir: ctx.screenshotsDir,
-        queueItemId: ctx.queueItemId,
-        step: screenshots.length + 1,
-        label: 'ats-submitted',
-        screenshots,
-      });
 
       const inspectTarget = async (target: typeof formTarget) =>
         target
@@ -286,50 +275,83 @@ export class AtsFormStrategy implements ApplyStrategy {
             alertTexts: [] as string[],
           }));
 
-      const primaryCheck = await inspectTarget(submitTarget);
-      const mainCheck =
-        submitTarget !== page.mainFrame() ? await inspectTarget(page.mainFrame()) : primaryCheck;
+      let evaluation = evaluateSubmitOutcome({
+        preSubmitUrl,
+        currentUrl: preSubmitUrl,
+        bodyText: '',
+        invalidCount: 0,
+        alertTexts: [],
+        observedSubmitPostOk: false,
+        submitStillPresent: true,
+      });
 
-      const combinedSnippet = `${primaryCheck.bodySnippet} ${mainCheck.bodySnippet}`;
-      const combinedAlerts = [...primaryCheck.alertTexts, ...mainCheck.alertTexts];
-      const invalidCount = primaryCheck.invalidCount + (submitTarget !== page.mainFrame() ? mainCheck.invalidCount : 0);
+      page.on('response', onResponse);
+      try {
+        await clickButtonMatching(submitTarget, SUBMIT_PATTERNS);
+        const maxWaitMs = 4500;
+        const pollMs = 300;
+        for (let elapsed = 0; elapsed < maxWaitMs; elapsed += pollMs) {
+          await page.waitForTimeout(pollMs);
+          const primaryCheck = await inspectTarget(submitTarget);
+          const mainCheck =
+            submitTarget !== page.mainFrame()
+              ? await inspectTarget(page.mainFrame())
+              : primaryCheck;
+          const submitStillPresent = Boolean(
+            await hasButtonMatching(submitTarget, SUBMIT_PATTERNS).catch(() => null)
+          );
+          const postChallenge = await checkPageForChallenge(page).catch(() => null);
+          evaluation = evaluateSubmitOutcome({
+            preSubmitUrl,
+            currentUrl: mainCheck.url,
+            bodyText: `${primaryCheck.bodySnippet} ${mainCheck.bodySnippet}`,
+            invalidCount:
+              primaryCheck.invalidCount +
+              (submitTarget !== page.mainFrame() ? mainCheck.invalidCount : 0),
+            alertTexts: [...primaryCheck.alertTexts, ...mainCheck.alertTexts],
+            observedSubmitPostOk,
+            submitStillPresent,
+            postChallenge,
+          });
+          if (
+            evaluation.confirmed ||
+            postChallenge ||
+            (evaluation.hasValidationError && elapsed >= 600)
+          ) {
+            break;
+          }
+        }
+      } finally {
+        page.off('response', onResponse);
+      }
 
-      const confirmationRe =
-        /thank you|thanks for applying|application (?:has been )?(?:received|submitted|complete)|we(?:'ve| have) received your application|successfully submitted|confirmation/i;
-      const urlConfirmationRe = /confirm|thank|success|submitted|complete/i;
-      const errorTextRe = /required|invalid|please (?:enter|select|provide|fix|complete)|must be/i;
+      await captureApplyScreenshot({
+        page,
+        screenshotsDir: ctx.screenshotsDir,
+        queueItemId: ctx.queueItemId,
+        step: screenshots.length + 1,
+        label: 'ats-submitted',
+        screenshots,
+      });
 
-      const hasConfirmation =
-        observedSubmitPostOk ||
-        confirmationRe.test(combinedSnippet) ||
-        (mainCheck.url !== preSubmitUrl && urlConfirmationRe.test(mainCheck.url));
-
-      const hasValidationError =
-        invalidCount > 0 || combinedAlerts.some((t) => errorTextRe.test(t));
-
-      if (hasValidationError && !hasConfirmation) {
-        const reason =
-          combinedAlerts[0] ||
-          `${invalidCount} required or invalid field(s) blocked submission.`;
+      if (evaluation.hasValidationError) {
         return {
           status: 'needs_human',
           strategyId: this.id,
-          message: `ATS form showed validation errors after submit: ${reason}`,
+          message: `ATS form showed validation errors after submit: ${evaluation.reason}`,
           screenshots,
           answeredQuestions,
           filledFields,
           requiresFinalReview: true,
-          humanPrompt: `Form validation blocked submission (${reason}). Please review and complete manually.`,
+          humanPrompt: `Form validation blocked submission (${evaluation.reason}). Please review and complete manually.`,
         };
       }
 
-      const submitStillPresent = await hasButtonMatching(submitTarget, SUBMIT_PATTERNS).catch(() => null);
-      if (!hasConfirmation && submitStillPresent && mainCheck.url === preSubmitUrl) {
+      if (!evaluation.confirmed) {
         return {
           status: 'needs_human',
           strategyId: this.id,
-          message:
-            'Clicked Submit, but could not verify a confirmation message and the Submit button is still visible.',
+          message: evaluation.reason,
           screenshots,
           answeredQuestions,
           filledFields,

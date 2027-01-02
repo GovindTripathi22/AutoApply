@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Delayed Checkbox Verification Fixture</title>
+  </head>
+  <body>
+    <form id="checkbox-form">
+      <div>
+        <input id="privacy_consent" name="privacy_consent" type="checkbox" required />
+        <label for="privacy_consent" id="privacy_label">I agree to the Privacy Policy *</label>
+      </div>
+    </form>
+    <script>
+      // Simulate a React/Workday checkbox that prevents immediate toggle and commits state 350ms later
+      const cb = document.getElementById('privacy_consent');
+      let pending = false;
+      cb.addEventListener('click', function (e) {
+        if (!pending && !cb.dataset.committed) {
+          e.preventDefault();
+          pending = true;
+          setTimeout(function () {
+            cb.dataset.committed = 'true';
+            cb.checked = true;
+            cb.setAttribute('aria-checked', 'true');
+          }, 350);
+        }
+      });
+    </script>
+  </body>
+</html>

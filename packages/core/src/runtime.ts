@@ -2,7 +2,12 @@ import path from 'path';
 import { closeAllManagedBrowsers, type BrowserScrapeFn } from '@autoapply/connectors';
 import type { InboxNotificationAlert, PlatformInfo } from '@autoapply/shared';
 import { AdminService } from './admin/adminService';
-import { ApplyEngineService, PlatformAuthService, type EmailSendFn } from './apply';
+import {
+  ApplyEngineService,
+  PlatformAuthService,
+  SharedBrowserLock,
+  type EmailSendFn,
+} from './apply';
 import { AuthService } from './auth/authService';
 import { AutopilotService } from './autopilot';
 import { BackupService } from './backup';
@@ -127,6 +132,8 @@ export function createCoreRuntime(options: {
     logger,
   });
 
+  const sharedBrowserLock = new SharedBrowserLock();
+
   const applyEngine = new ApplyEngineService({
     db: dbCtx.db,
     settingsStore,
@@ -137,6 +144,7 @@ export function createCoreRuntime(options: {
     rateLimiter,
     screenshotsDir: resolvedScreenshotsDir,
     sendEmailFn: options.sendEmailFn,
+    browserLock: sharedBrowserLock,
     logger,
   });
 
@@ -183,6 +191,7 @@ export function createCoreRuntime(options: {
       createLlmProvider(settingsStore.getSettings().activeProvider, settingsStore, { logger }),
     logger,
     screenshotsDir: resolvedScreenshotsDir,
+    browserLock: sharedBrowserLock,
     fetchFn: options.fetchFn,
     sendEmailFn: options.sendEmailFn
       ? async (payload) =>

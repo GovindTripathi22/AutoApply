@@ -4,6 +4,7 @@ import {
   AlertTriangle,
   ArrowRight,
   CheckCircle2,
+  Eye,
   FileUp,
   Loader2,
   Play,
@@ -18,9 +19,11 @@ import type {
   AutoApplyPreflightStatus,
   AutonomousApplyStatus,
   DashboardSnapshot,
+  GateCheckFixAction,
   InboxWeeklyAnalytics,
   NavSection,
   PlatformInfo,
+  PreRunGateResult,
   SecretStatus,
   SetupReadiness,
   WorkspaceStats,
@@ -35,8 +38,11 @@ import {
 import { AutoApplyPreflightModal } from '@/components/AutoApplyPreflightModal';
 import { AutoApplyProgressPanel } from '@/components/AutoApplyProgressPanel';
 import { AutopilotControlCard } from '@/components/AutopilotControlCard';
+import { DashboardStatsGrid } from '@/components/DashboardStatsGrid';
+import { LiveResumePreviewModal } from '@/components/LiveResumePreviewModal';
 import { NeedsReviewModal } from '@/components/NeedsReviewModal';
 import { PlatformConnectionsCard } from '@/components/PlatformConnectionsCard';
+import { PreRunGateModal } from '@/components/PreRunGateModal';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { cn } from '@/lib/utils';
@@ -78,8 +84,12 @@ export function DashboardView({
   const [actionMsg, setActionMsg] = useState<string | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [reviewModalOpen, setReviewModalOpen] = useState(false);
+  const [livePreviewOpen, setLivePreviewOpen] = useState(false);
   const [preflightModalOpen, setPreflightModalOpen] = useState(false);
   const [preflightStatus, setPreflightStatus] = useState<AutoApplyPreflightStatus | null>(null);
+  const [preRunGateModalOpen, setPreRunGateModalOpen] = useState(false);
+  const [preRunGateResult, setPreRunGateResult] = useState<PreRunGateResult | null>(null);
+  const [recheckingGate, setRecheckingGate] = useState(false);
   const lastPollStateRef = useRef<{ running: boolean; processedCount: number }>({
     running: false,
     processedCount: 0,
@@ -202,6 +212,11 @@ export function DashboardView({
     try {
       const next = await ipcClient.invoke('apply:startAutonomous', {});
       setAutoStatus(next);
+      if (next.preRunGate && !next.preRunGate.ready) {
+        setPreRunGateResult(next.preRunGate);
+        setPreRunGateModalOpen(true);
+        return;
+      }
       setActionMsg(next.lastMessage || 'Auto-Apply started.');
       if (next.running) {
         onToast?.(`Auto-Apply started for ${next.totalEligible} eligible job(s).`, 'success');
@@ -212,6 +227,19 @@ export function DashboardView({
       setActionMsg(err instanceof Error ? err.message : String(err));
     } finally {
       setTogglingAuto(false);
+    }
+  };
+
+  const handleOpenPreflightEditor = async () => {
+    try {
+      const preflight = await ipcClient.invoke('apply:getPreflightStatus');
+      setPreflightStatus(preflight);
+      setPreflightModalOpen(true);
+    } catch (err) {
+      onToast?.(
+        err instanceof Error ? err.message : 'Could not load auto-apply readiness details.',
+        'error'
+      );
     }
   };
 
@@ -226,10 +254,10 @@ export function DashboardView({
         await loadSnapshot();
         await onRefreshWorkspace?.();
       } else {
-        const preflight = await ipcClient.invoke('apply:getPreflightStatus');
-        setPreflightStatus(preflight);
-        if (!preflight.ready) {
-          setPreflightModalOpen(true);
+        const gate = await ipcClient.invoke('apply:runPreRunGate', { forceRefresh: false });
+        setPreRunGateResult(gate);
+        if (!gate.ready) {
+          setPreRunGateModalOpen(true);
           return;
         }
         await startAutonomousNow();
@@ -238,6 +266,42 @@ export function DashboardView({
       setActionMsg(err instanceof Error ? err.message : String(err));
     } finally {
       setTogglingAuto(false);
+    }
+  };
+
+  const handleGateFixAction = (action: GateCheckFixAction) => {
+    if (action.kind === 'install_chromium') {
+      onToast?.(
+        'Copied "npx playwright install chromium" — run it in your terminal, then click Re-check.',
+        'info'
+      );
+      return;
+    }
+    setPreRunGateModalOpen(false);
+    if (action.kind === 'open_profile') {
+      if (action.target === 'preflight') {
+        void handleOpenPreflightEditor();
+      } else {
+        onNavigate('profile');
+      }
+      return;
+    }
+    if (action.kind === 'open_settings') {
+      onNavigate('settings');
+    }
+  };
+
+  const handleRecheckPreRunGate = async () => {
+    setRecheckingGate(true);
+    try {
+      const gate = await ipcClient.invoke('apply:runPreRunGate', { forceRefresh: true });
+      setPreRunGateResult(gate);
+      if (gate.ready) {
+        setPreRunGateModalOpen(false);
+        await startAutonomousNow();
+      }
+    } finally {
+      setRecheckingGate(false);
     }
   };
 
@@ -311,7 +375,7 @@ export function DashboardView({
                   ) : (
                     <FileUp className="h-4 w-4 text-[var(--accent)] shrink-0" />
                   )}
-                  <h1 className="text-xl font-bold tracking-tight">
+                  <h1 className="font-editorial text-2xl sm:text-3xl font-medium tracking-tight text-[var(--foreground)]">
                     {autoStatus?.running
                       ? 'Auto-Apply is running'
                       : isReadyForAutoApply
@@ -406,6 +470,7 @@ export function DashboardView({
                 status={autoStatus}
                 totalNeedsReview={needsReviewCount}
                 onOpenNeedsReview={() => setReviewModalOpen(true)}
+                onOpenResumeStudio={() => onNavigate('applications')}
               />
             )}
 
@@ -417,7 +482,16 @@ export function DashboardView({
                 <span aria-hidden="true">·</span>
                 <span>{settings.applyDryRun ? 'Safe preview mode' : 'Live auto-submit active'}</span>
               </div>
-              <div className="flex items-center gap-4">
+              <div className="flex flex-wrap items-center gap-3">
+                <button
+                  type="button"
+                  data-testid="dashboard-live-resume-preview-btn"
+                  onClick={() => setLivePreviewOpen(true)}
+                  className="inline-flex items-center gap-1 rounded-md border border-[var(--border)] bg-[var(--background)] px-2 py-1 text-xs font-medium text-[var(--foreground)] hover:border-[var(--accent)]/60 hover:text-[var(--accent)] transition-colors cursor-pointer"
+                >
+                  <Eye className="h-3.5 w-3.5" />
+                  Live Preview
+                </button>
                 <button
                   type="button"
                   onClick={onOpenOnboarding}
@@ -439,106 +513,52 @@ export function DashboardView({
         </Card>
       </motion.div>
 
-      {/* 4 Clean Key Numbers */}
-      <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
-        <button
-          type="button"
-          onClick={() => onNavigate('jobs')}
-          className="aa-card-lift text-left rounded-lg border border-[var(--border)] bg-[var(--card)] p-4 hover:border-[var(--accent)]/50 cursor-pointer"
-        >
-          <div className="text-xs font-medium text-[var(--muted-foreground)]">Eligible Jobs</div>
-          <div className="text-2xl font-bold font-mono tabular-nums mt-1">{eligibleCount}</div>
-          <div className="text-xs text-[var(--muted-foreground)] mt-1">
-            {todayStats.jobsDiscoveredToday} live found today
-          </div>
-        </button>
-
-        <button
-          type="button"
-          onClick={() => onNavigate('applications')}
-          className="aa-card-lift text-left rounded-lg border border-[var(--border)] bg-[var(--card)] p-4 hover:border-[var(--accent)]/50 cursor-pointer"
-        >
-          <div className="text-xs font-medium text-[var(--muted-foreground)]">Applications Sent</div>
-          <div className="text-2xl font-bold font-mono tabular-nums mt-1">
-            {stats?.applicationsCount ?? todayStats.appliedToday}
-          </div>
-          <div className="text-xs text-emerald-600 dark:text-emerald-400 mt-1">
-            {todayStats.tailoredToday} tailored resumes today
-          </div>
-        </button>
-
-        <div
-          data-testid="daily-goal-card"
-          className="rounded-lg border border-[var(--border)] bg-[var(--card)] p-4 flex flex-col justify-between"
-        >
-          <div className="flex items-center justify-between gap-2">
-            <span className="text-xs font-medium text-[var(--muted-foreground)]">Daily Goal</span>
-            {onUpdateSettings && (
-              <div className="flex items-center gap-1 text-[10px] font-mono">
-                {[3, 5, 10, 20].map((target) => (
-                  <button
-                    key={target}
-                    type="button"
-                    onClick={() => {
-                      void onUpdateSettings({ dailyApplicationGoal: target }).then(() => {
-                        onToast?.(`Daily goal set to ${target} applications/day.`, 'success');
-                      });
-                    }}
-                    className={cn(
-                      'px-1 py-0.5 rounded cursor-pointer transition-colors',
-                      (settings.dailyApplicationGoal ?? 5) === target
-                        ? 'bg-[var(--accent)]/15 text-[var(--accent)] font-semibold'
-                        : 'text-[var(--muted-foreground)] hover:text-[var(--foreground)]'
-                    )}
-                    title={`Set daily goal to ${target}`}
-                  >
-                    {target}
-                  </button>
-                ))}
-              </div>
-            )}
-          </div>
-          <div className="text-2xl font-bold font-mono tabular-nums mt-1">
-            {todayStats.appliedToday}
-            <span className="text-sm font-normal text-[var(--muted-foreground)]">
-              /{settings.dailyApplicationGoal ?? 5}
-            </span>
-          </div>
-          <div className="mt-1.5 space-y-1">
-            <div className="h-1.5 w-full rounded-full bg-[var(--secondary)] overflow-hidden">
-              <div
-                className="h-full rounded-full bg-emerald-500 transition-all duration-300"
-                style={{
-                  width: `${Math.min(
-                    100,
-                    Math.round(
-                      (todayStats.appliedToday / Math.max(1, settings.dailyApplicationGoal ?? 5)) *
-                        100
-                    )
-                  )}%`,
-                }}
-              />
-            </div>
-            <div className="text-[11px] text-[var(--muted-foreground)]">
-              {todayStats.tailoredToday} 90+ ATS resumes built
-            </div>
-          </div>
+      {/* Deep Forest Green Action Center Band (mirrors myjobb.ai/action-center aesthetic) */}
+      <section className="ac-forest-panel rounded-2xl p-5 sm:p-6 border border-[#195446]/60 flex flex-col md:flex-row md:items-center justify-between gap-4">
+        <div className="space-y-1 min-w-0">
+          <div className="text-xs font-medium text-[#9ce8c8]">Action Center</div>
+          <h2 className="font-editorial text-xl sm:text-2xl font-medium text-[#fffbee] leading-snug">
+            Everything that gets you shortlisted,{' '}
+            <em className="italic text-[#b7f2d6]">ready for approval.</em>
+          </h2>
+          <p className="text-xs text-[#dfdace]">
+            {needsReviewCount > 0
+              ? `${needsReviewCount} held application${needsReviewCount === 1 ? '' : 's'} waiting for your answer, plus headline, tailoring, and follow-up checks.`
+              : 'Align your headline, tailor top roles, sync job boards, and approve hiring-manager follow-ups in one place.'}
+          </p>
         </div>
-
         <button
           type="button"
-          onClick={() => onNavigate('inbox')}
-          className="aa-card-lift text-left rounded-lg border border-[var(--border)] bg-[var(--card)] p-4 hover:border-[var(--accent)]/50 cursor-pointer"
+          data-testid="dashboard-open-action-center-btn"
+          onClick={() => onNavigate('action-center')}
+          className="inline-flex items-center justify-center gap-2 rounded-full bg-[#fffbee] px-5 py-2.5 text-xs font-semibold text-[#0e3b31] hover:opacity-95 transition-opacity cursor-pointer whitespace-nowrap shrink-0"
         >
-          <div className="text-xs font-medium text-[var(--muted-foreground)]">Interviews</div>
-          <div className="text-2xl font-bold font-mono tabular-nums mt-1">
-            {todayStats.interviewsTotal}
-          </div>
-          <div className="text-xs text-[var(--muted-foreground)] mt-1">
-            {todayStats.responsesToday} replies today
-          </div>
+          Open Action Center
+          <ArrowRight className="h-3.5 w-3.5" />
         </button>
-      </div>
+      </section>
+
+      {/* 4 Animated Key Numbers */}
+      <DashboardStatsGrid
+        eligibleCount={eligibleCount}
+        jobsDiscoveredToday={todayStats.jobsDiscoveredToday}
+        applicationsCount={stats?.applicationsCount ?? todayStats.appliedToday}
+        appliedToday={todayStats.appliedToday}
+        tailoredToday={todayStats.tailoredToday}
+        interviewsTotal={todayStats.interviewsTotal}
+        responsesToday={todayStats.responsesToday}
+        dailyApplicationGoal={settings.dailyApplicationGoal ?? 5}
+        onNavigate={onNavigate}
+        onSelectDailyGoal={
+          onUpdateSettings
+            ? (target) => {
+                void onUpdateSettings({ dailyApplicationGoal: target }).then(() => {
+                  onToast?.(`Daily goal set to ${target} applications/day.`, 'success');
+                });
+              }
+            : undefined
+        }
+      />
 
       {/* Application Success Over Time (Recharts) */}
       <ApplicationSuccessChart
@@ -724,6 +744,36 @@ export function DashboardView({
         onConfirmedAndStart={async () => {
           await startAutonomousNow();
         }}
+      />
+
+      <PreRunGateModal
+        open={preRunGateModalOpen}
+        result={preRunGateResult}
+        rechecking={recheckingGate}
+        onClose={() => setPreRunGateModalOpen(false)}
+        onRecheck={handleRecheckPreRunGate}
+        onFixAction={handleGateFixAction}
+      />
+      <LiveResumePreviewModal
+        open={livePreviewOpen}
+        target={
+          autoStatus?.currentJobId
+            ? {
+                jobId: autoStatus.currentJobId,
+                title: autoStatus.currentJobTitle ?? undefined,
+                company: autoStatus.currentCompany ?? undefined,
+              }
+            : autoStatus?.recentResults[0]
+              ? {
+                  jobId: autoStatus.recentResults[0].jobId,
+                  title: autoStatus.recentResults[0].title,
+                  company: autoStatus.recentResults[0].company,
+                }
+              : null
+        }
+        autoStatus={autoStatus}
+        onClose={() => setLivePreviewOpen(false)}
+        onOpenStudio={() => onNavigate('applications')}
       />
     </div>
   );

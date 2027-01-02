@@ -423,7 +423,7 @@ describe('Phase 7: Autopilot, Mission Control Dashboard, Review Queue & Backup Z
 
     // Verify db:stats schemaVersion & audit_logs entry
     const stats = await dispatchIpc(runtime, 'db:stats');
-    expect(stats.schemaVersion).toBe('0009_outreach_sequences');
+    expect(stats.schemaVersion).toBe('0012_apply_pacer_state');
 
     const auditRes = await dispatchIpc(runtime, 'audit:list', { limit: 30 });
     expect(auditRes.entries.some((e) => e.actionType === 'backup_export')).toBe(true);

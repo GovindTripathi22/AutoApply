@@ -681,17 +681,17 @@ describe('Phase 5 Apply Engine & Safety Rails', () => {
     });
     expect(m1Res.item?.status).toBe('succeeded');
 
-    // Duplicate company+role (re-posted under different location/punctuation) blocked by ApplyEngine!
+    // Duplicate company+role (re-posted with punctuation variation at same location/URL) blocked by ApplyEngine!
     const dupSame = await dispatchIpc(runtime, 'jobs:createManual', {
       title: 'Backend Architect!',
       company: 'MailCapOne',
-      location: 'Austin, TX',
-      remoteFlag: false,
-      applyUrl: 'mailto:hr3@mailcapone.io',
+      location: 'Remote',
+      remoteFlag: true,
+      applyUrl: 'mailto:hr1@mailcapone.io',
       applyMethod: 'email',
-      applyEmail: 'hr3@mailcapone.io',
+      applyEmail: 'hr1@mailcapone.io',
       source: 'direct',
-      description: 'Duplicate check across locations.',
+      description: 'Duplicate check on same posting with punctuation difference.',
     });
     await dispatchIpc(runtime, 'documents:generate', { jobId: dupSame.id, maxIterations: 1 });
     await expect(

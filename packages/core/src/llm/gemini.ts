@@ -6,8 +6,15 @@ import type {
   LlmTestConnectionResult,
 } from '@autoapply/shared';
 import type { StructuredLogger } from '../logger';
-import { parseAndValidateJson, withRetry } from './retry';
+import { isTransientError, parseAndValidateJson, withRetry } from './retry';
 import type { LlmGenerateOptions, LlmProvider } from './types';
+
+const GEMINI_REQUEST_TIMEOUT_MS = 15_000;
+
+function isTimeoutOrAbortError(error: unknown): boolean {
+  if (!(error instanceof Error)) return false;
+  return error.name === 'TimeoutError' || error.name === 'AbortError';
+}
 
 export interface GeminiProviderConfig {
   apiKey: string | null;
@@ -61,6 +68,7 @@ export class GeminiLlmProvider implements LlmProvider {
           model: this.chatModel,
           contents: prompt,
           config: {
+            abortSignal: AbortSignal.timeout(GEMINI_REQUEST_TIMEOUT_MS),
             ...(options?.systemInstruction
               ? { systemInstruction: options.systemInstruction }
               : {}),
@@ -77,6 +85,7 @@ export class GeminiLlmProvider implements LlmProvider {
       },
       {
         maxAttempts: options?.maxRetries ?? 3,
+        shouldRetry: (err) => isTransientError(err) && !isTimeoutOrAbortError(err),
         onRetry: (attempt, err, delayMs) => {
           this.logger?.warn('llm:gemini', `Retrying Gemini generate (attempt ${attempt})`, {
             delayMs,
@@ -100,18 +109,26 @@ export class GeminiLlmProvider implements LlmProvider {
     const started = Date.now();
     const ai = this.getClient();
 
-    const { result, attempts } = await withRetry(async () => {
-      const response = await ai.models.embedContent({
-        model: this.embedModel,
-        contents: text,
-      });
+    const { result, attempts } = await withRetry(
+      async () => {
+        const response = await ai.models.embedContent({
+          model: this.embedModel,
+          contents: text,
+          config: {
+            abortSignal: AbortSignal.timeout(GEMINI_REQUEST_TIMEOUT_MS),
+          },
+        });
 
-      const values = response.embeddings?.[0]?.values;
-      if (!Array.isArray(values) || values.length === 0) {
-        throw new Error('Gemini embedContent returned an empty embedding vector');
+        const values = response.embeddings?.[0]?.values;
+        if (!Array.isArray(values) || values.length === 0) {
+          throw new Error('Gemini embedContent returned an empty embedding vector');
+        }
+        return values;
+      },
+      {
+        shouldRetry: (err) => isTransientError(err) && !isTimeoutOrAbortError(err),
       }
-      return values;
-    });
+    );
 
     return {
       provider: this.id,

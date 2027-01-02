@@ -87,6 +87,7 @@ import {
   SetupReadinessSchema,
   SkillInputSchema,
   SkillRecordSchema,
+  PreRunGateResultSchema,
   SlmDraftResultSchema,
   SlmDraftTaskSchema,
   SlmDraftToneSchema,
@@ -917,12 +918,23 @@ export const IPC_CONTRACT = {
     input: EmptyInputSchema,
     output: AutonomousApplyStatusSchema,
   },
+  'apply:runPreRunGate': {
+    input: z
+      .object({
+        forceRefresh: z.boolean().optional(),
+        autonomousScreeningAnswering: z.boolean().optional(),
+      })
+      .optional(),
+    output: PreRunGateResultSchema,
+  },
   'apply:startAutonomous': {
     input: z
       .object({
         dryRun: z.boolean().optional(),
         maxJobs: z.number().int().min(1).max(100).optional(),
         pacingMs: z.number().int().min(0).max(15000).optional(),
+        forceRefreshGate: z.boolean().optional(),
+        autonomousScreeningAnswering: z.boolean().optional(),
       })
       .optional(),
     output: AutonomousApplyStatusSchema,

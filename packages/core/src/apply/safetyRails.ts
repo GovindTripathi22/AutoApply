@@ -1,3 +1,4 @@
+import crypto from 'crypto';
 import { and, gte } from 'drizzle-orm';
 import type {
   AppSettings,
@@ -43,14 +44,98 @@ export function classifyJobSourceKey(job: Pick<NormalizedJobRecord, 'source' | '
   return 'fallback';
 }
 
-export function normalizeCompanyRoleKey(company: string, title: string): string {
-  const clean = (s: string) =>
-    s
-      .toLowerCase()
-      .replace(/[^a-z0-9]+/g, ' ')
-      .trim()
-      .replace(/\s+/g, '-');
-  return `${clean(company)}::${clean(title)}`;
+export interface CompanyRoleKeyOptions {
+  location?: string | null;
+  externalId?: string | null;
+  applyUrl?: string | null;
+}
+
+export function normalizeDedupeText(value: string | null | undefined): string {
+  return (value ?? '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+export function extractApplyUrlPath(rawUrl: string | null | undefined): string {
+  const trimmed = (rawUrl ?? '').trim();
+  if (!trimmed) return '';
+  if (/^mailto:/i.test(trimmed)) {
+    return trimmed.toLowerCase();
+  }
+  try {
+    const parsed = new URL(trimmed);
+    const host = parsed.hostname.toLowerCase().replace(/^www\./, '');
+    const pathname = parsed.pathname.toLowerCase().replace(/\/+$/, '');
+    return `${host}${pathname}`;
+  } catch {
+    return trimmed.toLowerCase().replace(/\/+$/, '');
+  }
+}
+
+/**
+ * AA-007: Deterministic dedupe key preserving full role qualifiers (commas/dashes/parentheses),
+ * location, and externalId/applyUrlPath so distinct roles at the same company
+ * (e.g. "Backend Engineer" vs "Backend Engineer, Payments", or different cities) never collide.
+ */
+export function normalizeCompanyRoleKey(
+  company: string,
+  title: string,
+  options?: CompanyRoleKeyOptions
+): string {
+  const normalizedCompany = normalizeDedupeText(company);
+  const normalizedTitleFull = normalizeDedupeText(title);
+  const normalizedLocation = normalizeDedupeText(options?.location);
+  const externalId = (options?.externalId ?? '').trim().toLowerCase();
+  const applyUrlPath = extractApplyUrlPath(options?.applyUrl);
+  const identityToken = externalId || applyUrlPath;
+
+  const rawKey = `${normalizedCompany}|${normalizedTitleFull}|${normalizedLocation}|${identityToken}`;
+  return crypto.createHash('sha1').update(rawKey).digest('hex');
+}
+
+/**
+ * Computes character 3-gram cosine similarity in [0, 1] between two normalized role titles.
+ */
+export function computeTitleCosineSimilarity(titleA: string, titleB: string): number {
+  const a = normalizeDedupeText(titleA);
+  const b = normalizeDedupeText(titleB);
+  if (!a || !b) return 0;
+  if (a === b) return 1;
+
+  const buildGrams = (text: string): Map<string, number> => {
+    const counts = new Map<string, number>();
+    const padded = text.length < 3 ? text : text;
+    if (padded.length < 3) {
+      counts.set(padded, 1);
+      return counts;
+    }
+    for (let i = 0; i <= padded.length - 3; i++) {
+      const gram = padded.slice(i, i + 3);
+      counts.set(gram, (counts.get(gram) ?? 0) + 1);
+    }
+    return counts;
+  };
+
+  const vecA = buildGrams(a);
+  const vecB = buildGrams(b);
+
+  let dot = 0;
+  let magA = 0;
+  let magB = 0;
+
+  for (const [gram, countA] of vecA) {
+    magA += countA * countA;
+    const countB = vecB.get(gram);
+    if (countB) dot += countA * countB;
+  }
+  for (const countB of vecB.values()) {
+    magB += countB * countB;
+  }
+
+  if (magA === 0 || magB === 0) return 0;
+  return dot / (Math.sqrt(magA) * Math.sqrt(magB));
 }
 
 export function isWithinWorkingHours(now: Date, settings: AppSettings): boolean {
@@ -153,31 +238,100 @@ export function getDailyCapUsageList(db: AutoApplyDb, settings: AppSettings, now
   }));
 }
 
+export interface DuplicateCheckContext {
+  company?: string;
+  title?: string;
+  location?: string | null;
+  externalId?: string | null;
+  applyUrl?: string | null;
+  allowSimilarRoles?: boolean;
+  now?: Date;
+}
+
+export interface DuplicateCheckResult {
+  duplicate: boolean;
+  reason?: string;
+  softWarning?: string;
+  similarRoleSimilarity?: number;
+}
+
+const SOFT_SIMILARITY_THRESHOLD = 0.92;
+const SOFT_SIMILARITY_WINDOW_MS = 14 * 24 * 60 * 60 * 1000;
+
 export function hasDuplicateCompanyRoleApplication(
   db: AutoApplyDb,
   companyRoleKey: string,
-  excludeQueueId?: number
-): { duplicate: boolean; reason?: string } {
+  excludeQueueId?: number,
+  context?: DuplicateCheckContext
+): DuplicateCheckResult {
+  const now = context?.now ?? new Date();
+  const allowSimilarRoles = context?.allowSimilarRoles ?? true;
+  const candidateCompanyNorm = context?.company ? normalizeDedupeText(context.company) : '';
+  const candidateTitleNorm = context?.title ? normalizeDedupeText(context.title) : '';
+  const candidateLocationNorm = context?.location ? normalizeDedupeText(context.location) : '';
+  const candidateUrlPath = extractApplyUrlPath(context?.applyUrl);
+
   const queueRows = db.select().from(applyQueueTable).all();
+  const jobRows = db.select().from(jobsTable).all();
+  const jobMap = new Map(jobRows.map((j) => [j.id, j]));
+
+  const isSamePostingByFields = (existingJob: typeof jobsTable.$inferSelect): boolean => {
+    if (!candidateCompanyNorm || !candidateTitleNorm) return false;
+    if (normalizeDedupeText(existingJob.company) !== candidateCompanyNorm) return false;
+    if (normalizeDedupeText(existingJob.title) !== candidateTitleNorm) return false;
+    if (normalizeDedupeText(existingJob.location) !== candidateLocationNorm) return false;
+    const existingUrlPath = extractApplyUrlPath(existingJob.applyUrl || existingJob.url);
+    if (candidateUrlPath && existingUrlPath && candidateUrlPath === existingUrlPath) {
+      return true;
+    }
+    return false;
+  };
+
+  let softWarning: string | undefined;
+  let similarRoleSimilarity: number | undefined;
+
+  const inspectSoftSimilarity = (
+    existingJob: typeof jobsTable.$inferSelect,
+    appliedAtIso: string | null | undefined
+  ) => {
+    if (!candidateCompanyNorm || !candidateTitleNorm) return;
+    if (normalizeDedupeText(existingJob.company) !== candidateCompanyNorm) return;
+    const appliedTs = appliedAtIso ? Date.parse(appliedAtIso) : NaN;
+    if (Number.isFinite(appliedTs) && now.getTime() - appliedTs > SOFT_SIMILARITY_WINDOW_MS) {
+      return;
+    }
+    const sim = computeTitleCosineSimilarity(candidateTitleNorm, existingJob.title);
+    if (sim >= SOFT_SIMILARITY_THRESHOLD) {
+      if (similarRoleSimilarity === undefined || sim > similarRoleSimilarity) {
+        similarRoleSimilarity = Number(sim.toFixed(4));
+        softWarning = `Similar role warning: "${existingJob.title}" at ${existingJob.company} was applied to within the last 14 days (similarity ${(sim * 100).toFixed(0)}%).`;
+      }
+    }
+  };
+
   for (const row of queueRows) {
     if (excludeQueueId !== undefined && row.id === excludeQueueId) continue;
-    if (
-      row.companyRoleKey === companyRoleKey &&
-      (row.status === 'succeeded' ||
-        row.status === 'running' ||
-        row.status === 'review_pending' ||
-        row.status === 'needs_human')
-    ) {
+    const isActiveOrDone =
+      row.status === 'succeeded' ||
+      row.status === 'running' ||
+      row.status === 'review_pending' ||
+      row.status === 'needs_human';
+    if (!isActiveOrDone) continue;
+
+    const existingJob = jobMap.get(row.jobId);
+    if (row.companyRoleKey === companyRoleKey || (existingJob && isSamePostingByFields(existingJob))) {
       return {
         duplicate: true,
-        reason: `Duplicate company+role guard: an active or completed application (${row.status}) already exists for ${companyRoleKey}`,
+        reason: `Duplicate company+role guard: an active or completed application (${row.status}) already exists for ${existingJob ? `${existingJob.company} — ${existingJob.title}` : companyRoleKey}`,
       };
+    }
+
+    if (existingJob) {
+      inspectSoftSimilarity(existingJob, row.completedAt ?? row.updatedAt ?? row.createdAt);
     }
   }
 
   const appRows = db.select().from(applicationsTable).all();
-  const jobRows = db.select().from(jobsTable).all();
-  const jobMap = new Map(jobRows.map((j) => [j.id, j]));
 
   for (const app of appRows) {
     if (
@@ -186,14 +340,43 @@ export function hasDuplicateCompanyRoleApplication(
       app.status === 'offer'
     ) {
       const job = jobMap.get(app.jobId);
-      if (job && normalizeCompanyRoleKey(job.company, job.title) === companyRoleKey) {
+      if (!job) continue;
+
+      const existingFullKey = normalizeCompanyRoleKey(job.company, job.title, {
+        location: job.location,
+        externalId: job.externalId,
+        applyUrl: job.applyUrl || job.url,
+      });
+      const existingBasicKey = normalizeCompanyRoleKey(job.company, job.title);
+
+      const exactKeyMatch =
+        existingFullKey === companyRoleKey ||
+        (!context && existingBasicKey === companyRoleKey) ||
+        isSamePostingByFields(job);
+
+      if (exactKeyMatch) {
         return {
           duplicate: true,
           reason: `Duplicate company+role guard: already ${app.status} for ${job.company} — ${job.title}`,
         };
       }
+
+      inspectSoftSimilarity(job, app.submittedAt ?? app.updatedAt);
     }
   }
 
-  return { duplicate: false };
+  if (softWarning && !allowSimilarRoles) {
+    return {
+      duplicate: true,
+      reason: softWarning,
+      softWarning,
+      similarRoleSimilarity,
+    };
+  }
+
+  return {
+    duplicate: false,
+    softWarning,
+    similarRoleSimilarity,
+  };
 }

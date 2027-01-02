@@ -253,6 +253,34 @@ export const applyQueueTable = sqliteTable('apply_queue', {
   completedAt: text('completed_at'),
 });
 
+export const applyAttemptsTable = sqliteTable(
+  'apply_attempts',
+  {
+    id: integer('id').primaryKey({ autoIncrement: true }),
+    queueItemId: integer('queue_item_id').references(() => applyQueueTable.id, {
+      onDelete: 'cascade',
+    }),
+    jobId: integer('job_id')
+      .notNull()
+      .references(() => jobsTable.id, { onDelete: 'cascade' }),
+    attemptNo: integer('attempt_no').notNull(),
+    strategy: text('strategy').notNull(),
+    status: text('status').notNull(),
+    reason: text('reason'),
+    durationMs: integer('duration_ms').notNull().default(0),
+    fieldsFound: integer('fields_found').notNull().default(0),
+    fieldsFilled: integer('fields_filled').notNull().default(0),
+    fieldsFailedJson: text('fields_failed_json').notNull().default('[]'),
+    confirmationJson: text('confirmation_json'),
+    screenshotIdsJson: text('screenshot_ids_json').notNull().default('[]'),
+    createdAt: text('created_at').notNull(),
+  },
+  (table) => [
+    index('apply_attempts_job_idx').on(table.jobId, table.attemptNo),
+    index('apply_attempts_queue_idx').on(table.queueItemId),
+  ]
+);
+
 export const inboxEmailsTable = sqliteTable('inbox_emails', {
   id: integer('id').primaryKey({ autoIncrement: true }),
   externalMessageId: text('external_message_id').notNull(),
@@ -308,6 +336,10 @@ export const autopilotStateTable = sqliteTable('autopilot_state', {
   lastHeartbeatAt: text('last_heartbeat_at'),
   lastCycleAt: text('last_cycle_at'),
   pausedReason: text('paused_reason'),
+  lastAttemptedJobId: integer('last_attempted_job_id'),
+  lastAttemptStartedAt: text('last_attempt_started_at'),
+  runId: text('run_id'),
+  pacerStateJson: text('pacer_state_json'),
   updatedAt: text('updated_at').notNull(),
 });
 

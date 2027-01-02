@@ -1,15 +1,21 @@
+import { useState } from 'react';
 import { motion } from 'motion/react';
 import {
   AlertTriangle,
   CheckCircle2,
   Clock,
   ExternalLink,
+  Eye,
   FileCheck2,
   Loader2,
   Send,
   Sparkles,
 } from 'lucide-react';
 import type { AutonomousApplyStatus } from '@autoapply/shared';
+import {
+  LiveResumePreviewModal,
+  type LiveResumePreviewTarget,
+} from '@/components/LiveResumePreviewModal';
 import { cn } from '@/lib/utils';
 
 interface AutoApplyProgressPanelProps {
@@ -18,6 +24,7 @@ interface AutoApplyProgressPanelProps {
   totalFailedCount?: number;
   onOpenNeedsReview: () => void;
   onOpenFailedReasons?: (focusJobId?: number) => void;
+  onOpenResumeStudio?: (jobId: number) => void;
 }
 
 const PIPELINE_STEPS = [
@@ -32,8 +39,31 @@ export function AutoApplyProgressPanel({
   totalFailedCount,
   onOpenNeedsReview,
   onOpenFailedReasons,
+  onOpenResumeStudio,
 }: AutoApplyProgressPanelProps) {
+  const [previewTarget, setPreviewTarget] = useState<LiveResumePreviewTarget | null>(null);
+  const [previewOpen, setPreviewOpen] = useState(false);
+
   if (!status.running && status.processedCount === 0) return null;
+
+  const openPreview = (target: LiveResumePreviewTarget | null) => {
+    setPreviewTarget(target);
+    setPreviewOpen(true);
+  };
+
+  const defaultPreviewTarget: LiveResumePreviewTarget | null = status.currentJobId
+    ? {
+        jobId: status.currentJobId,
+        title: status.currentJobTitle ?? undefined,
+        company: status.currentCompany ?? undefined,
+      }
+    : status.recentResults[0]
+      ? {
+          jobId: status.recentResults[0].jobId,
+          title: status.recentResults[0].title,
+          company: status.recentResults[0].company,
+        }
+      : null;
 
   const pct =
     status.totalEligible > 0
@@ -98,11 +128,23 @@ export function AutoApplyProgressPanel({
               ) : (
                 <Icon className="h-3.5 w-3.5 shrink-0 opacity-70" />
               )}
-              <span className="truncate tabular-nums">
+              <span className="truncate tabular-nums flex-1 min-w-0">
                 {isCoolingDown && idx === 2 && status.cooldownSecondsRemaining
                   ? `3. Cooling down (${status.cooldownSecondsRemaining}s)`
                   : step.label}
               </span>
+              {step.id === 'tailoring' && (
+                <button
+                  type="button"
+                  data-testid="resume-live-preview-btn"
+                  onClick={() => openPreview(defaultPreviewTarget)}
+                  className="inline-flex items-center gap-1 rounded border border-[var(--border)] bg-[var(--card)] px-2 py-0.5 text-[11px] font-medium text-[var(--foreground)] hover:border-[var(--accent)]/60 hover:text-[var(--accent)] transition-colors cursor-pointer shrink-0"
+                  title="Open live preview of the tailored resume"
+                >
+                  <Eye className="h-3 w-3" />
+                  Live Preview
+                </button>
+              )}
             </div>
           );
         })}
@@ -214,6 +256,23 @@ export function AutoApplyProgressPanel({
                 ) : null}
               </div>
               <div className="flex items-center gap-2 shrink-0">
+                {(res.atsScore || res.outcome === 'applied' || res.outcome === 'dry_run') && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      openPreview({
+                        jobId: res.jobId,
+                        title: res.title,
+                        company: res.company,
+                      })
+                    }
+                    className="inline-flex items-center gap-1 text-[11px] font-medium text-[var(--accent)] hover:underline cursor-pointer"
+                    title={`Preview tailored resume for ${res.company}`}
+                  >
+                    <Eye className="h-3 w-3" />
+                    Preview
+                  </button>
+                )}
                 {res.outcome === 'needs_human' ? (
                   <button
                     type="button"
@@ -249,6 +308,14 @@ export function AutoApplyProgressPanel({
           ))}
         </div>
       )}
+
+      <LiveResumePreviewModal
+        open={previewOpen}
+        target={previewTarget}
+        autoStatus={status}
+        onClose={() => setPreviewOpen(false)}
+        onOpenStudio={onOpenResumeStudio}
+      />
     </motion.div>
   );
 }

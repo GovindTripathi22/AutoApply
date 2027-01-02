@@ -14,6 +14,7 @@ import type {
   OutreachTouchStatus,
 } from '@autoapply/shared';
 import { defaultSendEmail } from '../apply/strategies/emailApplyStrategy';
+import { SharedBrowserLock } from '../apply/applyPacer';
 import type { PlatformAuthService } from '../apply/platformAuthService';
 import {
   hasDuplicateCompanyRoleApplication,
@@ -196,6 +197,7 @@ export interface SequenceEngineOptions {
   fetchFn?: typeof fetch;
   allowLocalhostForTests?: boolean;
   headlessBrowsers?: boolean;
+  browserLock?: SharedBrowserLock;
   sendEmailFn?: (
     payload: SequenceEmailSendPayload
   ) => Promise<{ messageId: string; transport: string }>;
@@ -275,8 +277,7 @@ export class OutreachSequenceEngine {
   private engineState: 'idle' | 'running' | 'paused' | 'stopped' = 'idle';
   private tickTimer: NodeJS.Timeout | null = null;
   private tickInFlight = false;
-  private browserBusy = false;
-  private nextBrowserActionAllowedAt = 0;
+  private readonly browserLock: SharedBrowserLock;
   private linkedinPausedUntil: string | null = null;
   private lastTickAt: string | null = null;
 
@@ -295,11 +296,16 @@ export class OutreachSequenceEngine {
     this.fetchFn = options.fetchFn;
     this.allowLocalhostForTests = Boolean(options.allowLocalhostForTests);
     this.headlessBrowsers = options.headlessBrowsers;
+    this.browserLock = options.browserLock ?? new SharedBrowserLock();
     this.sendEmailFn = options.sendEmailFn;
     this.runWaasStepFn = options.runWaasStepFn ?? runWaasApplyStep;
     this.runLinkedInStepFn = options.runLinkedInStepFn ?? runLinkedInInviteStep;
 
     this.recoverInterruptedTouches();
+  }
+
+  getBrowserLock(): SharedBrowserLock {
+    return this.browserLock;
   }
 
   private now(): Date {
@@ -599,7 +605,21 @@ export class OutreachSequenceEngine {
 
     const duplicate = hasDuplicateCompanyRoleApplication(
       this.db.db,
-      normalizeCompanyRoleKey(job.company, job.title)
+      normalizeCompanyRoleKey(job.company, job.title, {
+        location: job.location,
+        externalId: job.externalId,
+        applyUrl: job.applyUrl || job.url,
+      }),
+      undefined,
+      {
+        company: job.company,
+        title: job.title,
+        location: job.location,
+        externalId: job.externalId,
+        applyUrl: job.applyUrl || job.url,
+        allowSimilarRoles: settings.allowSimilarRoles,
+        now: this.now(),
+      }
     );
     const companyNorm = normalizeCompanyName(job.company);
     const existingActive = this.db.db
@@ -743,7 +763,21 @@ export class OutreachSequenceEngine {
 
       const dup = hasDuplicateCompanyRoleApplication(
         this.db.db,
-        normalizeCompanyRoleKey(job.company, job.title)
+        normalizeCompanyRoleKey(job.company, job.title, {
+          location: job.location,
+          externalId: job.externalId,
+          applyUrl: job.applyUrl || job.url,
+        }),
+        undefined,
+        {
+          company: job.company,
+          title: job.title,
+          location: job.location,
+          externalId: job.externalId,
+          applyUrl: job.applyUrl || job.url,
+          allowSimilarRoles: settings.allowSimilarRoles,
+          now: this.now(),
+        }
       );
       if (dup.duplicate) {
         skipped.push({ jobId, reason: dup.reason ?? 'Duplicate company+role application.' });
@@ -796,7 +830,11 @@ export class OutreachSequenceEngine {
         .returning()
         .get();
 
-      const companyRoleKey = normalizeCompanyRoleKey(job.company, job.title);
+      const companyRoleKey = normalizeCompanyRoleKey(job.company, job.title, {
+        location: job.location,
+        externalId: job.externalId,
+        applyUrl: job.applyUrl || job.url,
+      });
       const seqRow = this.db.db
         .insert(outreachSequencesTable)
         .values({
@@ -1388,13 +1426,13 @@ export class OutreachSequenceEngine {
       return capCheck.reason ?? 'Cap reached.';
     }
 
-    // Check browser pacing lock for browser steps
+    // Check shared browser pacing lock for browser steps (AA-006)
     const isBrowserChannel = channel === 'waas' || channel === 'linkedin';
     if (isBrowserChannel) {
-      if (this.browserBusy) {
-        return 'Another browser outreach step is running; will retry on next tick.';
+      if (this.browserLock.isBusy()) {
+        return 'Another browser step is running; will retry on next tick.';
       }
-      if (!opts.approvedByHuman && this.now().getTime() < this.nextBrowserActionAllowedAt) {
+      if (!opts.approvedByHuman && this.now().getTime() < this.browserLock.getNextAllowedAt()) {
         return 'Browser pacing cooldown active; will run on next tick.';
       }
     }
@@ -1513,7 +1551,22 @@ export class OutreachSequenceEngine {
       }
 
       // Browser channels: WaaS or LinkedIn
-      this.browserBusy = true;
+      const acquired = this.browserLock.tryAcquire('outreach', this.now().getTime(), {
+        bypassCooldown: Boolean(opts.approvedByHuman),
+      });
+      if (!acquired.acquired) {
+        this.db.db
+          .update(outreachTouchesTable)
+          .set({
+            status: 'planned',
+            updatedAt: this.nowIso(),
+          })
+          .where(eq(outreachTouchesTable.id, touch.id))
+          .run();
+        return acquired.reason === 'busy'
+          ? 'Another browser step is running; will retry on next tick.'
+          : 'Browser pacing cooldown active; will run on next tick.';
+      }
       try {
         if (channel === 'waas') {
           const res = await this.runWaasStepFn({
@@ -1626,11 +1679,10 @@ export class OutreachSequenceEngine {
 
         return res.message;
       } finally {
-        this.browserBusy = false;
         const minSec = settings.outreachBrowserDelayMinSec;
         const maxSec = Math.max(minSec, settings.outreachBrowserDelayMaxSec);
         const delaySec = minSec + Math.floor(this.randomFn() * (maxSec - minSec + 1));
-        this.nextBrowserActionAllowedAt = this.now().getTime() + delaySec * 1000;
+        this.browserLock.release(delaySec * 1000, this.now().getTime());
       }
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);

@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Slow SPA Mount Fixture</title>
+  </head>
+  <body>
+    <div id="root">Loading application form...</div>
+    <script>
+      setTimeout(function () {
+        document.getElementById('root').innerHTML = `
+          <form id="spa-form">
+            <div>
+              <label for="spa_name">Full Name *</label>
+              <input id="spa_name" name="full_name" type="text" required />
+            </div>
+            <div>
+              <label for="spa_email">Email *</label>
+              <input id="spa_email" name="email" type="email" required />
+            </div>
+            <div>
+              <label for="spa_phone">Phone *</label>
+              <input id="spa_phone" name="phone" type="tel" required />
+            </div>
+            <div>
+              <label for="spa_salary">Expected Salary</label>
+              <input id="spa_salary" name="salary" type="text" inputmode="numeric" />
+            </div>
+            <button type="submit">Submit Application</button>
+          </form>
+        `;
+      }, 1300);
+    </script>
+  </body>
+</html>

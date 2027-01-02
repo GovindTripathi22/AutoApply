@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>React Hook Form Controlled Input Fixture</title>
+  </head>
+  <body>
+    <form id="rhf-form">
+      <div class="field-wrap">
+        <label for="rhf_name">Full Name *</label>
+        <input id="rhf_name" name="full_name" type="text" required />
+      </div>
+      <div id="rhf-state"></div>
+    </form>
+    <script>
+      const input = document.getElementById('rhf_name');
+      const stateEl = document.getElementById('rhf-state');
+      const nativeValueSetter = Object.getOwnPropertyDescriptor(
+        window.HTMLInputElement.prototype,
+        'value'
+      ).set;
+
+      // Simulate a controlled React Hook Form input that discards direct trusted fill/keystrokes
+      // until a programmatic native-setter + synthetic input/change cycle updates its state.
+      input.addEventListener('input', function (e) {
+        if (e.isTrusted) {
+          nativeValueSetter.call(input, '');
+          return;
+        }
+        stateEl.textContent = e.target.value;
+      });
+      input.addEventListener('change', function (e) {
+        if (!e.isTrusted && e.target.value) {
+          stateEl.setAttribute('data-changed', 'true');
+        }
+      });
+    </script>
+  </body>
+</html>

@@ -1,0 +1,64 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Headless UI Combobox Fixture</title>
+    <style>
+      [role="listbox"] {
+        display: none;
+        list-style: none;
+        padding: 4px;
+        margin: 4px 0;
+        border: 1px solid #ccc;
+      }
+      [role="listbox"].open {
+        display: block;
+      }
+      [role="option"] {
+        padding: 6px 10px;
+        cursor: pointer;
+      }
+    </style>
+  </head>
+  <body>
+    <form id="combo-form">
+      <div class="field">
+        <label id="country-lbl" for="country-trigger">Country *</label>
+        <button
+          id="country-trigger"
+          type="button"
+          role="combobox"
+          aria-labelledby="country-lbl"
+          aria-haspopup="listbox"
+          aria-expanded="false"
+          aria-required="true"
+        >
+          Select country
+        </button>
+        <ul id="country-listbox" role="listbox" aria-labelledby="country-lbl">
+          <li role="option" data-val="CA">Canada</li>
+          <li role="option" data-val="US">United States</li>
+          <li role="option" data-val="IN">India</li>
+        </ul>
+      </div>
+      <div id="selected-country"></div>
+    </form>
+    <script>
+      const trigger = document.getElementById('country-trigger');
+      const listbox = document.getElementById('country-listbox');
+      const out = document.getElementById('selected-country');
+      trigger.addEventListener('click', function () {
+        const isOpen = listbox.classList.toggle('open');
+        trigger.setAttribute('aria-expanded', String(isOpen));
+      });
+      listbox.querySelectorAll('[role="option"]').forEach(function (opt) {
+        opt.addEventListener('click', function () {
+          trigger.textContent = opt.textContent.trim();
+          out.textContent = opt.textContent.trim();
+          listbox.classList.remove('open');
+          trigger.setAttribute('aria-expanded', 'false');
+        });
+      });
+    </script>
+  </body>
+</html>

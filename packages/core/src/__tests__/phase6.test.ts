@@ -462,7 +462,7 @@ describe('Phase 6 Inbox Tracker, Kanban, Timeline & Analytics', () => {
     expect(sentEmails.length).toBe(2);
 
     const stats = await dispatchIpc(runtime, 'db:stats');
-    expect(stats.schemaVersion).toBe('0009_outreach_sequences');
+    expect(stats.schemaVersion).toBe('0012_apply_pacer_state');
 
     // Also verify manual status transition works cleanly
     const moved = await dispatchIpc(runtime, 'applications:updateStatus', {

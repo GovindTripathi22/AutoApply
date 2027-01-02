@@ -23,8 +23,11 @@ import {
 import {
   ALL_COUNTRIES,
   POPULAR_REGION_OPTIONS,
+  classifyQueueItemBucket,
+  explainApplyFailure,
   formatRelativePostedTime,
   getCountrySearchLabel,
+  isFailedOrErroredQueueItem,
   matchesCountryOrRegion,
   sanitizeExternalHref,
   type ApplyQueueItemRecord,
@@ -34,19 +37,19 @@ import {
   type CompanyWatchTarget,
   type ConnectorStatusRecord,
   type DiscoveryProgressSnapshot,
+  type GateCheckFixAction,
   type JobStatus,
   type NormalizedJobRecord,
+  type PreRunGateResult,
 } from '@autoapply/shared';
 import { ipcClient } from '@/lib/ipcClient';
 import { usePolling } from '@/lib/usePolling';
 import { AutoApplyPreflightModal } from '@/components/AutoApplyPreflightModal';
 import { AutoApplyProgressPanel } from '@/components/AutoApplyProgressPanel';
-import {
-  FailedApplicationsModal,
-  isFailedOrErroredQueueItem,
-} from '@/components/FailedApplicationsModal';
+import { FailedApplicationsModal } from '@/components/FailedApplicationsModal';
 import { LiveDiscoveryGraph } from '@/components/LiveDiscoveryGraph';
 import { NeedsReviewModal } from '@/components/NeedsReviewModal';
+import { PreRunGateModal } from '@/components/PreRunGateModal';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent } from '@/components/ui/card';
 import { Input } from '@/components/ui/input';
@@ -61,6 +64,7 @@ interface JobsViewProps {
   onTailorJob: (jobId: number) => void;
   onMessageFounder?: (jobId: number) => Promise<void>;
   onNavigateToProfile?: () => void;
+  onNavigateToSettings?: () => void;
   onToast?: (message: string, kind?: 'success' | 'error' | 'info') => void;
 }
 
@@ -121,6 +125,7 @@ export function JobsView({
   onTailorJob,
   onMessageFounder,
   onNavigateToProfile,
+  onNavigateToSettings,
   onToast,
 }: JobsViewProps) {
   const [jobs, setJobs] = useState<NormalizedJobRecord[]>([]);
@@ -128,6 +133,7 @@ export function JobsView({
   const [connectors, setConnectors] = useState<ConnectorStatusRecord[]>([]);
   const [companies, setCompanies] = useState<CompanyWatchTarget[]>([]);
   const [watchers, setWatchers] = useState<CareerWatcherTarget[]>([]);
+  const [appliedQueueItems, setAppliedQueueItems] = useState<ApplyQueueItemRecord[]>([]);
   const [needsReviewItems, setNeedsReviewItems] = useState<ApplyQueueItemRecord[]>([]);
   const [failedQueueItems, setFailedQueueItems] = useState<ApplyQueueItemRecord[]>([]);
   const [loading, setLoading] = useState(true);
@@ -157,6 +163,9 @@ export function JobsView({
   const [showDiscoveryGraph, setShowDiscoveryGraph] = useState(false);
   const [preflightModalOpen, setPreflightModalOpen] = useState(false);
   const [preflightStatus, setPreflightStatus] = useState<AutoApplyPreflightStatus | null>(null);
+  const [preRunGateModalOpen, setPreRunGateModalOpen] = useState(false);
+  const [preRunGateResult, setPreRunGateResult] = useState<PreRunGateResult | null>(null);
+  const [recheckingGate, setRecheckingGate] = useState(false);
   const lastProcessedRef = useRef<number>(0);
   const lastDiscoveryInsertedRef = useRef<number>(0);
 
@@ -188,10 +197,16 @@ export function JobsView({
       setCompanies(coRes.companies);
       setWatchers(watchRes.watchers);
       setAutoStatus(autoRes);
+      setAppliedQueueItems(
+        queueRes.items.filter((item) => classifyQueueItemBucket(item).uiBucket === 'applied')
+      );
       setNeedsReviewItems(
-        queueRes.items.filter(
-          (item) => item.status === 'needs_human' || item.status === 'review_pending'
-        )
+        queueRes.items.filter((item) => {
+          const classified = classifyQueueItemBucket(item);
+          if (classified.uiBucket !== 'review') return false;
+          if (item.status === 'cancelled' && !item.lastError && !item.humanPrompt) return false;
+          return true;
+        })
       );
       setFailedQueueItems(queueRes.items.filter(isFailedOrErroredQueueItem));
       if (progRes.running) {
@@ -253,6 +268,11 @@ export function JobsView({
     try {
       const next = await ipcClient.invoke('apply:startAutonomous', {});
       setAutoStatus(next);
+      if (next.preRunGate && !next.preRunGate.ready) {
+        setPreRunGateResult(next.preRunGate);
+        setPreRunGateModalOpen(true);
+        return;
+      }
       if (!next.running && next.lastMessage) {
         setNotice(next.lastMessage);
       } else {
@@ -278,11 +298,11 @@ export function JobsView({
         await loadAll();
         await onRefreshStats();
       } else {
-        // Check required application details before applying autonomously to every job
-        const preflight = await ipcClient.invoke('apply:getPreflightStatus');
-        setPreflightStatus(preflight);
-        if (!preflight.ready) {
-          setPreflightModalOpen(true);
+        // AA-001: Run pre-run readiness gate before touching the apply queue
+        const gate = await ipcClient.invoke('apply:runPreRunGate', { forceRefresh: false });
+        setPreRunGateResult(gate);
+        if (!gate.ready) {
+          setPreRunGateModalOpen(true);
           return;
         }
         await startAutonomousNow();
@@ -291,6 +311,41 @@ export function JobsView({
       setNotice(err instanceof Error ? err.message : String(err));
     } finally {
       setTogglingAuto(false);
+    }
+  };
+
+  const handleGateFixAction = (action: GateCheckFixAction) => {
+    if (action.kind === 'install_chromium') {
+      onToast?.('Copied "npx playwright install chromium" — run it in your terminal, then click Re-check.', 'info');
+      return;
+    }
+    setPreRunGateModalOpen(false);
+    if (action.kind === 'open_profile') {
+      if (action.target === 'preflight') {
+        void handleOpenPreflightEditor();
+      } else if (onNavigateToProfile) {
+        onNavigateToProfile();
+      } else {
+        void handleOpenPreflightEditor();
+      }
+      return;
+    }
+    if (action.kind === 'open_settings') {
+      onNavigateToSettings?.();
+    }
+  };
+
+  const handleRecheckPreRunGate = async () => {
+    setRecheckingGate(true);
+    try {
+      const gate = await ipcClient.invoke('apply:runPreRunGate', { forceRefresh: true });
+      setPreRunGateResult(gate);
+      if (gate.ready) {
+        setPreRunGateModalOpen(false);
+        await startAutonomousNow();
+      }
+    } finally {
+      setRecheckingGate(false);
     }
   };
 
@@ -496,6 +551,15 @@ export function JobsView({
     [jobs, customApplyJobId]
   );
 
+  const totalAppliedCount = useMemo(() => {
+    const ids = new Set<number>();
+    for (const q of appliedQueueItems) ids.add(q.jobId);
+    for (const j of jobs) {
+      if (j.status === 'applied') ids.add(j.id);
+    }
+    return Math.max(ids.size, autoStatus?.appliedCount ?? 0);
+  }, [appliedQueueItems, jobs, autoStatus]);
+
   const totalNeedsReview = Math.max(
     needsReviewItems.length,
     autoStatus?.needsAttentionCount ?? 0
@@ -505,9 +569,17 @@ export function JobsView({
     const ids = new Set<number>();
     for (const q of failedQueueItems) ids.add(q.jobId);
     for (const r of autoStatus?.recentResults ?? []) {
-      if (r.outcome === 'failed') ids.add(r.jobId);
+      if (r.outcome !== 'failed') continue;
+      const explained = explainApplyFailure(r.message || '', {
+        company: r.company,
+        title: r.title,
+        status: 'failed',
+      });
+      if (explained.uiBucket === 'blocked') {
+        ids.add(r.jobId);
+      }
     }
-    return Math.max(ids.size, autoStatus?.failedCount ?? 0);
+    return ids.size;
   }, [failedQueueItems, autoStatus]);
 
   const openFailedModal = useCallback((jobId?: number) => {
@@ -691,6 +763,54 @@ export function JobsView({
                       : autoStatus.lastMessage
                   : 'Builds a custom 90+ ATS resume per job, prioritizes Direct ATS boards first, auto-waits on rate limits, and skips login-walled sites cleanly.'}
               </p>
+
+              {/* AA-002: Three-bucket status counters (Applied / Needs you / Failed) */}
+              <div
+                data-testid="apply-three-bucket-counters"
+                className="flex flex-wrap items-center gap-x-4 gap-y-1 pt-1 text-xs"
+              >
+                <span
+                  data-testid="bucket-counter-applied"
+                  className="inline-flex items-center gap-1.5 text-[var(--muted-foreground)]"
+                >
+                  <span className="font-mono font-semibold tabular-nums text-emerald-600 dark:text-emerald-400">
+                    {totalAppliedCount}
+                  </span>
+                  <span>Applied</span>
+                </span>
+                <button
+                  type="button"
+                  data-testid="bucket-counter-needs-you"
+                  onClick={() => {
+                    if (totalNeedsReview > 0) setReviewModalOpen(true);
+                  }}
+                  className={cn(
+                    'inline-flex items-center gap-1.5 text-[var(--muted-foreground)]',
+                    totalNeedsReview > 0 && 'hover:text-[var(--foreground)] cursor-pointer'
+                  )}
+                >
+                  <span className="font-mono font-semibold tabular-nums text-amber-600 dark:text-amber-400">
+                    {totalNeedsReview}
+                  </span>
+                  <span>Needs you</span>
+                </button>
+                <button
+                  type="button"
+                  data-testid="bucket-counter-failed"
+                  onClick={() => {
+                    if (uniqueFailedJobCount > 0) openFailedModal();
+                  }}
+                  className={cn(
+                    'inline-flex items-center gap-1.5 text-[var(--muted-foreground)]',
+                    uniqueFailedJobCount > 0 && 'hover:text-[var(--foreground)] cursor-pointer'
+                  )}
+                >
+                  <span className="font-mono font-semibold tabular-nums text-red-600 dark:text-red-400">
+                    {uniqueFailedJobCount}
+                  </span>
+                  <span>Failed</span>
+                </button>
+              </div>
             </div>
 
             <div className="flex flex-wrap items-center gap-2 shrink-0">
@@ -774,6 +894,7 @@ export function JobsView({
               totalFailedCount={uniqueFailedJobCount}
               onOpenNeedsReview={() => setReviewModalOpen(true)}
               onOpenFailedReasons={(jobId) => openFailedModal(jobId)}
+              onOpenResumeStudio={(jobId) => onTailorJob(jobId)}
             />
           )}
         </CardContent>
@@ -1237,6 +1358,15 @@ export function JobsView({
         onConfirmedAndStart={async () => {
           await startAutonomousNow();
         }}
+      />
+
+      <PreRunGateModal
+        open={preRunGateModalOpen}
+        result={preRunGateResult}
+        rechecking={recheckingGate}
+        onClose={() => setPreRunGateModalOpen(false)}
+        onRecheck={handleRecheckPreRunGate}
+        onFixAction={handleGateFixAction}
       />
     </div>
   );

@@ -589,8 +589,22 @@ export class AutopilotService {
       }
 
       if (!activeQueueJobIds.has(job.id) && !appliedAppJobIds.has(job.id)) {
-        const key = normalizeCompanyRoleKey(job.company, job.title);
-        if (!hasDuplicateCompanyRoleApplication(this.db, key).duplicate) {
+        const key = normalizeCompanyRoleKey(job.company, job.title, {
+          location: job.location,
+          externalId: job.externalId,
+          applyUrl: job.applyUrl || job.url,
+        });
+        if (
+          !hasDuplicateCompanyRoleApplication(this.db, key, undefined, {
+            company: job.company,
+            title: job.title,
+            location: job.location,
+            externalId: job.externalId,
+            applyUrl: job.applyUrl || job.url,
+            allowSimilarRoles: this.settingsStore.getSettings().allowSimilarRoles,
+            now: this.nowFn(),
+          }).duplicate
+        ) {
           if (this.enqueueStageTask('apply', job.id, { documentVersionId: latestDoc.id })) {
             enqueued++;
           }

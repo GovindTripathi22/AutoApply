@@ -8,6 +8,7 @@ import {
   FolderGit2,
   Inbox,
   LayoutDashboard,
+  ListChecks,
   ScrollText,
   Send,
   Settings,
@@ -26,6 +27,7 @@ export interface NavItem {
 
 export const PRIMARY_NAV_ITEMS: NavItem[] = [
   { id: 'dashboard', label: 'Home', icon: LayoutDashboard },
+  { id: 'action-center', label: 'Action Center', icon: ListChecks },
   { id: 'jobs', label: 'Jobs', icon: Briefcase },
   { id: 'applications', label: 'Resume Maker', icon: FileText },
   { id: 'outreach', label: 'Founder & HR Mail', icon: Send },
@@ -73,7 +75,7 @@ export function Sidebar({
     const badgeCount =
       item.id === 'jobs'
         ? eligibleJobsCount
-        : item.id === 'review-queue'
+        : item.id === 'review-queue' || item.id === 'action-center'
           ? reviewQueueCount
           : 0;
     return (
@@ -114,7 +116,7 @@ export function Sidebar({
     <div className="flex h-full flex-col justify-between bg-[var(--card)] border-r border-[var(--border)] w-[232px]">
       <div className="overflow-y-auto">
         <div className="flex h-14 items-center justify-between px-5 border-b border-[var(--border)]">
-          <span className="text-base font-bold tracking-tight text-[var(--foreground)] whitespace-nowrap">
+          <span className="font-editorial text-xl font-medium tracking-tight text-[var(--primary)] whitespace-nowrap">
             AutoApply
           </span>
           <button

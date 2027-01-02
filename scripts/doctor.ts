@@ -1,23 +1,36 @@
 import 'dotenv/config';
 import fs from 'fs';
 import path from 'path';
+import { pathToFileURL } from 'url';
 import Database from 'better-sqlite3';
 import {
   detectChromiumAvailability,
+  getDoctorChromiumSeverity,
   isPlaceholderValue,
   resolveMigrationsFolder,
+  type ChromiumAvailability,
 } from '@autoapply/core';
 
-interface CheckResult {
+export interface DoctorCheckResult {
   name: string;
   status: 'pass' | 'warn' | 'fail';
   detail: string;
 }
 
-const PROJECT_ROOT = path.resolve(import.meta.dirname, '..');
+export interface EvaluateDoctorOptions {
+  projectRoot?: string;
+  applyMode?: string;
+  detectChromiumFn?: () => Promise<ChromiumAvailability>;
+}
 
-async function runDoctor(): Promise<void> {
-  const checks: CheckResult[] = [];
+const DEFAULT_PROJECT_ROOT = path.resolve(import.meta.dirname, '..');
+
+export async function evaluateDoctorChecks(
+  options?: EvaluateDoctorOptions
+): Promise<DoctorCheckResult[]> {
+  const projectRoot = options?.projectRoot ?? DEFAULT_PROJECT_ROOT;
+  const applyMode = options?.applyMode ?? process.env.AUTOAPPLY_APPLY_MODE ?? 'auto';
+  const checks: DoctorCheckResult[] = [];
 
   // 1. Node version check (>= 22)
   const major = Number(process.versions.node.split('.')[0]);
@@ -74,8 +87,8 @@ async function runDoctor(): Promise<void> {
   const dataDir = rawDataDir
     ? path.isAbsolute(rawDataDir)
       ? rawDataDir
-      : path.resolve(PROJECT_ROOT, rawDataDir)
-    : path.resolve(PROJECT_ROOT, 'data');
+      : path.resolve(projectRoot, rawDataDir)
+    : path.resolve(projectRoot, 'data');
   try {
     fs.mkdirSync(dataDir, { recursive: true });
     const probePath = path.join(dataDir, `.doctor-write-probe-${process.pid}`);
@@ -94,8 +107,8 @@ async function runDoctor(): Promise<void> {
     });
   }
 
-  // 5. Chromium availability check
-  const chromium = await detectChromiumAvailability();
+  // 5. Chromium availability check (fail when automated apply is enabled, warn only when manual)
+  const chromium = await (options?.detectChromiumFn ?? detectChromiumAvailability)();
   if (chromium.available) {
     checks.push({
       name: 'Playwright Chromium',
@@ -105,14 +118,14 @@ async function runDoctor(): Promise<void> {
   } else {
     checks.push({
       name: 'Playwright Chromium',
-      status: 'warn',
+      status: getDoctorChromiumSeverity(applyMode),
       detail:
         'Chromium not found. PDF rendering and automated form filling require it. Run: npx playwright install chromium',
     });
   }
 
   // 6. .env sanity check (NODE_ENV trap and placeholder values)
-  const envFilePath = path.join(PROJECT_ROOT, '.env');
+  const envFilePath = path.join(projectRoot, '.env');
   const envWarnings: string[] = [];
   if (fs.existsSync(envFilePath)) {
     const rawEnv = fs.readFileSync(envFilePath, 'utf8');
@@ -151,6 +164,12 @@ async function runDoctor(): Promise<void> {
     });
   }
 
+  return checks;
+}
+
+async function runDoctor(): Promise<void> {
+  const checks = await evaluateDoctorChecks();
+
   // Print report
   console.log('\nAutoApply Doctor Report');
   console.log('=======================');
@@ -170,7 +189,13 @@ async function runDoctor(): Promise<void> {
   }
 }
 
-runDoctor().catch((err) => {
-  console.error('Doctor failed unexpectedly:', err);
-  process.exit(1);
-});
+const isDirectExecution =
+  Boolean(process.argv[1]) &&
+  import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
+
+if (isDirectExecution) {
+  runDoctor().catch((err) => {
+    console.error('Doctor failed unexpectedly:', err);
+    process.exit(1);
+  });
+}
